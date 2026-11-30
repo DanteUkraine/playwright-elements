@@ -7,7 +7,7 @@ on:
     branches:
       - main
 concurrency:
-  group: TestsPipeline
+  group: TestsPipeline-${{ github.ref }}
   cancel-in-progress: true
 jobs:
 
