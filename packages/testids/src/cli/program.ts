@@ -1,10 +1,24 @@
 /**
- * CLI program dispatch (node-only). Stage 0 skeleton: command routing and
- * diagnostic plumbing are in place; the analyzer/validator/renderer pipeline
- * lands with stage 1.
+ * CLI program orchestration (node-only).
+ *
+ * generate (default) / check: scan the TS project, collect defineTestId and
+ * defineTestIdScope declarations, validate, render deterministically, write
+ * safely. migrate / discover land in stage 2.
+ *
+ * Exit codes: 0 success, 1 check drift, 2 arguments/declarations/incomplete,
+ * 3 I/O or lock. Data goes to stdout, diagnostics to stderr.
  */
 
+import { statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import process from 'node:process';
+import { analyzeProject } from './analyze';
+import { Failure, printDiagnostics, type Diagnostic } from './diagnostics';
+import { emit } from './emit';
+import { render } from './render';
+import { resolveProject } from './scan';
+import { loadTypescript } from './tsload';
+import { byPath, validate } from './validate';
 
 export interface RunOptions {
   command: 'generate' | 'check' | 'migrate' | 'discover';
@@ -16,9 +30,73 @@ export interface RunOptions {
   from?: string;
 }
 
+const ATTRIBUTE = /^data-[a-z][a-z0-9_-]*$/;
+
 export async function run(options: RunOptions): Promise<void> {
-  process.stderr.write(
-    `generate-registry: "${options.command}" is not implemented in this build yet\n`,
-  );
-  process.exitCode = 2;
+  const cwd = process.cwd();
+  try {
+    if (options.command === 'migrate' || options.command === 'discover') {
+      throw new Failure(
+        [{ code: 'NOT_IMPLEMENTED', location: 'cli', message: `"${options.command}" is not implemented in this build yet` }],
+        2,
+      );
+    }
+    const attribute = options.attribute ?? 'data-testid';
+    if (!ATTRIBUTE.test(attribute)) {
+      throw new Failure([{ code: 'ARGUMENTS', location: 'cli', message: `--attribute must be a lowercase data-* name, got "${attribute}"` }], 2);
+    }
+    const ts = await loadTypescript();
+    const out = resolve(cwd, options.out ?? 'src/testIds/registry.generated.ts');
+    const project = resolveProject(ts, cwd, options.project, out);
+    if (!project.files.length) {
+      throw new Failure(
+        [{ code: 'NO_SOURCES', location: project.tsconfig ?? project.root, message: 'No TypeScript sources found to scan (tests, .d.ts, generated output and build artifacts are excluded)' }],
+        2,
+      );
+    }
+    const program = ts.createProgram({ rootNames: project.files, options: project.options as never });
+    const syntaxErrors = program.getSyntacticDiagnostics();
+    if (syntaxErrors.length) {
+      throw new Failure(
+        syntaxErrors.map((error): Diagnostic => {
+          const file = error.file;
+          const pos = file && error.start !== undefined ? file.getLineAndCharacterOfPosition(error.start) : undefined;
+          return {
+            code: 'SYNTAX',
+            location: file ? `${file.fileName.replace(/\\/g, '/')}:${(pos?.line ?? 0) + 1}:${(pos?.character ?? 0) + 1}` : 'cli',
+            message: ts.flattenDiagnosticMessageText(error.messageText, '\n'),
+          };
+        }),
+        2,
+      );
+    }
+    const { entries, scopes, diagnostics: analysisDiagnostics } = analyzeProject(ts, program, project.root, project.files);
+    const sortedEntries = [...entries].sort(byPath);
+    const sortedScopes = [...scopes].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    let paths = new Map<string, import('./model').Entry>();
+    const validationDiagnostics: import('./diagnostics').Diagnostic[] = [];
+    try {
+      paths = validate(sortedEntries, sortedScopes);
+    } catch (error) {
+      if (error instanceof Failure) validationDiagnostics.push(...error.diagnostics);
+      else throw error;
+    }
+    const allDiagnostics = [...analysisDiagnostics, ...validationDiagnostics];
+    if (allDiagnostics.length) throw new Failure(allDiagnostics, 2);
+    const contents = render(sortedEntries, sortedScopes, paths, { attribute, selectors: options.selectors });
+    const inputs = new Set<string>([
+      ...project.files.map((f) => `${statSync(f).dev}:${statSync(f).ino}`),
+      ...(project.tsconfig ? [`${statSync(project.tsconfig).dev}:${statSync(project.tsconfig).ino}`] : []),
+    ]);
+    emit(project.root, out, inputs, contents, options.command === 'check');
+  } catch (error) {
+    if (error instanceof Failure) {
+      printDiagnostics(error.diagnostics, options.format, cwd);
+      process.exitCode = error.status;
+      return;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    printDiagnostics([{ code: 'IO', message }], options.format, cwd);
+    process.exitCode = 3;
+  }
 }

@@ -1,0 +1,139 @@
+/**
+ * Project scanning (node-only).
+ *
+ * Default: find the nearest tsconfig.json walking up from the cwd and use its
+ * parsed file list. Without a tsconfig: deterministic fallback scan of src/
+ * for .ts/.tsx. Generated output, tests, .d.ts, dependencies and build
+ * artifacts are excluded from the default scan.
+ */
+
+import { existsSync, readdirSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import type { Ts } from './tsload';
+import { Failure, type Diagnostic } from './diagnostics';
+
+export interface ProjectSpec {
+  /** Project root: dirname of the tsconfig, or the cwd for the fallback scan. */
+  readonly root: string;
+  readonly tsconfig?: string;
+  readonly files: readonly string[];
+  readonly options: unknown;
+}
+
+const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
+const DECLARATION_FILE = /\.d\.ts$/;
+const BUILD_DIR = /^(node_modules|dist|build|out|coverage|lib|\.next|\.turbo)$/;
+
+const isScannable = (file: string, outFile: string | undefined): boolean => {
+  const name = file.replace(/\\/g, '/');
+  if (DECLARATION_FILE.test(name) || TEST_FILE.test(name)) return false;
+  if (!/\.[cm]?[jt]sx?$/.test(name)) return false;
+  if (outFile && name === outFile.replace(/\\/g, '/')) return false;
+  return true;
+};
+
+const walk = (dir: string, acc: string[]): void => {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || BUILD_DIR.test(entry.name)) continue;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) walk(full, acc);
+    else if (entry.isFile()) acc.push(full);
+  }
+};
+
+function findTsconfig(start: string): string | undefined {
+  let dir = resolve(start);
+  for (;;) {
+    const candidate = join(dir, 'tsconfig.json');
+    if (existsSync(candidate)) return candidate;
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+function parseTsconfig(ts: Ts, tsconfig: string): { files: string[]; options: unknown } {
+  const read = ts.readConfigFile(tsconfig, ts.sys.readFile);
+  if (read.error) {
+    throw new Failure([
+      {
+        code: 'TSCONFIG',
+        location: tsconfig,
+        message: ts.flattenDiagnosticMessageText(read.error.messageText, '\n'),
+      },
+    ]);
+  }
+  const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, dirname(tsconfig));
+  if (parsed.errors.length) {
+    throw new Failure(
+      parsed.errors.map((error): Diagnostic => ({
+        code: 'TSCONFIG',
+        location: tsconfig,
+        message: ts.flattenDiagnosticMessageText(error.messageText, '\n'),
+      })),
+    );
+  }
+  return { files: parsed.fileNames.map((f) => resolve(f)), options: parsed.options };
+}
+
+/**
+ * Resolves the project to scan.
+ *
+ * @param ts loaded compiler
+ * @param cwd working directory
+ * @param projectFlag explicit `--project` tsconfig path (absolute or relative to cwd)
+ * @param outFile absolute path of the output module (excluded from the scan)
+ */
+export function resolveProject(ts: Ts, cwd: string, projectFlag: string | undefined, outFile: string | undefined): ProjectSpec {
+  if (projectFlag) {
+    const tsconfig = isAbsolute(projectFlag) ? projectFlag : resolve(cwd, projectFlag);
+    if (!existsSync(tsconfig)) {
+      throw new Failure([{ code: 'TSCONFIG', location: tsconfig, message: 'tsconfig not found' }]);
+    }
+    const { files, options } = parseTsconfig(ts, tsconfig);
+    return {
+      root: dirname(tsconfig),
+      tsconfig,
+      files: files.filter((f) => isScannable(f, outFile)).sort(),
+      options,
+    };
+  }
+  const found = findTsconfig(cwd);
+  if (found) {
+    const { files, options } = parseTsconfig(ts, found);
+    return {
+      root: dirname(found),
+      tsconfig: found,
+      files: files.filter((f) => isScannable(f, outFile)).sort(),
+      options,
+    };
+  }
+  // Fallback: deterministic scan of src/ for TS/TSX sources.
+  const root = resolve(cwd);
+  const acc: string[] = [];
+  walk(join(root, 'src'), acc);
+  return {
+    root,
+    files: acc.map((f) => resolve(f)).filter((f) => isScannable(f, outFile)).sort(),
+    options: {
+      target: ts.ScriptTarget.ESNext,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      jsx: ts.JsxEmit.ReactJSX,
+      strict: true,
+      skipLibCheck: true,
+      allowJs: false,
+    },
+  };
+}
+
+/** True when the file is one of the project sources (not a lib file). */
+export function isProjectFile(project: ProjectSpec, file: string): boolean {
+  return project.files.includes(resolve(file));
+}

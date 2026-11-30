@@ -241,11 +241,159 @@ export const bareFactory = <K extends string = string>(): IdFactory<K> => {
 /**
  * Adopts an id that this registry does not own. Use sparingly - prefer sid() or factory().
  * This is an escape hatch for third-party ids or ids read from fixtures.
- * 
+ *
  * @param raw - The raw string to adopt as a TestId
  * @returns A TestId wrapping the raw string
  */
 export const unsafeId = (raw: string): TestId => raw as TestId;
+
+// ---------------------------------------------------------------------------
+// defineTestId — declarative, statically analyzable test ID declaration
+// ---------------------------------------------------------------------------
+
+/** Entry type of a `defineTestId` declaration. */
+export type TestIdEntryType = 'static' | 'factory' | 'bare';
+
+/** Key segment type for a composite key codec. */
+export type TestIdKeySegmentType = 'string' | 'number';
+
+/** A key sample: scalar key or tuple for a composite key codec. */
+export type TestIdKeySample = string | number | readonly (string | number)[];
+
+/** A directed, justified prefix overlap with another registry entry. */
+export interface TestIdAliasDeclaration {
+  /** Dot-separated path of the target entry, e.g. `'marketWatchlist.row'`. */
+  readonly target: string;
+  /** Why the overlap is intentional. */
+  readonly reason: string;
+}
+
+/** Options shared by every `defineTestId` declaration type. */
+export interface DefineTestIdCommonOptions {
+  /** Documented shared brand for several entries. */
+  readonly sharedKind?: true;
+  /** Free-form note carried into the generated registry. */
+  readonly note?: string;
+  /** Directed prefix overlaps (factory only). */
+  readonly aliases?: readonly TestIdAliasDeclaration[];
+  /** Sample keys checked for serialized collisions by the generator. */
+  readonly keySamples?: readonly TestIdKeySample[];
+  /** Composite key codec tuple (factory only). */
+  readonly keyCodec?: readonly TestIdKeySegmentType[];
+}
+
+/** Brand via a literal `kind` (defaults to the declaration path). */
+export type DefineTestIdKindOptions<K extends string> =
+  | (DefineTestIdCommonOptions & { readonly kind?: K; readonly kindMode?: undefined })
+  | (DefineTestIdCommonOptions & { readonly kind?: undefined; readonly kindMode: 'generic' });
+
+/** Options for a static declaration (default `type`). */
+export type DefineTestIdStaticOptions<K extends string = string> =
+  DefineTestIdKindOptions<K> & { readonly type?: 'static'; readonly value?: string };
+
+/** Options for a factory declaration. */
+export type DefineTestIdFactoryOptions<K extends string = string> =
+  DefineTestIdKindOptions<K> & { readonly type: 'factory'; readonly prefix?: string };
+
+/** Options for a bare declaration (the whole ID is the key). */
+export type DefineTestIdBareOptions<K extends string = string> =
+  DefineTestIdKindOptions<K> & { readonly type: 'bare' };
+
+/**
+ * Deterministically converts a dot-separated declaration path into the
+ * kebab-case DOM value / factory prefix.
+ *
+ * Algorithm: split on `.`; inside each segment, split camelCase humps
+ * (`locationName` -> `location-name`, acronym run `HTTPRequest` ->
+ * `http-request`); replace every run of non letter/number characters
+ * (Unicode-aware) with `-`; lowercase; join segments with `-`.
+ *
+ * Examples: `weather.locationName` -> `weather-location-name`,
+ * `marketWatchlist.row` -> `market-watchlist-row`.
+ *
+ * Labels, file names, line numbers, list indices and random values are
+ * never involved — only the literal path string.
+ */
+export const testIdPathToValue = (path: string): string =>
+  path
+    .split('.')
+    .map((segment) =>
+      segment
+        .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+        .replace(/([A-Z])([A-Z][a-z])/g, '$1-$2')
+        .replace(/[^\p{L}\p{N}]+/gu, '-')
+        .replace(/^-+|-+$/g, '')
+        .toLowerCase(),
+    )
+    .filter((segment) => segment !== '')
+    .join('-');
+
+/**
+ * Declares a test ID next to the component that owns it. The declaration is a
+ * normal typed runtime value AND a statically analyzable declaration for the
+ * `generate-registry` CLI (no JSON manifest needed).
+ *
+ * - `defineTestId('weather.locationName')` -> static `TestId<'weather.locationName'>`
+ *   with value `weather-location-name`
+ * - `defineTestId('weather.retry', { type: 'factory' })` -> `IdFactory<'weather.retry'>`
+ *   with prefix `weather-retry`
+ * - `defineTestId('raw.entity', { type: 'bare' })` -> `IdFactory` with empty prefix
+ *
+ * The brand defaults to the path; an explicit `kind` overrides it
+ * (`kind: 'string'` means `TestId<'string'>`), `kindMode: 'generic'` keeps the
+ * generic `TestId<string>`. `kind` and `kindMode` are mutually exclusive.
+ *
+ * @example
+ * ```tsx
+ * const retryId = defineTestId('weather.retry', { type: 'factory' });
+ * const locationId = defineTestId('weather.locationName');
+ * // <section {...testIdProps(defineTestId('weather.hero', { type: 'factory' })(cardId))}>
+ * // <p {...testIdProps(locationId)}>{city}</p>
+ * // <button {...testIdProps(retryId(cardId))} onClick={retry}>Retry</button>
+ * ```
+ */
+export function defineTestId<P extends string, K extends string = P>(
+  path: P,
+  options?: DefineTestIdStaticOptions<K>,
+): TestId<K>;
+export function defineTestId<P extends string, K extends string = P>(
+  path: P,
+  options: DefineTestIdFactoryOptions<K>,
+): IdFactory<K>;
+export function defineTestId<P extends string, K extends string = P>(
+  path: P,
+  options: DefineTestIdBareOptions<K>,
+): IdFactory<K>;
+export function defineTestId<P extends string>(
+  path: P,
+  options: DefineTestIdKindOptions<string> & { readonly type?: 'static'; readonly value?: string },
+): TestId<string>;
+export function defineTestId<P extends string>(
+  path: P,
+  options: DefineTestIdKindOptions<string> & { readonly type: 'factory'; readonly prefix?: string },
+): IdFactory<string>;
+export function defineTestId<P extends string>(
+  path: P,
+  options: DefineTestIdKindOptions<string> & { readonly type: 'bare' },
+): IdFactory<string>;
+export function defineTestId(
+  path: string,
+  options?: {
+    type?: TestIdEntryType;
+    value?: string;
+    prefix?: string;
+  },
+): TestId<string> | IdFactory<string> {
+  assertNonEmptyString(path, 'defineTestId() path');
+  const type = options?.type ?? 'static';
+  if (type === 'static') {
+    return sid(options?.value ?? testIdPathToValue(path));
+  }
+  if (type === 'factory') {
+    return factory(options?.prefix ?? testIdPathToValue(path));
+  }
+  return bareFactory();
+}
 
 /**
  * Returns props to spread onto a React/JSX element to attach the `data-testid` attribute.

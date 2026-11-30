@@ -59,10 +59,13 @@ function parseCli(argv: string[]): CliOptions {
     process.stderr.write(help);
     process.exit(2);
   }
+  // parseArgs (strict) has no --no- negation; handle --no-selectors manually.
+  const noSelectors = args.includes('--no-selectors');
+  const filtered = args.filter((a) => a !== '--no-selectors');
   let values;
   try {
     values = parseArgs({
-      args,
+      args: filtered,
       options: {
         project: { type: 'string' },
         out: { type: 'string' },
@@ -97,7 +100,7 @@ function parseCli(argv: string[]): CliOptions {
     project: values.project,
     out: values.out,
     attribute: values.attribute,
-    selectors: values.selectors !== false,
+    selectors: values.selectors !== false && !noSelectors,
     from: values.from,
   };
 }
