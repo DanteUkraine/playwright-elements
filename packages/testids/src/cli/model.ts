@@ -11,7 +11,7 @@ export type EntryType = 'static' | 'factory' | 'bare';
 export type ScopeMode = 'exact' | 'family';
 
 export interface Alias {
-  readonly target: string[];
+  readonly target: readonly string[];
   readonly reason: string;
 }
 
@@ -86,6 +86,13 @@ export const isKey = (value: unknown): value is Key =>
 /** The brand (kind) of an entry: explicit kind, else the dot-joined path; generic mode has none. */
 export const kindOf = (entry: Entry): string | undefined =>
   entry.kindMode === 'generic' ? undefined : entry.kind ?? pathKey(entry.path);
+
+/** Selector semantics: a factory overlaps a target when the target matches `prefix + '-'`. */
+export const overlaps = (origin: Entry, target: Entry): boolean => {
+  if (origin.type !== 'factory' || target.type === 'bare') return false;
+  const candidate = target.type === 'static' ? target.value! : target.prefix! + '-';
+  return candidate.startsWith(origin.prefix! + '-');
+};
 
 /** v1 composite key codec — shared by emission and sample validation. */
 export const KEY_CODEC_V1 = 'v1';

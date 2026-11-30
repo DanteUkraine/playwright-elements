@@ -32,6 +32,10 @@
       "types": "./lib/testIds/selectors.d.ts",
       "default": "./lib/testIds/selectors.js"
     },
+    "./testIds/registry": {
+      "types": "./lib/testIds/registry.d.ts",
+      "default": "./lib/testIds/registry.js"
+    },
     "./testids": {
       "types": "./lib/testids.d.ts",
       "default": "./lib/testids.js"

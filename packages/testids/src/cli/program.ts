@@ -14,7 +14,9 @@ import { resolve } from 'node:path';
 import process from 'node:process';
 import { analyzeProject } from './analyze';
 import { Failure, printDiagnostics, type Diagnostic } from './diagnostics';
+import { discover } from './discover';
 import { emit } from './emit';
+import { migrate } from './migrate';
 import { render } from './render';
 import { resolveProject } from './scan';
 import { loadTypescript } from './tsload';
@@ -35,12 +37,6 @@ const ATTRIBUTE = /^data-[a-z][a-z0-9_-]*$/;
 export async function run(options: RunOptions): Promise<void> {
   const cwd = process.cwd();
   try {
-    if (options.command === 'migrate' || options.command === 'discover') {
-      throw new Failure(
-        [{ code: 'NOT_IMPLEMENTED', location: 'cli', message: `"${options.command}" is not implemented in this build yet` }],
-        2,
-      );
-    }
     const attribute = options.attribute ?? 'data-testid';
     if (!ATTRIBUTE.test(attribute)) {
       throw new Failure([{ code: 'ARGUMENTS', location: 'cli', message: `--attribute must be a lowercase data-* name, got "${attribute}"` }], 2);
@@ -70,7 +66,24 @@ export async function run(options: RunOptions): Promise<void> {
         2,
       );
     }
+    if (options.command === 'migrate') {
+      if (!options.from) throw new Failure([{ code: 'ARGUMENTS', location: 'cli', message: 'migrate requires --from <registry.ts>' }], 2);
+      const from = resolve(cwd, options.from);
+      const { result, issues } = migrate(ts, project.root, from);
+      process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+      if (issues.length) {
+        printDiagnostics(issues, options.format, cwd);
+        process.exitCode = 2;
+      }
+      return;
+    }
     const { entries, scopes, diagnostics: analysisDiagnostics } = analyzeProject(ts, program, project.root, project.files);
+    if (options.command === 'discover') {
+      if (analysisDiagnostics.length) throw new Failure(analysisDiagnostics, 2);
+      const records = discover(ts, program, project.root, project.files, [...entries].sort(byPath), out, attribute);
+      process.stdout.write(JSON.stringify({ entries: records }, null, 2) + '\n');
+      return;
+    }
     const sortedEntries = [...entries].sort(byPath);
     const sortedScopes = [...scopes].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     let paths = new Map<string, import('./model').Entry>();

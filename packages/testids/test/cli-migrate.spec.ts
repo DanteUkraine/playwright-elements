@@ -1,0 +1,98 @@
+import { test, expect } from '@playwright/test';
+import { makeFixture, BASIC_TESTIDS, type Fixture } from './cli-fixture';
+
+const fixtures: Fixture[] = [];
+function fixture(files: Record<string, string> = {}): Fixture {
+  const f = makeFixture(files);
+  fixtures.push(f);
+  return f;
+}
+test.afterEach(() => {
+  for (const f of fixtures.splice(0)) f.cleanup();
+});
+
+const LEGACY = `import { ns as withKind, sid as build } from '@playwright-elements/testids'
+import * as pe from '@playwright-elements/testids/builder'
+const label = withKind<'weather.label'>()
+export const ids = {
+  // keep this note
+  label: label('weather', 'label'),
+  another: label('weather', 'another'),
+  legacyKey: build<string>('old-key'),
+  stringKind: build<'string'>('literal-string-kind'),
+  raw: pe.bareFactory<'known.raw'>(),
+  row: pe.factory<'market.row'>('market-row', { aliasPrefixes: ['market-row-x'] }),
+  rowX: pe.factory<'market.rowX'>('market-row-x'),
+} as const
+`;
+
+test.describe('generate-registry: migrate', () => {
+  test('migrates legacy registry without executing it: kinds, sharedKind, notes, aliases, generics', () => {
+    const f = fixture({ 'src/a.testids.ts': BASIC_TESTIDS, 'legacy.ts': LEGACY + '\nthrow new Error("do not execute")\n' });
+    // Put the throw OUTSIDE reachable module graph: migrate parses with noResolve and never imports it.
+    const result = f.run('migrate', '--from', 'legacy.ts');
+    expect(result).toMatchObject({ status: 0, stderr: '' });
+    const parsed = JSON.parse(result.stdout);
+    expect(parsed.incomplete).toBeUndefined();
+    expect(parsed.entries).toEqual([
+      { path: ['label'], type: 'static', value: 'weather-label', kind: 'weather.label', note: 'keep this note', sharedKind: true },
+      { path: ['another'], type: 'static', value: 'weather-another', kind: 'weather.label', sharedKind: true },
+      { path: ['legacyKey'], type: 'static', value: 'old-key', kindMode: 'generic' },
+      { path: ['stringKind'], type: 'static', value: 'literal-string-kind', kind: 'string' },
+      { path: ['raw'], type: 'bare', kind: 'known.raw' },
+      { path: ['row'], type: 'factory', prefix: 'market-row', kind: 'market.row', aliases: [{ target: ['rowX'], reason: 'Preserved from aliasPrefixes in the previous registry.' }] },
+      { path: ['rowX'], type: 'factory', prefix: 'market-row-x', kind: 'market.rowX' },
+    ]);
+  });
+
+  test('multi-argument sid joins with hyphens; unsafeId string becomes a noted static', () => {
+    const f = fixture({
+      'src/a.testids.ts': BASIC_TESTIDS,
+      'legacy.ts': `import { sid, unsafeId } from '@playwright-elements/testids'
+export const ids = {
+  joined: sid('user', 'profile', 'link'),
+  external: unsafeId('third-party-id'),
+} as const
+`,
+    });
+    const result = f.run('migrate', '--from', 'legacy.ts');
+    expect(result.status).toBe(0);
+    const parsed = JSON.parse(result.stdout);
+    expect(parsed.entries).toEqual([
+      { path: ['joined'], type: 'static', value: 'user-profile-link' },
+      { path: ['external'], type: 'static', value: 'third-party-id', note: 'Migrated from unsafeId; value is owned outside this registry.' },
+    ]);
+  });
+
+  test('unsupported expressions mark the result incomplete and exit 2; source untouched', () => {
+    const f = fixture({
+      'src/a.testids.ts': BASIC_TESTIDS,
+      'legacy.ts': `import { sid } from '@playwright-elements/testids'
+const prefix = 'dyn'
+export const ids = { ...sid(prefix), computed: sid('a', 'b') } as const
+`,
+    });
+    const result = f.run('migrate', '--from', 'legacy.ts');
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('[MIGRATE_UNSUPPORTED]');
+    const parsed = JSON.parse(result.stdout);
+    expect(parsed.incomplete).toBe(true);
+    expect(parsed.entries).toEqual([{ path: ['computed'], type: 'static', value: 'a-b' }]);
+    expect(f.read('legacy.ts')).toContain('dyn');
+  });
+
+  test('syntax errors exit 2 with MIGRATE_SYNTAX and empty stdout', () => {
+    const f = fixture({ 'src/a.testids.ts': BASIC_TESTIDS, 'legacy.ts': 'export const ids = { invalid: ' });
+    const result = f.run('migrate', '--from', 'legacy.ts');
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('[MIGRATE_SYNTAX]');
+  });
+
+  test('migrate requires --from', () => {
+    const f = fixture({ 'src/a.testids.ts': BASIC_TESTIDS });
+    const result = f.run('migrate');
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('--from');
+  });
+});

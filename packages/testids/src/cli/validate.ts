@@ -9,18 +9,12 @@ import {
   compare,
   encodeKeyV1,
   kindOf,
+  overlaps,
   pathKey,
   type Entry,
   type Key,
   type Scope,
 } from './model';
-
-/** Selector semantics: a factory matches `prefix + '-'`. */
-const overlaps = (origin: Entry, target: Entry): boolean => {
-  if (origin.type !== 'factory' || target.type === 'bare') return false;
-  const candidate = target.type === 'static' ? target.value! : target.prefix! + '-';
-  return candidate.startsWith(origin.prefix! + '-');
-};
 
 export function validate(entries: readonly Entry[], scopes: readonly Scope[]): Map<string, Entry> {
   const paths = new Map<string, Entry>();
