@@ -31,6 +31,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { makeHelperResolver, unwrapped } from '../cli/resolve';
+import { GENERATOR_HEADER } from '../cli/model';
 import { loadTypescript, type Ts } from '../cli/tsload';
 
 /** Options for {@link testIdsPlugin}. */
@@ -169,6 +170,47 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return list;
     };
     const inRanges = (ranges: readonly [number, number][], pos: number): boolean => ranges.some(([s, e]) => pos >= s && pos <= e);
+
+    /**
+     * True when an identifier ultimately resolves (alias hops + local const
+     * chains, depth-capped) to a declaration inside a generated registry module
+     * (recognized by the generator ownership header) — e.g. `ids` imported from
+     * `registry.generated.ts`, or `const w = ids.weather`.
+     */
+    const rootIsGeneratedRegistry = (id: import('typescript').Identifier, depth = 0): boolean => {
+      if (depth > 8) return false;
+      let symbol = checker.getSymbolAtLocation(id);
+      const seen = new Set<unknown>();
+      for (let hop = 0; hop < 8 && symbol && !seen.has(symbol); hop++) {
+        seen.add(symbol);
+        for (const decl of symbol.declarations ?? []) {
+          const file = decl.getSourceFile();
+          if (ts.isVariableDeclaration(decl) && file.text.startsWith(GENERATOR_HEADER)) return true;
+          if (ts.isVariableDeclaration(decl) && decl.initializer) {
+            const init = unwrapped(ts, decl.initializer);
+            if (ts.isIdentifier(init)) return rootIsGeneratedRegistry(init, depth + 1);
+            if (ts.isPropertyAccessExpression(init) && !init.questionDotToken) {
+              let root: import('typescript').Expression = init;
+              while (ts.isPropertyAccessExpression(root) && !root.questionDotToken) root = root.expression;
+              if (ts.isIdentifier(root)) return rootIsGeneratedRegistry(root as import('typescript').Identifier, depth + 1);
+            }
+            if (ts.isCallExpression(init)) {
+              let callee: import('typescript').Expression = unwrapped(ts, init.expression);
+              while (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) callee = callee.expression;
+              if (ts.isIdentifier(callee)) return rootIsGeneratedRegistry(callee as import('typescript').Identifier, depth + 1);
+            }
+          }
+        }
+        if (symbol.flags & ts.SymbolFlags.Alias) {
+          try {
+            symbol = checker.getAliasedSymbol(symbol);
+          } catch {
+            return false;
+          }
+        } else break;
+      }
+      return false;
+    };
     const locOf = (file: string, pos: number): string => {
       const source = sources.get(file);
       const rel = relative(root, file).split('\\').join('/');
@@ -236,18 +278,18 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
               if (ts.isIdentifier(e) || ts.isStringLiteralLike(e) || ts.isNumericLiteral(e)) return true;
               if (ts.isPropertyAccessExpression(e) && !e.questionDotToken) return checkPure(e.expression);
               if (ts.isCallExpression(e) && !e.questionDotToken) {
-                const callee = unwrapped(ts, e.expression);
+                let callee = unwrapped(ts, e.expression);
                 if (resolveHelper(callee) === 'defineTestId') return true;
-                if (ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee)) {
-                  const rootId = ts.isIdentifier(callee) ? callee : callee.expression;
-                  if (!ts.isIdentifier(rootId)) return false;
-                  const sym = checker.getSymbolAtLocation(rootId);
+                while (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) callee = unwrapped(ts, callee.expression);
+                if (ts.isIdentifier(callee)) {
+                  const sym = checker.getSymbolAtLocation(callee);
                   if (sym && removedSymbols.has(sym)) return true;
                   const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
                   if (decl && ts.isVariableDeclaration(decl) && decl.initializer) {
                     const init = unwrapped(ts, decl.initializer);
                     if (ts.isCallExpression(init) && resolveHelper(init.expression) === 'defineTestId') return true;
                   }
+                  if (rootIsGeneratedRegistry(callee)) return true;
                 }
                 return false;
               }

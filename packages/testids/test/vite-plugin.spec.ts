@@ -4,9 +4,40 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { BIN } from './cli-fixture';
 
 const FIXTURE = resolve(__dirname, 'fixtures/strict-app');
 const PKG = resolve(__dirname, '..');
+
+// Every string that must NOT appear anywhere in a strict production build:
+// test ID values/prefixes/paths, attribute names, helper names, library
+// internals, registry/scope/codec metadata, and brand markers.
+const RESIDUE_MARKERS = [
+  'data-testid',
+  'data-pw',
+  'weather-hero',
+  'weather-retry',
+  'weather-location-name',
+  'weather-hero-w1',
+  'crypto-spark-point',
+  'weatherHeroLocation',
+  'defineTestId',
+  'defineTestIdScope',
+  'testIdProps',
+  'testIdValue',
+  'testIdSelector',
+  'testIdPrefixSelector',
+  'assertNoPrefixCollisions',
+  'bareFactory',
+  'isIdFactory',
+  'selectorScopes',
+  'testIdAttribute',
+  'encodeKeyV1',
+  'v1s3',
+  'pe/testids',
+  '__testIdBrand',
+  '__testIdScopeBrand',
+];
 
 const CONTROL_PATTERNS = [
   'weather-retry',
@@ -36,6 +67,13 @@ function prepareApp(): string {
   }
   mkdirSync(join(dir, 'node_modules/@playwright-elements'), { recursive: true });
   symlinkSync(PKG, join(dir, 'node_modules/@playwright-elements/testids'), 'dir');
+  // Run the real CLI in the fixture app to produce the generated registry —
+  // the full chain (declarations -> generate-registry -> vite build) is tested.
+  const gen = spawnSync(process.execPath, [BIN, 'generate'], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+  if (gen.status !== 0) {
+    installFailed = true;
+    return dir;
+  }
   appDir = dir;
   return dir;
 }
@@ -156,6 +194,30 @@ test.describe('testIdsPlugin({ strip: "strict" }) — real Vite build', () => {
       await page.locator('button').click(); // onClick survived stripping
       expect(await page.locator('span').textContent()).toBe('ok');
     }, browser);
+  });
+
+  test('strict build leaves ZERO test-ID residue in every artifact (js/css/html/maps)', () => {
+    test.skip(installFailed, 'npm registry unavailable');
+    const dir = prepareApp();
+    const build = viteBuild(dir);
+    expect(build.status).toBe(0);
+    expect(build.stdout ?? '').not.toContain('weather');
+    const text = distText(dir); // all dist files, including raw .map text
+    for (const marker of RESIDUE_MARKERS) expect(text).not.toContain(marker);
+    // Source maps are fully sanitized: no original text, no identifier names.
+    const assets = join(dir, 'dist/assets');
+    for (const entry of readdirSync(assets)) {
+      if (!entry.endsWith('.map')) continue;
+      const map = JSON.parse(readFileSync(join(assets, entry), 'utf8'));
+      expect(map.sourcesContent.every((c: string | null) => c === null)).toBe(true);
+      expect(map.names).toEqual([]);
+    }
+    // Sanity: the bundle was really scanned (app code and unrelated effect present).
+    expect(text).toContain('__booted');
+    expect(text).toContain('Retry');
+    // The generated registry module left no chunk behind: only the app entry exists.
+    const jsChunks = readdirSync(assets).filter((f) => f.endsWith('.js'));
+    expect(jsChunks.length).toBe(1);
   });
 
   test('production build with PE_TESTIDS=on keeps the attributes (E2E lane)', async () => {

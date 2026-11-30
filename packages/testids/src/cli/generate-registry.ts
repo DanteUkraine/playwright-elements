@@ -13,24 +13,49 @@
  * Node-only entry point: never imported by the browser entry points.
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import process from 'node:process';
 
 const COMMANDS = ['generate', 'check', 'migrate', 'discover'] as const;
 type Command = (typeof COMMANDS)[number];
 
+const version = (): string => {
+  try {
+    const pkg = JSON.parse(readFileSync(join(__dirname, '../../package.json'), 'utf8')) as { version?: string };
+    return pkg.version ?? '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+};
+
 const help = `Usage: generate-registry <generate|check|migrate|discover> [options]
 
+Commands:
   (no command)           Runs "generate".
+  generate               Scan declarations and write the registry module.
+  check                  Read-only CI gate: exit 1 when missing or out of date.
+  migrate --from <file>  Convert a legacy handwritten ids registry (stdout: JSON).
+  discover               JSX inventory: registered|candidate|missing|unresolved (stdout: JSON).
+
+Options:
   --project <tsconfig>   TS project to scan (default: nearest tsconfig.json, else src/ scan).
   --out <file>           Output module (default: src/testIds/registry.generated.ts).
   --attribute <name>     Test ID attribute (default: data-testid).
   --no-selectors         Do not emit the selectors projection.
   --from <file>          Source registry for migrate.
   --format <text|json>   Diagnostic format (default: text).
+  --version, -v          Print the version and exit.
   --help, -h             Print this help.
 
-Exit codes: 0 success, 1 check drift, 2 arguments/declarations/incomplete, 3 I/O or lock.
+Script usage (npm scripts / CI):
+  "scripts": { "testids": "generate-registry", "testids:check": "generate-registry check" }
+  npm run testids && npm run testids:check
+
+On success, generate/check write nothing to stdout — diagnostics go to stderr,
+data (migrate/discover) to stdout. Exit codes: 0 success, 1 check drift,
+2 arguments/declarations/incomplete, 3 I/O or lock.
 `;
 
 interface CliOptions {
@@ -49,6 +74,10 @@ function parseCli(argv: string[]): CliOptions {
   let args = rest;
   if (commandArg === '--help' || commandArg === '-h') {
     process.stdout.write(help);
+    process.exit(0);
+  }
+  if (commandArg === '--version' || commandArg === '-v') {
+    process.stdout.write(version() + '\n');
     process.exit(0);
   }
   if (commandArg === undefined) {
@@ -73,6 +102,7 @@ function parseCli(argv: string[]): CliOptions {
         selectors: { type: 'boolean', default: true },
         from: { type: 'string' },
         format: { type: 'string' },
+        version: { type: 'boolean', short: 'v' },
         help: { type: 'boolean', short: 'h' },
       },
       allowPositionals: false,
@@ -83,6 +113,10 @@ function parseCli(argv: string[]): CliOptions {
   }
   if (values.help) {
     process.stdout.write(help);
+    process.exit(0);
+  }
+  if (values.version) {
+    process.stdout.write(version() + '\n');
     process.exit(0);
   }
   const format = values.format ?? 'text';

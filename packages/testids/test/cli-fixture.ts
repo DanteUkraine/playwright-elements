@@ -1,8 +1,8 @@
 /**
- * Shared fixture helper for CLI tests: creates a temp TS project with a
- * node_modules symlink to the repo's installed modules (so imports of
- * '@playwright-elements/testids' resolve for the analyzed program), and runs
- * the compiled generate-registry bin via node.
+ * Shared fixture helper for CLI tests: creates a temp TS project whose
+ * node_modules contains ONLY this package (symlinked) and its own dev
+ * dependency typescript — nothing else from the repo and nothing from any
+ * external sample project. Tests stay fully self-contained.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 export const BIN = resolve(__dirname, '../lib/cli/generate-registry.js');
-const REPO_NODE_MODULES = resolve(__dirname, '../../../node_modules');
+const PKG_ROOT = resolve(__dirname, '..');
+const REPO_TYPESCRIPT = resolve(__dirname, '../../../node_modules/typescript');
 
 export interface Fixture {
   readonly cwd: string;
@@ -39,8 +40,11 @@ export function makeFixture(files: Record<string, string> = {}, opts: { tsconfig
     }));
   }
   for (const [file, content] of Object.entries(files)) write(file, content);
-  // Make the workspace packages resolvable from the fixture project.
-  if (!existsSync(join(cwd, 'node_modules'))) symlinkSync(REPO_NODE_MODULES, join(cwd, 'node_modules'), 'dir');
+  // Minimal, self-contained node_modules: this package + its devDep typescript.
+  const nm = join(cwd, 'node_modules');
+  mkdirSync(join(nm, '@playwright-elements'), { recursive: true });
+  symlinkSync(PKG_ROOT, join(nm, '@playwright-elements/testids'), 'dir');
+  if (existsSync(REPO_TYPESCRIPT)) symlinkSync(REPO_TYPESCRIPT, join(nm, 'typescript'), 'dir');
 
   const run = (...args: string[]) => {
     const result = spawnSync(process.execPath, [BIN, ...args], { cwd, encoding: 'utf8' });

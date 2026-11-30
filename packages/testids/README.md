@@ -208,6 +208,24 @@ npx generate-registry --project packages/app/tsconfig.json --out packages/app/sr
 npx generate-registry --attribute data-pw --no-selectors
 npx generate-registry migrate --from src/testIds/index.ts   # legacy ids registry -> declarations
 npx generate-registry discover   # JSX inventory: registered | candidate | missing | unresolved
+npx generate-registry --version  # script-friendly version print
+```
+
+For use in npm scripts, the bin resolves through `node_modules/.bin` like any
+other CLI tool; `generate`/`check` keep stdout empty on success, so they compose
+in pipelines:
+
+```json
+{
+  "scripts": {
+    "testids": "generate-registry",
+    "testids:check": "generate-registry check"
+  }
+}
+```
+
+```bash
+npm run testids && npm run testids:check   # 0 ok / 1 drift / 2 bad input / 3 I/O or lock
 ```
 
 No JSON manifest and no generator config are needed. Default output is

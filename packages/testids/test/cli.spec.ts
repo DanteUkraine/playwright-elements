@@ -1,7 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
-import { join } from 'node:path';
-import { makeFixture, BASIC_TESTIDS, OUT, type Fixture } from './cli-fixture';
+import { mkdirSync, readFileSync, statSync, symlinkSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { makeFixture, BASIC_TESTIDS, BIN, OUT, type Fixture } from './cli-fixture';
 
 const fixtures: Fixture[] = [];
 function fixture(files: Record<string, string> = {}, opts?: Parameters<typeof makeFixture>[1]): Fixture {
@@ -338,5 +339,63 @@ export const scope = defineTestIdScope({ name: 'weatherHeroLocation', parent: 'w
     expect(f.run('bogus').status).toBe(2);
     expect(f.run('generate', '--format', 'yaml').status).toBe(2);
     expect(f.run('--help').status).toBe(0);
+  });
+});
+
+test.describe('generate-registry as a scriptable command-line utility', () => {
+  test('bin is declared in package.json and the built file is executable with a shebang', () => {
+    const pkg = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as {
+      bin?: Record<string, string>;
+      version?: string;
+    };
+    expect(pkg.bin?.['generate-registry']).toBe('./lib/cli/generate-registry.js');
+    const binPath = resolve(__dirname, '../', pkg.bin!['generate-registry']);
+    expect(readFileSync(binPath, 'utf8').startsWith('#!/usr/bin/env node')).toBe(true);
+    expect(statSync(binPath).mode & 0o111).not.toBe(0);
+    expect(pkg.version).toBe('1.1.0');
+  });
+
+  test('--version prints the package version and exits 0; --help exits 0 on stdout', () => {
+    const f = fixture({ 'src/a.testids.ts': BASIC_TESTIDS });
+    const version = f.run('--version');
+    expect(version).toMatchObject({ status: 0 });
+    expect(version.stdout.trim()).toBe('1.1.0');
+    expect(f.run('-v').stdout.trim()).toBe('1.1.0');
+    const help = f.run('--help');
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain('Usage: generate-registry');
+  });
+
+  test('generate/check keep stdout empty on success (pipe-friendly); errors go to stderr with exit codes', () => {
+    const f = fixture({ 'src/a.testids.ts': BASIC_TESTIDS });
+    const gen = f.run('generate');
+    expect(gen.status).toBe(0);
+    expect(gen.stdout).toBe('');
+    const check = f.run('check');
+    expect(check.status).toBe(0);
+    expect(check.stdout).toBe('');
+    const bad = f.run('generate', '--nope');
+    expect(bad.status).toBe(2);
+    expect(bad.stdout).toBe('');
+    expect(bad.stderr).toContain('Unknown option');
+    const drift = f.run('check', '--out', 'src/missing.ts');
+    expect(drift.status).toBe(1);
+    expect(drift.stdout).toBe('');
+    expect(drift.stderr).toContain('[OUT_OF_DATE]');
+  });
+
+  test('runs through node_modules/.bin like an npm-script command', () => {
+    const f = fixture({ 'src/a.testids.ts': BASIC_TESTIDS });
+    // Simulate an npm script: the package bin resolved from node_modules/.bin.
+    const binLink = join(f.cwd, 'node_modules/.bin/generate-registry');
+    mkdirSync(join(f.cwd, 'node_modules/.bin'), { recursive: true });
+    symlinkSync(BIN, binLink);
+    const result = spawnSync(process.execPath, [binLink, 'check'], { cwd: f.cwd, encoding: 'utf8' });
+    expect(result.status).toBe(1); // not generated yet
+    const gen = spawnSync(process.execPath, [binLink], { cwd: f.cwd, encoding: 'utf8' });
+    expect(gen.status).toBe(0);
+    expect(gen.stdout).toBe('');
+    const check = spawnSync(process.execPath, [binLink, 'check'], { cwd: f.cwd, encoding: 'utf8' });
+    expect(check.status).toBe(0);
   });
 });
