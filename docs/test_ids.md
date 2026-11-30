@@ -201,6 +201,9 @@ myIds.selector(sid('submit'));  // '[data-pw="submit"]'
 myIds.value(sid('submit'));     // 'submit' or undefined
 ```
 
+The `quote(value)` helper (exported from `/strippable`) escapes a value for use
+inside a CSS attribute selector literal.
+
 ## Declarative IDs, the generated registry, and strict builds (v1.1.0)
 
 Since `@playwright-elements/testids` 1.1.0 you can declare each test ID next to
@@ -239,6 +242,29 @@ const locationId = defineTestId('weather.locationName');
   the DOM attribute — while `PE_TESTIDS=on` still keeps attributes for a
   production E2E lane. Unsafe leftovers (raw `data-testid`, test IDs in business
   logic, side-effect expressions) fail the strict build with coordinates.
+- CI gate (GitHub Actions):
+
+```yaml
+- run: npx generate-registry check   # exit 1 blocks the PR on registry drift
+```
+
+- **Agent guide:** the npm tarball of `@playwright-elements/testids` ships
+  `AGENTS.md` — an exhaustive machine-readable reference (entry points,
+  `defineTestId` grammar, full CLI contract with exit codes and the diagnostic
+  catalog, generated API, scopes, strict Vite rules, `PE_TESTIDS` semantics,
+  CI snippets). Point your coding agent at it.
+
+### v1.1.0 API additions
+
+- `defineTestId(path, options?)` — static (default) / `factory` / `bare`;
+  `value`, `prefix`, `kind`, `kindMode: 'generic'`, `sharedKind`, `aliases`,
+  `keySamples`, `keyCodec`, `note`. See the package README for the full grammar.
+- `testIdPathToValue(path)` — the shared kebab-case normalization
+  (`weather.locationName` → `weather-location-name`).
+- `defineTestIdScope(input)` / `isTestIdScope(v)` — from
+  `playwright-elements/testIds/registry` (browser-safe).
+- `testIdsPlugin({ strip: 'strict', attribute? })` — from
+  `@playwright-elements/testids/vite` (node-only Vite plugin).
 
 ## Core Concepts
 

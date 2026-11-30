@@ -1,0 +1,36 @@
+name: DocsPipeline
+on:
+  push:
+    branches:
+      - 'experiment/**'
+      - 'version/**'
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: DocsPipeline
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    name: Documentation checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build packages (docs coverage reads lib/)
+        run: npm run build
+      - name: Markdown fence pairing (README.md, packages/testids/README.md, docs/test_ids.md)
+        run: npm run ci:check-readme-fences
+        timeout-minutes: 5
+      - name: Documentation coverage (public API, CLI contract, AGENTS.md)
+        run: npm run ci:check-docs-coverage
+        timeout-minutes: 5
+      - name: Entry points and purity guards
+        run: npm run ci:check-entry-points && npm run ci:check-subpath-purity
+        timeout-minutes: 5

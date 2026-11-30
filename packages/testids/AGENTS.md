@@ -1,0 +1,267 @@
+# AGENTS.md — `@playwright-elements/testids` v1.1.0 agent guide
+
+Exhaustive, machine-readable instructions for using this package **autonomously
+in any project** (with or without Playwright, with npm or Bun, with Vite or
+another bundler). Humans: start at `README.md` in this package; the site page
+is `docs/test_ids.md` in the `playwright-elements` repo.
+
+## 0. Install
+
+```bash
+npm install -D @playwright-elements/testids        # IDs only, zero-dep, no Playwright
+# or for the full framework (adds $byTestId* WebElement selectors):
+npm install -D playwright-elements
+```
+
+Requires TypeScript in the project for the CLI (`npm i -D typescript`, any
+supported version >= 5; if missing, the CLI prints `TYPESCRIPT_MISSING` with
+the install command and exits 2). Node >= 22 or Bun for the bin.
+
+## 1. Entry points (import map)
+
+| Import | Contents | Environment |
+| --- | --- | --- |
+| `@playwright-elements/testids` | everything below (re-export) | browser/node |
+| `@playwright-elements/testids/builder` | `sid`, `factory`, `bareFactory`, `ns`, `unsafeId`, `testIdProps`, `testIdValue`, `isIdFactory`, `assertNoPrefixCollisions`, `defineTestId`, `testIdPathToValue` + types | browser/node |
+| `@playwright-elements/testids/strippable` | `TEST_IDS_ENABLED`, `createStrippableAttribute`, `createTestIds`, `testIds`, `quote` | browser/node |
+| `@playwright-elements/testids/selectors` | `testIdSelector`, `testIdPrefixSelector`, `testIdContainsSelector`, `testIdEndsWithSelector` (CSS strings) | browser/node |
+| `@playwright-elements/testids/registry` | `defineTestIdScope`, `isTestIdScope` + scope types | browser/node |
+| `@playwright-elements/testids/vite` | `testIdsPlugin` (strict production stripping) | **node only** (Vite config) |
+| `generate-registry` (bin) | CLI, see §4 | **node only** |
+
+Full-package equivalents: `playwright-elements` (main), `playwright-elements/testids`,
+`playwright-elements/testIds/builder`, `playwright-elements/testIds/selectors`,
+`playwright-elements/testIds/registry`. The full package adds Playwright-bound
+`$byTestId`, `$byTestIdPrefix`, `$byTestIdContaining`, `$byTestIdEndingWith`.
+
+## 2. Declaring IDs — `defineTestId` (v1.1.0, recommended)
+
+Declare next to the component. It is a typed runtime value AND a statically
+analyzable declaration for the CLI. No JSON manifests.
+
+```tsx
+import { defineTestId, testIdProps } from '@playwright-elements/testids';
+
+const retryId = defineTestId('weather.retry', { type: 'factory' });
+const locationId = defineTestId('weather.locationName');            // static (default)
+const rawId = defineTestId('raw.entity', { type: 'bare' });         // whole ID is the key
+
+<section {...testIdProps(defineTestId('weather.hero', { type: 'factory' })(cardId))}>
+  <p {...testIdProps(locationId)}>{city}</p>
+  <button {...testIdProps(retryId(cardId))} onClick={retry}>Retry</button>
+</section>
+```
+
+Grammar (strictly validated by the CLI; violations get `file:line:col`):
+
+- `path`: string literal, dot-separated, 1–64 segments, each a TS identifier;
+  `__proto__`/`constructor`/`prototype` are rejected (`DECLARATION_PATH`).
+- `type`: `'static'` (default) | `'factory'` | `'bare'`.
+- `value` (static only): explicit DOM value. `prefix` (factory only): explicit
+  prefix, must not end with `-`.
+- Default value/prefix = `testIdPathToValue(path)` — deterministic kebab-case:
+  `weather.locationName` → `weather-location-name`, `marketWatchlist.row` →
+  `market-watchlist-row`, `HTTPRequest.x` → `http-request-x`, `range24h.a` →
+  `range24h-a`. Labels, file names, line numbers, list indices, random values
+  are never used.
+- `kind`: explicit brand (overrides path). `kind: 'string'` means
+  `TestId<'string'>`. `kindMode: 'generic'` keeps `TestId<string>`. `kind` and
+  `kindMode` are mutually exclusive.
+- `sharedKind: true`: documented shared brand for several entries (required on
+  ALL entries sharing a brand, else `DUPLICATE_KIND`).
+- `aliases` (factory only): `[{ target: 'other.path', reason: '...' }]` —
+  directed prefix-overlap permission, required in each direction for equal
+  prefixes (`INVALID_ALIAS` / `PREFIX_COLLISION` otherwise). Rendered into
+  `aliasPrefixes` and cross-checked by `assertNoPrefixCollisions`.
+- `keySamples`: `[1, '1', ['BTC', 42]]` — serialized key samples checked for
+  collisions (`KEY_COLLISION`, `INVALID_KEY`). Plain factory: `f(1) === f('1')`;
+  `bare(0) === '0'`.
+- `keyCodec` (factory only): `['string', 'number']` — composite key tuple.
+  Emits `keys.<path>(symbol, time)` with strict tuple typing; wire format
+  `v1` + segments `<s|n><UTF-16 length>:<value>` (`-0` ≠ `0`, number ≠ string,
+  length guards against separator/Unicode collisions). Codec is versioned;
+  a generator upgrade never changes an already-declared serialization.
+- `note`: free-form string carried into the generated registry.
+- Options accept ONLY literals: strings, finite numbers, arrays, literal
+  objects, parens, `as const`/`satisfies`. Unknown fields, duplicate keys,
+  computed values, spreads → `UNKNOWN_OPTION` / `DUPLICATE_OPTION` /
+  `DECLARATION_GRAMMAR` with coordinates.
+
+Declaration sites recognized: top-level `const`, `const` inside a component,
+shared `*.testids.ts`, inline in JSX as above. Named/aliased/namespace imports
+and limited re-export chains count; a shadowed local function does NOT.
+Importing the same symbol into several components is ONE declaration; two
+independent declarations of the same path → `DUPLICATE_PATH` (both locations
+reported).
+
+Legacy builders (`sid`, `factory`, `bareFactory`, `ns`, `unsafeId`,
+`testIdProps`, `testIdValue`) keep working unchanged — see README API reference.
+
+## 3. Emission & runtime flags
+
+- `testIdProps(id, attr?)` → `{ [attr]: id }`, or frozen `{}` when stripped —
+  the attribute is absent from the DOM, not empty. `testIdValue(id)` → `id` or
+  `undefined` (Angular/Vue binding).
+- `TEST_IDS_ENABLED` decision (build-time foldable, one module constant):
+  `PE_TESTIDS=on` → emit even in production builds (E2E lane);
+  `PE_TESTIDS=off` → strip in ANY mode (incl. dev);
+  otherwise `NODE_ENV !== 'production'` → emit. Selectors NEVER strip (they read).
+- Custom attribute: `testIdProps(id, 'data-pw')` in JSX +
+  `use: { testIdAttribute: 'data-pw' }` in Playwright config + `--attribute data-pw`
+  for the CLI + `attribute: 'data-pw'` for the Vite plugin. The attribute choice
+  never changes ID values or brands.
+
+## 4. CLI — `generate-registry` (scriptable bin)
+
+```bash
+npx generate-registry                     # == generate; scans nearest tsconfig (fallback: src/)
+npx generate-registry check               # read-only CI gate; creates nothing
+npx generate-registry --project packages/app/tsconfig.json --out packages/app/src/reg.ts
+npx generate-registry --attribute data-pw --no-selectors
+npx generate-registry migrate --from src/testIds/index.ts   # legacy ids registry -> JSON declarations (stdout)
+npx generate-registry discover            # JSX inventory (stdout: JSON)
+npx generate-registry --format json       # machine-readable diagnostics
+npx generate-registry --version           # prints package version
+# npm scripts:
+#   "scripts": { "testids": "generate-registry", "testids:check": "generate-registry check" }
+```
+
+- Default output: `src/testIds/registry.generated.ts`. Exclusions from the
+  default scan: generated output, tests (`*.test.*`/`*.spec.*`), `*.d.ts`,
+  node_modules, build artifacts. Monorepo: `--project <tsconfig>` per app;
+  several apps in one DOM can share one aggregate scan.
+- generate/check keep stdout EMPTY on success; diagnostics go to stderr.
+  Exit codes: `0` success · `1` check drift/missing (`OUT_OF_DATE`) · `2`
+  arguments/declarations/incomplete migration · `3` I/O or lock.
+- `migrate --from <file>`: parses a legacy `export const ids = {...} as const`
+  via AST WITHOUT executing it — `sid` (multi-arg join), `factory` +
+  `aliasPrefixes` → directed aliases, `bareFactory`, local `ns<K>()`,
+  `unsafeId('literal')` (kept as externally-owned static with a note),
+  comments → `note`, `<string>` → `kindMode: 'generic'`, `'string'` →
+  `kind: 'string'`, repeated kinds → `sharedKind`. Unsupported expressions →
+  `MIGRATE_UNSUPPORTED`, result marked `incomplete: true`, exit 2, source file
+  untouched. Syntax errors → `MIGRATE_SYNTAX`, exit 2.
+- `discover`: JSX inventory with statuses `registered` (statically bound to a
+  registry entry) | `candidate` (raw `data-testid` literal, literal `sid(...)`)
+  | `missing` (interactive element/component without a recognized stamp) |
+  `unresolved` (computed/unknown). Depth-limited tracing; `.map()`/React `key`
+  never define an ID. No mass codemod in this version.
+- Safe write: output must stay inside the project root, never a symlink or
+  hardlink to an input (`UNSAFE_OUTPUT`/`PATH_OUTSIDE_ROOT`), existing files
+  need the generator ownership header (`UNOWNED_OUTPUT`), exclusive `.lock`
+  (`OUTPUT_LOCKED`, exit 3), temp file in the same dir + atomic rename,
+  unchanged content keeps bytes AND mtime, a failed run leaves the previous
+  artifact intact. `check` is fully read-only (no file, dir, or lock).
+
+### Generated module API (default `src/testIds/registry.generated.ts`)
+
+```ts
+import { ids, selectors, selectorScopes, testIdAttribute, keys } from './testIds/registry.generated';
+ids.weather.hero('w1');                  // TestId<'weather.hero'> = 'weather-hero-w1'
+selectors.weather.hero.exact('w1');      // '[data-testid="weather-hero-w1"]'
+selectors.weather.hero.family();         // '[data-testid^="weather-hero-"]'  (factories only)
+// static: exact() only; bare: exact(key) only
+selectorScopes.weatherHeroLocation({ parentKey: 'w1' });  // { parent, target }
+keys.crypto.sparkPoint('BTC', 42);       // 'v1s3:BTCn2:42'  (keyCodec entries)
+testIdAttribute;                         // 'data-testid' or the --attribute value
+```
+
+Emission is deterministic (byte-identical across runs/order; UTF-8, LF,
+trailing newline, escaped literals; no timestamps/absolute paths). Values in
+the generated module match runtime `defineTestId` byte-for-byte (one shared
+kebab normalization). Full package: pair `ids` with `$byTestId(...)` /
+`$byTestIdPrefix(...)` and `.with({...})` in page objects.
+
+### Scopes — `defineTestIdScope` (`/registry`)
+
+```ts
+import { defineTestIdScope } from '@playwright-elements/testids/registry';
+export const weatherHeroLocation = defineTestIdScope({
+  name: 'weatherHeroLocation', parent: 'weather.hero', target: 'weather.locationName',
+  // parentMode / mode: 'exact' (default) | 'family' (family requires a factory)
+});
+```
+
+The CLI validates scope names (unique), targets (exist), modes, and cycles
+(`DUPLICATE_SCOPE`, `INVALID_SCOPE`, `SCOPE_CYCLE`) and emits `selectorScopes`.
+In tests, narrow to the parent first, then query the target inside it.
+
+## 5. Strict production builds — `@playwright-elements/testids/vite`
+
+```ts
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+
+export default defineConfig({
+  plugins: [testIdsPlugin({ strip: 'strict' }), react()],   // attribute: 'data-pw' optional
+});
+```
+
+- Runs `enforce: 'pre'` (AST transform BEFORE JSX lowering), analyzes the
+  whole project once with the TS checker (aliases/namespace/re-exports;
+  shadowed locals are not helpers).
+- Removes: supported `testIdProps` JSX spreads, `testIdValue` bindings,
+  `defineTestId`/`defineTestIdScope` declarations, and imports left unused —
+  so the library and the generated registry leave the browser graph entirely.
+  Preserves `onClick`, `key`, `ref`, ARIA, other spreads and their order, and
+  unrelated module side effects.
+- FAILS the strict build (with `file:line:col`) on: raw `data-testid`/custom
+  attribute (`RAW_ATTRIBUTE`), stamp with mismatched attribute
+  (`UNSAFE_STAMP`), test ID used in business logic (`TESTID_IN_BUSINESS_CODE`),
+  unproven side-effecting argument (`SIDE_EFFECT`).
+- Flag priority matches the emitter: `PE_TESTIDS=on` keeps attributes in a
+  production build (E2E lane), `PE_TESTIDS=off` strips even in dev, otherwise
+  stripping applies to `vite build` only.
+- Artifact contract: production HTML/JS/CSS/lazy chunks contain no test DOM
+  attributes, values, prefixes, registry keys, scope metadata, or generated
+  module content; published source maps never return removed text
+  (`sourcesContent` nulled, `names` cleared). Prove it with unique control IDs
+  in a bundle scan — a green typecheck or a grep for one string is not proof.
+- DOM-only mode (default, no plugin) remains for other bundlers/frameworks.
+  webpack/Babel adapter is a future addition — do not claim it works.
+
+## 6. Diagnostics catalog (all carry `file:line:col`; `--format json` for machines)
+
+| Code | Meaning | Fix |
+| --- | --- | --- |
+| `DUPLICATE_PATH` | same path declared twice | keep one declaration; share via import |
+| `DUPLICATE_KIND` | brand reused without `sharedKind` on all entries | add `sharedKind: true` to each, or change kind |
+| `DUPLICATE_VALUE` | same static DOM value in two entries | change value; same-name fields under different roots are scoped in DOM |
+| `LEAF_AND_GROUP` | a path is both an ID and a group | restructure paths |
+| `PREFIX_COLLISION` | factory `prefix+'-'` matches another entry | rename, or add directed `aliases` with `reason` on both sides for equal prefixes |
+| `INVALID_ALIAS` | alias target missing/not overlapping/duplicate | point at a real overlapping entry |
+| `KEY_COLLISION` / `INVALID_KEY` | key sample serializes to a used value / bad type-arity | fix samples or use `keyCodec` |
+| `DUPLICATE_SCOPE` / `INVALID_SCOPE` / `SCOPE_CYCLE` | scope name/target/mode/cycle invalid | fix the scope declaration |
+| `OUT_OF_DATE` (exit 1) | check found drift/missing artifact | run `generate` and commit the result |
+| `UNOWNED_OUTPUT` / `UNSAFE_OUTPUT` / `PATH_OUTSIDE_ROOT` | unsafe output path | choose a fresh path inside the project |
+| `OUTPUT_LOCKED` (exit 3) | another run holds the lock | check the lock owner before removing a stale lock |
+| `TYPESCRIPT_MISSING` (exit 2) | compiler API unavailable | `npm i -D typescript` |
+| `RAW_ATTRIBUTE` / `UNSAFE_STAMP` / `SIDE_EFFECT` / `TESTID_IN_BUSINESS_CODE` | strict build violations | use `testIdProps(defineTestId(...))`, keep IDs out of business logic, extract side-effecting calls |
+| `DECLARATION_PATH` / `DECLARATION_GRAMMAR` / `DECLARATION_TYPE` / `UNKNOWN_OPTION` / `DUPLICATE_OPTION` | declaration grammar violation | use literal options only |
+
+## 7. CI integration (recommended)
+
+```yaml
+# GitHub Actions
+- run: npm run build
+- run: npx generate-registry check        # exit 1 blocks the PR on registry drift
+```
+
+```json
+{ "scripts": { "testids": "generate-registry", "testids:check": "generate-registry check" } }
+```
+
+Pre-commit: plain `check` reads the working tree; for partial staging use a
+full index snapshot or rely on CI at the commit.
+
+## 8. Testing your own usage
+
+- Runtime values: `defineTestId('weather.retry', { type: 'factory' })('w1') === 'weather-retry-w1'`;
+  generated `ids.weather.retry('w1')` is byte-identical.
+- Selectors work without Playwright: `testIdSelector(ids.weather.hero('w1'))`.
+- DOM: `page.getByTestId(...)` (or `use.testIdAttribute`) in e2e; production
+  strict build → attribute absent; `PE_TESTIDS=on` production → present.
+- Type safety: `TestId<'weather.hero'>` rejects `TestId<'weather.retry'>` and
+  plain strings at compile time; the brand is structural, so two copies of
+  compatible package versions interoperate.

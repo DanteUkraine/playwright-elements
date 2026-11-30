@@ -38,12 +38,16 @@ pulling Playwright, lodash, or any browser automation stack into `node_modules`.
   - [Why standard transforms cannot strip the spread form](#why-standard-transforms-cannot-strip-the-spread-form)
   - [Emission helpers](#emission-helpers)
   - [Verifying stripping](#verifying-stripping)
+- [What's new in 1.1.0](#whats-new-in-110)
 - [API reference](#api-reference)
   - [Entry points](#entry-points)
   - [ID builders](#id-builders)
+  - [Declarative declarations (v1.1.0)](#declarative-declarations-v11)
   - [Emission helpers](#emission-helpers-1)
   - [Strippable attributes](#strippable-attributes)
   - [Selectors](#selectors)
+  - [Registry scopes (`/registry`)](#registry-scopes-registry)
+  - [Vite plugin (`/vite`, node-only)](#vite-plugin-vite-node-only)
 - [Framework integration](#framework-integration)
 - [Complete example](#complete-example)
 - [Best practices](#best-practices)
@@ -93,6 +97,27 @@ builder.
   `[data-testid="..."]` with no Playwright installed; works in jsdom, vitest, and
   runtime code.
 - **Zero runtime dependencies** — no Playwright, no lodash, no browser stack.
+
+## What's new in 1.1.0
+
+- **`defineTestId` declarations** — declare each ID next to its component; the
+  value is the deterministic kebab-case of the path, the brand is the path (or
+  explicit `kind` / `kindMode: 'generic'`). See
+  [Declaring IDs with `defineTestId`](#declaring-ids-with-definetestid).
+- **`generate-registry` CLI** — no JSON manifests, no generator config:
+  `npx generate-registry` scans the TS project and writes a typed
+  `registry.generated.ts` (`ids`, `selectors`, `selectorScopes`,
+  `testIdAttribute`, `keys`); `check` is the read-only CI gate; `migrate` and
+  `discover` cover legacy registries and JSX inventory. See
+  [Generating a typed registry](#generating-a-typed-registry-generate-registry).
+- **Scoped selectors** via `defineTestIdScope` in `/registry`. See
+  [Scoped selectors](#scoped-selectors-registry).
+- **Strict production builds** — `testIdsPlugin({ strip: 'strict' })` from
+  `/vite` removes test-ID code *and metadata* from the bundle, not just the DOM
+  attribute. See [Strict production builds (Vite)](#strict-production-builds-vite).
+- **Agent guide** — `AGENTS.md` in this package (shipped in the npm tarball)
+  is the exhaustive machine-readable reference: full CLI contract, exit codes,
+  diagnostic catalog, recipes.
 
 ## Installation
 
@@ -311,7 +336,7 @@ bundlers; a webpack/Babel adapter is a future addition.
 
 ## The model in one minute
 
-```
+```text
             build                          emit                          read
    sid('submit-button')          testIdProps(id)            testIdSelector(id)
    factory('btn')('submit')  -->  { 'data-testid': id }  -->  '[data-testid="..."]'
@@ -599,6 +624,35 @@ const ids = {
 assertNoPrefixCollisions(ids); // throws on collision
 ```
 
+### Declarative declarations (v1.1.0)
+
+#### `defineTestId(path, options?)`
+
+Declares a test ID next to the component — a typed runtime value and a
+statically analyzable declaration for `generate-registry` in one.
+
+```typescript
+const retryId = defineTestId('weather.retry', { type: 'factory' }); // IdFactory<'weather.retry'>
+const locationId = defineTestId('weather.locationName');            // TestId<'weather.locationName'>
+// value: 'weather-location-name' (deterministic kebab-case of the path)
+```
+
+Overloads: `options.type` `'static'` (default, + optional `value`) returns
+`TestId<K>`; `'factory'` (+ optional `prefix`) returns `IdFactory<K>`;
+`'bare'` returns an empty-prefix `IdFactory<K>`. `K` defaults to the path;
+`kind` overrides it; `kindMode: 'generic'` keeps `TestId<string>` (mutually
+exclusive with `kind`). Also supported: `sharedKind`, `aliases`, `keySamples`,
+`keyCodec`, `note`. Options accept only static literals (`as const`/`satisfies`
+and parens are unwrapped). Full grammar and diagnostics: `AGENTS.md` §2.
+
+#### `testIdPathToValue(path: string): string`
+
+The single shared kebab-case normalization used by both `defineTestId` at
+runtime and the generator at build time:
+`weather.locationName` → `weather-location-name`,
+`marketWatchlist.row` → `market-watchlist-row`,
+`HTTPRequest.x` → `http-request-x`.
+
 ### Emission helpers
 
 #### `testIdProps<K extends string>(id: TestId<K>, attr?: string): Record<string, string>`
@@ -730,6 +784,41 @@ Matches any ID ending with a suffix.
 
 ```typescript
 testIdEndsWithSelector('-button'); // '[data-testid$="-button"]'
+```
+
+### Registry scopes (`/registry`)
+
+#### `defineTestIdScope(input): TestIdScope`
+
+Declares a parent → target scope; `generate-registry` emits a typed
+`selectorScopes.<name>({ parentKey?, targetKey? })` returning
+`{ parent, target }` CSS selector strings.
+
+```typescript
+import { defineTestIdScope } from '@playwright-elements/testids/registry';
+
+export const weatherHeroLocation = defineTestIdScope({
+  name: 'weatherHeroLocation',
+  parent: 'weather.hero',
+  target: 'weather.locationName',
+  // parentMode / mode: 'exact' (default) | 'family' (family requires a factory)
+});
+```
+
+#### `isTestIdScope(v): v is TestIdScope`
+
+Type guard for scope markers.
+
+### Vite plugin (`/vite`, node-only)
+
+#### `testIdsPlugin(options?: { strip?: 'strict'; attribute?: string }): Plugin`
+
+Strict production stripping at the AST level (see
+[Strict production builds (Vite)](#strict-production-builds-vite)):
+
+```typescript
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+plugins: [testIdsPlugin({ strip: 'strict' }), react()],
 ```
 
 ---

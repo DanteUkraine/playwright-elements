@@ -13,6 +13,7 @@
   "files": [
     "lib",
     "README.md",
+    "AGENTS.md",
     "LICENSE"
   ],
   "exports": {

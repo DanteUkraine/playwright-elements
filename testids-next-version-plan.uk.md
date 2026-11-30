@@ -167,6 +167,13 @@ packages/testids/
 
 Цифри — орієнтовні людино-дні для планування; фактичний час фіксується у звіті.
 
-## 9. Затвердження
+## 9. Документація (люди + агенти + CI) — реалізовано
+
+- `packages/testids/README.md`: what's new in 1.1.0, секції defineTestId/CLI/scopes/strict Vite, повний API reference (incl. `defineTestId`, `testIdPathToValue`, `defineTestIdScope`, `testIdsPlugin`), script-usage для npm scripts.
+- `docs/test_ids.md` (сайт): дзеркальна секція 1.1.0 з CI-gate і v1.1.0 API additions.
+- Агент-гайд: root `AGENTS.md` (конвенції репо) + `packages/testids/AGENTS.md` (вичерпний машиночитний гайд: entry points, граматика defineTestId, повний CLI-контракт із exit codes і каталогом діагностик, generated API, scopes, strict Vite, PE_TESTIDS, CI-сніпети) — постачається в npm-tarball (`files`).
+- Docs CI у GitHub Actions: `.github/workflows/docs.yml` (fence pairing усіх README/docs + docs coverage + purity guards на PR); `test/ci/check-readme-fences.sh` узагальнено на README.md, packages/testids/README.md, docs/test_ids.md; новий `test/ci/check-docs-coverage.sh` (покриття кожного runtime-експорту в README+docs, CLI-контракт в AGENTS.md) — у `ci:check-all`.
+
+## 10. Затвердження
 
 На затвердження виноситься: обсяг (Етапи 0–4, рамки з §0), архітектура entry points і purity-інваріанти (§2), WBS і матриця трасування (§4–§6), план тестування (§5), ризики (§7), порядок поставки (§8). Після затвердження — старт з Етапу 0, робота поетапно з локальними комітами на `version/testIds-1.1.0`; без publish/push/PR.
