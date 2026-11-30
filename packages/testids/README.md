@@ -125,6 +125,12 @@ builder.
 npm install -D @playwright-elements/testids
 ```
 
+Release candidate (published with the `rc` dist-tag while 1.1.0 is in RC phase):
+
+```bash
+npm install -D @playwright-elements/testids@rc
+```
+
 Because there are no runtime dependencies, it is also safe to install as a
 production dependency when your application components import it directly:
 

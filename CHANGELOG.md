@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased] — `@playwright-elements/testids` 1.1.0
+## [1.1.0-rc1] - 2026-11-30 — `@playwright-elements/testids` 1.1.0 release candidate
 
 ### 🚀 Major Changes
 

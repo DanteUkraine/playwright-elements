@@ -352,15 +352,16 @@ test.describe('generate-registry as a scriptable command-line utility', () => {
     const binPath = resolve(__dirname, '../', pkg.bin!['generate-registry']);
     expect(readFileSync(binPath, 'utf8').startsWith('#!/usr/bin/env node')).toBe(true);
     expect(statSync(binPath).mode & 0o111).not.toBe(0);
-    expect(pkg.version).toBe('1.1.0');
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+(-rc\d+)?$/);
   });
 
   test('--version prints the package version and exits 0; --help exits 0 on stdout', () => {
     const f = fixture({ 'src/a.testids.ts': BASIC_TESTIDS });
+    const pkgVersion = (JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { version: string }).version;
     const version = f.run('--version');
     expect(version).toMatchObject({ status: 0 });
-    expect(version.stdout.trim()).toBe('1.1.0');
-    expect(f.run('-v').stdout.trim()).toBe('1.1.0');
+    expect(version.stdout.trim()).toBe(pkgVersion);
+    expect(f.run('-v').stdout.trim()).toBe(pkgVersion);
     const help = f.run('--help');
     expect(help.status).toBe(0);
     expect(help.stdout).toContain('Usage: generate-registry');
