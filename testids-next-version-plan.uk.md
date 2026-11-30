@@ -1,6 +1,6 @@
 # Детальний план розробки `@playwright-elements/testids` v1.1.0
 
-- **Статус:** НА ЗАТВЕРДЖЕННІ. Робота не починається до підтвердження плану.
+- **Статус:** ЗАТВЕРДЖЕНО і ВИКОНАНО (етапи 0–4, коміти `60d1083`…`2deef15` на `version/testIds-1.1.0`). Publish у npm / push / PR — окреме доручення.
 - **Ветка:** `version/testIds-1.1.0` (зміни готуються локально для рев'ю; publish у npm, push, PR — окреме доручення)
 - **Вхідні матеріали:** `testids-next-version-agent-task.uk.md` (контракт версії), чернетка Info Board у `project/project/` (еталон поведінки й тестів), поточний код `packages/testids` (1.0.1) і root `playwright-elements` (1.20.0)
 
