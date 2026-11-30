@@ -1,6 +1,6 @@
 {
   "name": "@playwright-elements/testids",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Zero-dependency, type-safe test ID generation for Playwright and beyond.",
   "type": "commonjs",
   "main": "lib/index.js",
@@ -32,13 +32,32 @@
       "types": "./lib/strippable.d.ts",
       "default": "./lib/strippable.js"
     },
+    "./registry": {
+      "types": "./lib/registry.d.ts",
+      "default": "./lib/registry.js"
+    },
+    "./vite": {
+      "types": "./lib/vite/index.d.ts",
+      "default": "./lib/vite/index.js"
+    },
     "./package.json": "./package.json"
+  },
+  "bin": {
+    "generate-registry": "./lib/cli/generate-registry.js"
   },
   "publishConfig": {
     "access": "public"
   },
+  "peerDependencies": {
+    "typescript": ">=5.0.0",
+    "vite": ">=5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "typescript": { "optional": true },
+    "vite": { "optional": true }
+  },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && chmod +x lib/cli/generate-registry.js",
     "clean": "tsc --build --clean tsconfig.build.json",
     "test:unit": "npx playwright test --config=playwright.unit.config.ts",
     "ci:check-purity": "node -e \"const b=Object.keys(require.cache).length;require('./lib/builder');const a=Object.keys(require.cache).length;if(a-b!==2){console.error('Expected 2 modules, loaded '+(a-b));process.exit(1)}else{console.log('Purity OK: 2 modules loaded')}\""

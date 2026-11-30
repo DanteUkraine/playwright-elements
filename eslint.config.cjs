@@ -23,6 +23,8 @@ module.exports = [
       '**/test-results/**',
       '**/reports/**',
       '**/logs/**',
+      // Local scratch copy of a consumer project (gitignored) — never lint it
+      'project/**',
     ],
   },
 
