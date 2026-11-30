@@ -20,7 +20,7 @@ const MAX_HOPS = 8;
 // Files that belong to the testids packages themselves (their built .d.ts):
 // via node_modules (consumer), via the monorepo realpath (packages/testids/lib),
 // or via the full package re-export (playwright-elements/lib/testIds).
-const OWN_LIB = resolve(__dirname, '..') + '/';
+const OWN_LIB = resolve(__dirname, '..').replace(/\\/g, '/') + '/';
 const PACKAGE_FILE_RE =
   /(?:^|\/)node_modules\/@playwright-elements\/testids\/|(?:^|\/)node_modules\/playwright-elements\/lib\/testIds?\//;
 

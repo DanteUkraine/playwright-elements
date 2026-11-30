@@ -351,7 +351,8 @@ test.describe('generate-registry as a scriptable command-line utility', () => {
     expect(pkg.bin?.['generate-registry']).toBe('./lib/cli/generate-registry.js');
     const binPath = resolve(__dirname, '../', pkg.bin!['generate-registry']);
     expect(readFileSync(binPath, 'utf8').startsWith('#!/usr/bin/env node')).toBe(true);
-    expect(statSync(binPath).mode & 0o111).not.toBe(0);
+    // The executable bit is POSIX-only; Windows stat().mode never carries 0o111.
+    if (process.platform !== 'win32') expect(statSync(binPath).mode & 0o111).not.toBe(0);
     expect(pkg.version).toMatch(/^\d+\.\d+\.\d+(-rc\d+)?$/);
   });
 
