@@ -105,6 +105,25 @@ const ruleRow = bareFactory<'rules.row'>();
 // Usage: ruleRow(123) -> TestId<'rules.row'> with value '123'
 ```
 
+Since `@playwright-elements/testids` 1.1.0 you can also declare IDs next to the
+component and generate the typed registry with the bundled CLI — no JSON
+manifests:
+
+```typescript
+import { defineTestId, testIdProps } from 'playwright-elements';
+
+const retryId = defineTestId('weather.retry', { type: 'factory' });
+// <button {...testIdProps(retryId(cardId))} onClick={retry}>Retry</button>
+// npx generate-registry        -> src/testIds/registry.generated.ts (ids/selectors/selectorScopes)
+// npx generate-registry check  -> CI gate (read-only)
+```
+
+For production builds that must ship **without** test-ID code and metadata in
+the bundle, add `testIdsPlugin({ strip: 'strict' })` from
+`@playwright-elements/testids/vite` — see
+[Test IDs](https://danteukraine.github.io/playwright-elements/docs/test_ids.html)
+for details.
+
 **Benefits of Branded Types:**
 - **Compile-time safety**: TypeScript prevents mixing IDs from different categories
 - **Autocompletion**: IDE suggests available IDs with correct types

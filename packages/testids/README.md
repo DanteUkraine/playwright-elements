@@ -24,6 +24,10 @@ pulling Playwright, lodash, or any browser automation stack into `node_modules`.
 - [Features](#features)
 - [Installation](#installation)
 - [Quick start](#quick-start)
+- [Declaring IDs with `defineTestId`](#declaring-ids-with-definetestid)
+- [Generating a typed registry: `generate-registry`](#generating-a-typed-registry-generate-registry)
+- [Scoped selectors (`/registry`)](#scoped-selectors-registry)
+- [Strict production builds (Vite)](#strict-production-builds-vite)
 - [The model in one minute](#the-model-in-one-minute)
 - [Core concepts](#core-concepts)
   - [The `TestId` branded type](#the-testid-branded-type)
@@ -144,6 +148,148 @@ container.querySelector(testIdSelector(ids.form.submit));
 container.querySelectorAll(testIdPrefixSelector(ids.nav.item));
 // -> container.querySelectorAll('[data-testid^="nav-item-"]')
 ```
+
+## Declaring IDs with `defineTestId`
+
+Since 1.1.0 you declare a test ID next to the component that owns it — no JSON
+manifest, no generator config. `defineTestId` is an ordinary typed runtime
+function and, at the same time, a statically analyzable declaration for the
+`generate-registry` CLI.
+
+```tsx
+import { defineTestId, testIdProps } from '@playwright-elements/testids';
+
+const retryId = defineTestId('weather.retry', { type: 'factory' });
+const locationId = defineTestId('weather.locationName');
+
+export function WeatherCard({ cardId, city, retry }: {
+  cardId: string;
+  city: string;
+  retry: () => void;
+}) {
+  return (
+    <section {...testIdProps(defineTestId('weather.hero', { type: 'factory' })(cardId))}>
+      <p {...testIdProps(locationId)}>{city}</p>
+      <button {...testIdProps(retryId(cardId))} onClick={retry}>Retry</button>
+    </section>
+  );
+}
+```
+
+- `static` (default) returns `TestId<K>`; `factory` returns an `IdFactory<K>`
+  with `.prefix`; `bare` returns an `IdFactory<K>` with an empty prefix
+  (`bare(0)` → `'0'`).
+- The DOM value / prefix is derived deterministically from the path in
+  kebab-case: `weather.locationName` → `weather-location-name`,
+  `marketWatchlist.row` → `market-watchlist-row`. Explicit `value` (static) and
+  `prefix` (factory) override it.
+- The brand defaults to the path. `kind: 'market-watchlist.row'` overrides it
+  (`kind: 'string'` means `TestId<'string'>`); `kindMode: 'generic'` keeps the
+  generic `TestId<string>`. `kind` and `kindMode` are mutually exclusive.
+- Declarations are recognized at top level, inside a component body, in a
+  shared `*.testids.ts` module, or inline as above. Importing the same symbol
+  from several components is one declaration; two independent declarations of
+  the same path are a diagnostic. A local function shadowing the helper name is
+  not a declaration.
+- Options accept only a static grammar (literals, arrays, literal objects,
+  `as const` / `satisfies`); computed values produce a coordinate diagnostic.
+  `aliases`, `keySamples`, `keyCodec`, `note`, `sharedKind` are supported as
+  documented below.
+
+## Generating a typed registry: `generate-registry`
+
+The package ships a `generate-registry` bin (compiled JavaScript with a
+shebang; works on Node ≥ 22 and Bun, from npm scripts or `npx`):
+
+```bash
+npx generate-registry            # scans the nearest tsconfig project (fallback: src/)
+npx generate-registry check      # CI: read-only, exit 1 when out of date or missing
+npx generate-registry --project packages/app/tsconfig.json --out packages/app/src/registry.generated.ts
+npx generate-registry --attribute data-pw --no-selectors
+npx generate-registry migrate --from src/testIds/index.ts   # legacy ids registry -> declarations
+npx generate-registry discover   # JSX inventory: registered | candidate | missing | unresolved
+```
+
+No JSON manifest and no generator config are needed. Default output is
+`src/testIds/registry.generated.ts`. The generated module exports:
+
+```typescript
+import { ids, selectors, selectorScopes, testIdAttribute, keys } from './testIds/registry.generated';
+
+ids.weather.hero('w1');                    // 'weather-hero-w1' (typed TestId<'weather.hero'>)
+selectors.weather.hero.exact('w1');        // '[data-testid="weather-hero-w1"]'
+selectors.weather.hero.family();           // '[data-testid^="weather-hero-"]'
+selectorScopes.weatherHeroLocation({ parentKey: 'w1' });
+// { parent: '[data-testid="weather-hero-w1"]', target: '[data-testid="weather-location-name"]' }
+```
+
+- `static` entries get `exact()`; factories get `exact(key)` + `family()`;
+  `bare` gets only `exact(key)`.
+- Emission is deterministic (byte-identical across runs and declaration
+  order); unchanged output is not rewritten (mtime preserved); `check` never
+  creates files. Exit codes: `0` success, `1` check drift, `2` invalid
+  arguments/declarations/incomplete migration, `3` I/O or lock.
+  `--format text|json` controls diagnostics; data goes to stdout, diagnostics
+  to stderr.
+- Validation catches duplicate paths/brands/static values, leaf-vs-group
+  conflicts, prefix collisions against the real `prefix + '-'` selector
+  semantics (directed `aliases` with a reason resolve them), key-sample
+  collisions (`1` vs `'1'`), composite `keyCodec` v1 tuples
+  (`keys.weather.sparkPoint('BTC', 42)` → `v1s3:BTCn2:42`), and scope
+  cycles/duplicates.
+- The generated values match the runtime `defineTestId` byte for byte (one
+  shared kebab-case normalization), so JSX and the registry never drift.
+
+## Scoped selectors (`/registry`)
+
+Declare a parent → target relationship once; the generator emits a typed
+`selectorScopes` entry:
+
+```typescript
+import { defineTestIdScope } from '@playwright-elements/testids/registry';
+
+export const weatherHeroLocation = defineTestIdScope({
+  name: 'weatherHeroLocation',
+  parent: 'weather.hero',            // dot-path or string[]
+  target: 'weather.locationName',
+  // parentMode / mode: 'exact' | 'family' (family requires a factory)
+});
+```
+
+The test narrows the search to `parent`:
+`page.locator(selectorScopes.weatherHeroLocation({ parentKey: 'w1' }).parent)`.
+In the full `playwright-elements` package the same works with
+`$byTestId(ids.weather.hero('w1')).with({ locationName: $byTestId(ids.weather.locationName) })`
+— see `playwright-elements/testIds/registry` for the re-export.
+
+## Strict production builds (Vite)
+
+The default mode strips only the DOM attribute. For a build that also removes
+test-ID *metadata* (values, prefixes, registry keys, scope metadata) from the
+bundled JavaScript, add the strict Vite plugin:
+
+```typescript
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+
+export default defineConfig({
+  plugins: [testIdsPlugin({ strip: 'strict' }), react()],
+});
+```
+
+The plugin transforms the AST before JSX lowering: supported `testIdProps`
+spreads, `testIdValue` bindings, `defineTestId`/`defineTestIdScope`
+declarations and their now-unused imports are removed; `onClick`, `key`,
+`ref`, ARIA and other spreads keep their order. A raw `data-testid` (or the
+configured `attribute`), a test ID used in business logic, or an expression
+with an unproven side effect **fails the build** with `file:line:col`
+diagnostics. Published source maps never return the removed text
+(`sourcesContent` is nulled, `names` cleared). Flag priority matches the
+runtime emitter: `PE_TESTIDS=on` keeps attributes even in a production build
+(E2E lane), `PE_TESTIDS=off` strips even in dev, otherwise stripping applies
+to `vite build` only. The DOM-only mode above remains available for other
+bundlers; a webpack/Babel adapter is a future addition.
 
 ## The model in one minute
 
@@ -333,6 +479,8 @@ grep -rq 'data-testid' <build output dir> && echo "OK" || echo "FAIL"
 | `@playwright-elements/testids/builder` | ID builders and emission helpers only |
 | `@playwright-elements/testids/strippable` | `createStrippableAttribute`, `testIds`, `createTestIds`, `TEST_IDS_ENABLED`, `quote` |
 | `@playwright-elements/testids/selectors` | Zero-dependency string selector builders |
+| `@playwright-elements/testids/registry` | `defineTestIdScope` scope markers (browser-safe) |
+| `@playwright-elements/testids/vite` | `testIdsPlugin` — strict production stripping (Node-only; not loaded by browser entries) |
 
 ### ID builders
 

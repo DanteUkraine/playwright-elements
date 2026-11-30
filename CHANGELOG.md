@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] — `@playwright-elements/testids` 1.1.0
+
+### 🚀 Major Changes
+
+- **`defineTestId` declarations**: declare a test ID next to the component (`defineTestId('weather.retry', { type: 'factory' })`) — a typed runtime value and a statically analyzable declaration in one. Deterministic kebab-case path → value (`weather.locationName` → `weather-location-name`), brand from path or explicit `kind` / `kindMode: 'generic'`.
+- **`generate-registry` CLI bin** (works no-config via `npx generate-registry`, on Node ≥ 22 and Bun): scans the TS project, validates (duplicate paths/brands/values, prefix collisions with directed aliases, key samples, `keyCodec` v1 tuples, scope cycles) and deterministically emits a typed `registry.generated.ts` (`ids`, `selectors`, `selectorScopes`, `testIdAttribute`, `keys`). Modes `generate | check | migrate | discover`; exit codes `0/1/2/3`; `--format text|json`; safe atomic writes with lock and ownership header; `check` is read-only. No JSON manifests or generator config.
+- **`defineTestIdScope`** in the new browser-safe `/registry` entry (also re-exported as `playwright-elements/testIds/registry`) for scoped selectors.
+- **Strict production stripping** via `@playwright-elements/testids/vite` (`testIdsPlugin({ strip: 'strict' })`): AST-level removal of test-ID code and metadata from production bundles (not just the DOM attribute), with build-time errors for raw attributes, business-logic uses and unproven side effects; `PE_TESTIDS` priority matches the runtime emitter; published source maps are sanitized.
+- **Compatibility**: all 1.0.x APIs, entry points and the structural brand are unchanged; `playwright-elements/testids` and the full-package subpaths re-export the new helpers; `generate-index` is untouched. Browser entry points still load zero Node/TypeScript/Vite modules (purity guards extended, not weakened).
+
+---
+
 ## [1.20.0] - 2026-11-10
 
 ### 🔧 Tooling & Dependencies

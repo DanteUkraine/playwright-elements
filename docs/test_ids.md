@@ -201,6 +201,45 @@ myIds.selector(sid('submit'));  // '[data-pw="submit"]'
 myIds.value(sid('submit'));     // 'submit' or undefined
 ```
 
+## Declarative IDs, the generated registry, and strict builds (v1.1.0)
+
+Since `@playwright-elements/testids` 1.1.0 you can declare each test ID next to
+the component instead of maintaining a handwritten registry — and generate a
+typed registry module from those declarations with the bundled CLI. No JSON
+manifest and no generator config are required.
+
+```tsx
+import { defineTestId, testIdProps } from 'playwright-elements'; // or '@playwright-elements/testids'
+
+const retryId = defineTestId('weather.retry', { type: 'factory' });
+const locationId = defineTestId('weather.locationName');
+// <button {...testIdProps(retryId(cardId))} onClick={retry}>Retry</button>
+// <p {...testIdProps(locationId)}>{city}</p>
+```
+
+- The DOM value is the deterministic kebab-case of the path
+  (`weather.locationName` → `weather-location-name`); the brand defaults to
+  the path and can be overridden with `kind` / `kindMode: 'generic'`.
+- Run `npx generate-registry` to produce `src/testIds/registry.generated.ts`
+  with `ids`, `selectors`, `selectorScopes`, `testIdAttribute` (and `keys` for
+  composite `keyCodec` tuples). `npx generate-registry check` is the read-only
+  CI gate (exit `1` on drift). Exit codes: `0` ok, `1` check drift, `2` invalid
+  input/incomplete `migrate`, `3` I/O or lock. `migrate --from <file>` converts
+  a legacy handwritten `ids` registry; `discover` inventories JSX stamps
+  (`registered | candidate | missing | unresolved`).
+- Scopes: declare `defineTestIdScope({ name, parent, target, ... })` from
+  `playwright-elements/testIds/registry` (or
+  `@playwright-elements/testids/registry`); the generator emits
+  `selectorScopes.weatherHeroLocation({ parentKey: 'w1' })` returning
+  `{ parent, target }` CSS selectors, which pair with `$byTestId(...).with({...})`
+  in page objects.
+- Strict production: add `testIdsPlugin({ strip: 'strict' })` from
+  `@playwright-elements/testids/vite` to your Vite config to remove the test-ID
+  code itself (declarations, stamps, unused imports) from the bundle — not just
+  the DOM attribute — while `PE_TESTIDS=on` still keeps attributes for a
+  production E2E lane. Unsafe leftovers (raw `data-testid`, test IDs in business
+  logic, side-effect expressions) fail the strict build with coordinates.
+
 ## Core Concepts
 
 ### TestId Type
