@@ -17,8 +17,8 @@ import { relative, resolve } from 'node:path';
 import { testIdPathToValue } from '../builder';
 import type { Ts } from './tsload';
 import type { Diagnostic } from './diagnostics';
+import { makeHelperResolver, unwrapped } from './resolve';
 import {
-  DECLARATION_MODULES,
   RESERVED_SEGMENTS,
   isIdentifierSegment,
   splitPath,
@@ -45,6 +45,8 @@ const own = (value: object, key: string): boolean => Object.prototype.hasOwnProp
 
 export function analyzeProject(ts: Ts, program: import('typescript').Program, root: string, files: readonly string[]): Analysis {
   const checker = program.getTypeChecker();
+  const resolveHelper = makeHelperResolver(ts, checker);
+  const unwrap = (node: Expression): Expression => unwrapped(ts, node);
   const wanted = new Set(files.map((f) => resolve(f)));
   const entries: Entry[] = [];
   const scopes: Scope[] = [];
@@ -55,109 +57,9 @@ export function analyzeProject(ts: Ts, program: import('typescript').Program, ro
     return `${relative(root, source.fileName).split('\\').join('/')}:${pos.line + 1}:${pos.character + 1}`;
   };
 
-  /** Unwraps parens, `as const` / `satisfies` and similar safe wrappers. */
-  const unwrapped = (node: Expression): Expression => {
-    while (
-      ts.isAsExpression(node) ||
-      ts.isSatisfiesExpression(node) ||
-      ts.isParenthesizedExpression(node) ||
-      ts.isNonNullExpression(node)
-    ) {
-      node = node.expression;
-    }
-    return node;
-  };
-
-  /** Import/export specifier info when the declaration re-exports from a module. */
-  const moduleOfImportLike = (
-    decl: Node,
-  ): { module: string; name?: string; namespace?: boolean } | undefined => {
-    if (ts.isImportSpecifier(decl)) {
-      const clause = decl.parent.parent;
-      const owner = clause.parent;
-      if (clause.isTypeOnly || decl.isTypeOnly || !ts.isImportDeclaration(owner) || !ts.isStringLiteral(owner.moduleSpecifier)) return undefined;
-      return { module: owner.moduleSpecifier.text, name: (decl.propertyName ?? decl.name).text };
-    }
-    if (ts.isNamespaceImport(decl)) {
-      const clause = decl.parent;
-      const owner = clause.parent;
-      if (clause.isTypeOnly || !ts.isImportDeclaration(owner) || !ts.isStringLiteral(owner.moduleSpecifier)) return undefined;
-      return { module: owner.moduleSpecifier.text, namespace: true };
-    }
-    if (ts.isExportSpecifier(decl)) {
-      const owner = decl.parent.parent;
-      if (decl.isTypeOnly || !ts.isExportDeclaration(owner) || !owner.moduleSpecifier || !ts.isStringLiteral(owner.moduleSpecifier)) return undefined;
-      return { module: owner.moduleSpecifier.text, name: (decl.propertyName ?? decl.name).text };
-    }
-    return undefined;
-  };
-
-  // Files that belong to the testids packages themselves (their built .d.ts):
-  // via node_modules (consumer), via the monorepo realpath (packages/testids/lib),
-  // or via the full package re-export (playwright-elements/lib/testIds).
-  const OWN_LIB = resolve(__dirname, '..') + '/';
-  const PACKAGE_FILE =
-    /(?:^|\/)node_modules\/@playwright-elements\/testids\/|(?:^|\/)node_modules\/playwright-elements\/lib\/testIds?\//;
-  const isPackageFile = (file: string): boolean => file.startsWith(OWN_LIB) || PACKAGE_FILE.test(file);
-
-  /**
-   * Resolves a callee expression to the exported testids helper name, or
-   * undefined when it is not a package declaration (e.g. a shadowed local).
-   * Handles named, aliased and namespace imports plus limited re-export
-   * chains (alias hops, depth-limited).
-   */
-  const resolveHelper = (node: Expression): string | undefined => {
-    node = unwrapped(node);
-    let identifier: import('typescript').Identifier | undefined;
-    let property: string | undefined;
-    if (ts.isIdentifier(node)) {
-      identifier = node;
-    } else if (
-      ts.isPropertyAccessExpression(node) &&
-      !node.questionDotToken &&
-      ts.isIdentifier(node.expression)
-    ) {
-      identifier = node.expression;
-      property = node.name.text;
-    } else {
-      return undefined;
-    }
-    let symbol = checker.getSymbolAtLocation(identifier);
-    if (!symbol) return undefined;
-    const seen = new Set<unknown>();
-    for (let hop = 0; hop < 8 && symbol && !seen.has(symbol); hop++) {
-      seen.add(symbol);
-      for (const decl of symbol.declarations ?? []) {
-        const info = moduleOfImportLike(decl);
-        if (info && DECLARATION_MODULES.has(info.module)) {
-          return info.namespace ? property : info.name;
-        }
-        if (!ts.isImportSpecifier(decl) && !ts.isNamespaceImport(decl) && !ts.isExportSpecifier(decl)) {
-          const file = decl.getSourceFile().fileName.replace(/\\/g, '/');
-          if (isPackageFile(file)) {
-            if (ts.isSourceFile(decl)) return property;
-            if ((ts.isFunctionDeclaration(decl) || ts.isVariableDeclaration(decl)) && decl.name && ts.isIdentifier(decl.name)) {
-              return decl.name.text;
-            }
-          }
-        }
-      }
-      if (symbol.flags & ts.SymbolFlags.Alias) {
-        try {
-          symbol = checker.getAliasedSymbol(symbol);
-        } catch {
-          return undefined;
-        }
-      } else {
-        break;
-      }
-    }
-    return undefined;
-  };
-
   /** Evaluates a strictly literal expression; returns undefined + diagnostic otherwise. */
   const literal = (node: Expression, loc: string, what: string): unknown => {
-    const n = unwrapped(node);
+    const n = unwrap(node);
     if (ts.isStringLiteralLike(n)) return n.text;
     if (ts.isNumericLiteral(n)) return Number(n.text);
     if (
@@ -230,7 +132,7 @@ export function analyzeProject(ts: Ts, program: import('typescript').Program, ro
   };
 
   const analyzeTestId = (call: CallExpression, loc: string): void => {
-    const pathNode = call.arguments[0] && unwrapped(call.arguments[0]);
+    const pathNode = call.arguments[0] && unwrap(call.arguments[0]);
     if (!pathNode || !ts.isStringLiteralLike(pathNode)) {
       diagnostics.push({ code: 'DECLARATION_PATH', location: loc, message: 'defineTestId() path must be a string literal, e.g. defineTestId(\'weather.retry\')' });
       return;
@@ -241,7 +143,7 @@ export function analyzeProject(ts: Ts, program: import('typescript').Program, ro
       return;
     }
     let options: Record<string, unknown> = {};
-    const optionsNode = call.arguments[1] && unwrapped(call.arguments[1]);
+    const optionsNode = call.arguments[1] && unwrap(call.arguments[1]);
     if (optionsNode) {
       if (!ts.isObjectLiteralExpression(optionsNode)) {
         diagnostics.push({ code: 'DECLARATION_GRAMMAR', location: loc, message: 'defineTestId() options must be a literal object' });
@@ -360,7 +262,7 @@ export function analyzeProject(ts: Ts, program: import('typescript').Program, ro
   };
 
   const analyzeScope = (call: CallExpression, loc: string): void => {
-    const optionsNode = call.arguments[0] && unwrapped(call.arguments[0]);
+    const optionsNode = call.arguments[0] && unwrap(call.arguments[0]);
     if (!optionsNode || !ts.isObjectLiteralExpression(optionsNode)) {
       diagnostics.push({ code: 'DECLARATION_GRAMMAR', location: loc, message: 'defineTestIdScope() takes one literal object: { name, parent, target, parentMode?, mode? }' });
       return;
