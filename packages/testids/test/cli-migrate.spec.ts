@@ -45,6 +45,62 @@ test.describe('generate-registry: migrate', () => {
     ]);
   });
 
+  test('migrated literals keep sid semantics: empty parts drop, an empty first part is unsupported', () => {
+    const f = fixture({
+      'src/a.testids.ts': BASIC_TESTIDS,
+      'legacy.ts': `import { sid } from '@playwright-elements/testids'
+export const ids = {
+  label: sid('market', '', 'label'),
+  sparse: sid('a', '', '', 'b'),
+} as const
+`,
+    });
+    const result = f.run('migrate', '--from', 'legacy.ts');
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).entries).toEqual([
+      // sid() filters empty parts: 'market-label', not 'market--label'.
+      { path: ['label'], type: 'static', value: 'market-label' },
+      { path: ['sparse'], type: 'static', value: 'a-b' },
+    ]);
+    // sid('') throws at runtime, so a migration must not invent a value for it.
+    f.write('legacy.ts', `import { sid } from '@playwright-elements/testids'
+export const ids = { broken: sid('', 'label') } as const
+`);
+    const invalid = f.run('migrate', '--from', 'legacy.ts');
+    expect(invalid.status).toBe(2);
+    expect(invalid.stderr).toContain('[MIGRATE_UNSUPPORTED]');
+    expect(JSON.parse(invalid.stdout).incomplete).toBe(true);
+  });
+
+  test('a comment above a factory keeps its aliasPrefixes', () => {
+    const f = fixture({
+      'src/a.testids.ts': BASIC_TESTIDS,
+      'legacy.ts': `import { factory, sid } from '@playwright-elements/testids'
+export const ids = {
+  // The overlap is intentional
+  row: factory('market-row', { aliasPrefixes: ['market-row-x'] }),
+  rowX: factory('market-row-x'),
+  label: sid('market', '', 'label'),
+} as const
+`,
+    });
+    const result = f.run('migrate', '--from', 'legacy.ts');
+    expect(result).toMatchObject({ status: 0, stderr: '' });
+    const parsed = JSON.parse(result.stdout);
+    expect(parsed.incomplete).toBeUndefined();
+    expect(parsed.entries).toEqual([
+      {
+        path: ['row'],
+        type: 'factory',
+        prefix: 'market-row',
+        note: 'The overlap is intentional',
+        aliases: [{ target: ['rowX'], reason: 'Preserved from aliasPrefixes in the previous registry.' }],
+      },
+      { path: ['rowX'], type: 'factory', prefix: 'market-row-x' },
+      { path: ['label'], type: 'static', value: 'market-label' },
+    ]);
+  });
+
   test('multi-argument sid joins with hyphens; unsafeId string becomes a noted static', () => {
     const f = fixture({
       'src/a.testids.ts': BASIC_TESTIDS,

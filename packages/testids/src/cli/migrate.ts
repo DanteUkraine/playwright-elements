@@ -128,10 +128,18 @@ export function migrate(ts: Ts, root: string, file: string): MigrateOutcome {
   }
 
   const entries: MutableEntry[] = [];
-  const pendingAliases = new Map<MutableEntry, string[]>();
+  // Keyed by dot path, not by object identity: the entry is finalized (note
+  // attached) after the alias list is recorded, so an object key would be stale.
+  const pendingAliases = new Map<string, string[]>();
   const issues: Diagnostic[] = [];
   const unsupported = (node: Node, message: string): void => {
     issues.push({ code: 'MIGRATE_UNSUPPORTED', location: location(node), message });
+  };
+  const sidValue = (parts: readonly (string | number)[]): string | undefined => {
+    const head = parts[0];
+    if (typeof head !== 'string' || head.trim() === '') return undefined;
+    if (!parts.some((part) => part !== '')) return undefined;
+    return parts.filter((part) => part !== '').join('-');
   };
 
   const collect = (branch: import('typescript').ObjectLiteralExpression, parent: string[]): void => {
@@ -158,8 +166,13 @@ export function migrate(ts: Ts, root: string, file: string): MigrateOutcome {
       if (kind && (builder === 'sid' || builder === 'unsafeId' || namespace)) {
         const parts = value.arguments.map(literal);
         if (parts.length && parts.every((p): p is string | number => p !== undefined) && (builder !== 'unsafeId' || (parts.length === 1 && typeof parts[0] === 'string'))) {
-          entry = { path, location: loc, type: 'static', value: parts.join('-'), ...kind };
-          if (builder === 'unsafeId') entry = { ...entry, note: 'Migrated from unsafeId; value is owned outside this registry.' };
+          // `sid`/`ns` drop empty parts and require a non-empty first part, so a
+          // literal registry must resolve to exactly the value the runtime makes.
+          const resolved = builder === 'unsafeId' ? (parts[0] as string) : sidValue(parts);
+          if (resolved !== undefined) {
+            entry = { path, location: loc, type: 'static', value: resolved, ...kind };
+            if (builder === 'unsafeId') entry = { ...entry, note: 'Migrated from unsafeId; value is owned outside this registry.' };
+          }
         }
       } else if (kind && builder === 'factory') {
         const [arg, options] = value.arguments;
@@ -172,7 +185,7 @@ export function migrate(ts: Ts, root: string, file: string): MigrateOutcome {
               entry = undefined;
             } else {
               const aliases = prop.initializer.elements.map(literal);
-              if (aliases.every((a): a is string => typeof a === 'string')) pendingAliases.set(entry, aliases);
+              if (aliases.every((a): a is string => typeof a === 'string')) pendingAliases.set(pathKey(path), aliases);
               else entry = undefined;
             }
           }
@@ -186,14 +199,16 @@ export function migrate(ts: Ts, root: string, file: string): MigrateOutcome {
       }
       const comments = ts.getLeadingCommentRanges(source.text, prop.pos) ?? [];
       const notes = comments.map((range) => source.text.slice(range.pos, range.end).replace(/^\/\/ ?/gm, '').trim()).filter(Boolean);
-      if (notes.length) entry = { ...entry, note: [entry.note, ...notes].filter(Boolean).join('\n') };
+      if (notes.length) entry.note = [entry.note, ...notes].filter(Boolean).join('\n');
       entries.push(entry);
     }
   };
   collect(rootObject, []);
 
   // Resolve aliasPrefixes to directed aliases against real overlaps.
-  for (const [entry, aliases] of pendingAliases) {
+  for (const [path, aliases] of pendingAliases) {
+    const entry = entries.find((candidate) => pathKey(candidate.path) === path);
+    if (!entry) continue;
     const targets = new Map<string, Alias>();
     for (const alias of aliases) {
       const candidates = entries.filter((target) => target !== entry && (target.value ?? target.prefix) === alias && overlaps(entry, target));

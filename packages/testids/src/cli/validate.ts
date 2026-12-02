@@ -78,15 +78,18 @@ export function validate(entries: readonly Entry[], scopes: readonly Scope[]): M
     group.push(entry);
     prefixIndex.set(key, group);
   }
-  for (const target of entries) {
-    const value = target.type === 'static' ? target.value! : target.type === 'factory' ? target.prefix! + '-' : '';
+  const scanPrefixes = (target: Entry, value: string): void => {
     for (let index = value.indexOf('-'); index !== -1; index = value.indexOf('-', index + 1)) {
       for (const origin of prefixIndex.get(value.slice(0, index + 1)) ?? []) {
         if (origin !== target && !aliases.get(origin)?.has(target)) {
-          issue('PREFIX_COLLISION', origin, `Factory prefix also matches ${pathKey(target.path)}; declare a directed alias with a reason on both sides if intentional`, target);
+          issue('PREFIX_COLLISION', origin, `Factory prefix also matches ${pathKey(target.path)} via "${value}"; declare a directed alias with a reason on both sides if intentional`, target);
         }
       }
     }
+  };
+  for (const target of entries) {
+    const value = target.type === 'static' ? target.value! : target.type === 'factory' ? target.prefix! + '-' : '';
+    scanPrefixes(target, value);
   }
 
   // Key samples: serialized values must not collide with static values or
@@ -104,8 +107,15 @@ export function validate(entries: readonly Entry[], scopes: readonly Scope[]): M
         continue;
       }
       const previous = values.get(value) ?? samples.get(value);
-      if (previous) issue('KEY_COLLISION', entry, `Key sample serializes to the already-used value "${value}"`, previous);
-      else samples.set(value, entry);
+      if (previous) {
+        issue('KEY_COLLISION', entry, `Key sample serializes to the already-used value "${value}"`, previous);
+        continue;
+      }
+      samples.set(value, entry);
+      // A declared sample is a value the factory really emits, so it must not
+      // fall inside another factory's selector family either: `items-row-x`
+      // matches `[data-testid^="items-row-"]` just like a static value would.
+      scanPrefixes(entry, value);
     }
   }
 

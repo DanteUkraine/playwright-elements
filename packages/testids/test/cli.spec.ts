@@ -165,6 +165,32 @@ export const spark = defineTestId('crypto.sparkPoint', { type: 'factory', keyCod
     expect(invalid.diagnostics.map((d) => d.code)).toContain('INVALID_KEY');
   });
 
+  test('a bare key sample inside another factory family collides with both locations', () => {
+    const f = fixture({
+      'src/a.testids.ts': `import { defineTestId } from '@playwright-elements/testids'
+export const row = defineTestId('items.row', { type: 'factory' })
+export const ref = defineTestId('external.ref', { type: 'bare', keySamples: ['items-row-x'] })
+`,
+    });
+    // `ids.external.ref('items-row-x')` is matched by `selectors.items.row.family()`
+    // ([data-testid^="items-row-"]), so the declaration is ambiguous.
+    for (const command of ['generate', 'check']) {
+      const result = f.runJson(command);
+      expect(result.status, `${command} must reject the ambiguous sample`).toBe(2);
+      const collision = result.diagnostics.find((d) => d.code === 'PREFIX_COLLISION');
+      expect(collision, `${command} diagnostics: ${JSON.stringify(result.diagnostics)}`).toBeDefined();
+      expect(collision!.message).toContain('external.ref');
+      expect(collision!.message).toContain('items-row-x');
+      expect(collision!.related, 'both declaration locations').toBeDefined();
+    }
+    // A sample that stays outside every family is fine.
+    f.write('src/a.testids.ts', `import { defineTestId } from '@playwright-elements/testids'
+export const row = defineTestId('items.row', { type: 'factory' })
+export const ref = defineTestId('external.ref', { type: 'bare', keySamples: ['external-x'] })
+`);
+    expect(f.run('generate').status).toBe(0);
+  });
+
   test('brands: duplicate kind without sharedKind fails; sharedKind on all entries passes; leaf/group conflict', () => {
     const f = fixture({
       'src/a.testids.ts': `import { defineTestId } from '@playwright-elements/testids'
