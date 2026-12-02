@@ -1,0 +1,10 @@
+{
+  "title": "a stamp carrying another attribute name fails the strict build",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["UNSAFE_STAMP"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "parity": { "h1": { "data-pw": "app-hero" } }
+  }
+}

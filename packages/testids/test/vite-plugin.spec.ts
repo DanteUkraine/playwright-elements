@@ -1,13 +1,12 @@
 import { test, expect, chromium, type Browser } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BIN } from './cli-fixture';
+import { prepareFixture, type FixtureApp } from './toolchain';
 
 const FIXTURE = resolve(__dirname, 'fixtures/strict-app');
-const PKG = resolve(__dirname, '..');
 
 // Every string that must NOT appear anywhere in a strict production build:
 // test ID values/prefixes/paths, attribute names, helper names, library
@@ -48,34 +47,29 @@ const CONTROL_PATTERNS = [
   'defineTestId',
 ];
 
-let appDir: string | undefined;
-let installFailed = false;
+let app: FixtureApp | undefined;
 
+/**
+ * Fixture copy plus the real CLI run, so the whole chain is exercised:
+ * declarations -> generate-registry -> vite build. A broken toolchain or a
+ * failing CLI throws: this suite must never report green without running.
+ *
+ * The directory is re-created when it is gone: Playwright may enter `beforeAll`
+ * again for the same file in the same worker after `afterAll` already cleaned
+ * up, and a cached path would then point at a deleted directory.
+ */
 function prepareApp(): string {
-  if (appDir) return appDir;
-  const dir = mkdtempSync(join(tmpdir(), 'pe-vite-fixture-'));
-  cpSync(FIXTURE, dir, { recursive: true });
-  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'strict-fixture', private: true, type: 'module' }));
-  const install = spawnSync('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error', 'vite@^8', '@vitejs/plugin-react@latest', 'react@^19', 'react-dom@^19', 'typescript@~6.0'], {
-    cwd: dir,
-    encoding: 'utf8',
-    timeout: 240_000,
-  });
-  if (install.status !== 0) {
-    installFailed = true;
-    return dir;
+  if (!app || !existsSync(app.dir)) {
+    const fixture = prepareFixture('strict-app');
+    app = fixture;
+    const gen = spawnSync(process.execPath, [BIN, 'generate'], { cwd: fixture.dir, encoding: 'utf8', timeout: 60_000 });
+    if (gen.status !== 0) {
+      throw new Error(
+        `[testids] generate-registry failed in the strict-app fixture (exit ${gen.status}):\n${(gen.stderr ?? '') + (gen.stdout ?? '')}`,
+      );
+    }
   }
-  mkdirSync(join(dir, 'node_modules/@playwright-elements'), { recursive: true });
-  symlinkSync(PKG, join(dir, 'node_modules/@playwright-elements/testids'), 'dir');
-  // Run the real CLI in the fixture app to produce the generated registry —
-  // the full chain (declarations -> generate-registry -> vite build) is tested.
-  const gen = spawnSync(process.execPath, [BIN, 'generate'], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
-  if (gen.status !== 0) {
-    installFailed = true;
-    return dir;
-  }
-  appDir = dir;
-  return dir;
+  return app.dir;
 }
 
 function viteBuild(dir: string, env: Record<string, string> = {}): { status: number; stderr: string } {
@@ -85,7 +79,10 @@ function viteBuild(dir: string, env: Record<string, string> = {}): { status: num
     env: { ...process.env, ...env },
     timeout: 120_000,
   });
-  return { status: result.status ?? -1, stderr: result.stderr + (result.stdout ?? '') };
+  // A null status means the process never ran or was killed; without the error
+  // object that becomes an opaque -1 in the assertion message.
+  const spawnFailure = result.error ? `\nspawn failed: ${result.error.message}` : '';
+  return { status: result.status ?? -1, stderr: (result.stderr ?? '') + (result.stdout ?? '') + spawnFailure };
 }
 
 function distText(dir: string): string {
@@ -146,12 +143,16 @@ test.describe('testIdsPlugin({ strip: "strict" }) — real Vite build', () => {
   let browser: Browser;
 
   test.beforeAll(async () => {
+    // The shared toolchain installs on first use (about 90s) and is reused
+    // afterwards; the hook budget has to cover that cold path.
+    test.setTimeout(300_000);
     prepareApp();
     browser = await chromium.launch();
   });
   test.afterAll(async () => {
     await browser?.close();
-    if (appDir) rmSync(appDir, { recursive: true, force: true });
+    app?.cleanup();
+    app = undefined;
   });
 
   test('apply() flag matrix matches the emitter priority', () => {
@@ -175,7 +176,6 @@ test.describe('testIdsPlugin({ strip: "strict" }) — real Vite build', () => {
   });
 
   test('strict production build: artifacts carry no test metadata; DOM has no attribute; behavior intact', async () => {
-    test.skip(installFailed, 'npm registry unavailable');
     const dir = prepareApp();
     const build = viteBuild(dir);
     expect(build.status).toBe(0);
@@ -197,7 +197,6 @@ test.describe('testIdsPlugin({ strip: "strict" }) — real Vite build', () => {
   });
 
   test('strict build leaves ZERO test-ID residue in every artifact (js/css/html/maps)', () => {
-    test.skip(installFailed, 'npm registry unavailable');
     const dir = prepareApp();
     const build = viteBuild(dir);
     expect(build.status).toBe(0);
@@ -221,7 +220,6 @@ test.describe('testIdsPlugin({ strip: "strict" }) — real Vite build', () => {
   });
 
   test('production build with PE_TESTIDS=on keeps the attributes (E2E lane)', async () => {
-    test.skip(installFailed, 'npm registry unavailable');
     const dir = prepareApp();
     const build = viteBuild(dir, { PE_TESTIDS: 'on' });
     expect(build.status).toBe(0);
@@ -272,7 +270,6 @@ export default function App() {
 
   for (const [name, { app, code }] of Object.entries(negatives)) {
     test(`negative: ${name} fails the strict build with coordinates`, () => {
-      test.skip(installFailed, 'npm registry unavailable');
       const dir = prepareApp();
       writeFileSync(join(dir, 'src/App.tsx'), app);
       rmSync(join(dir, 'dist'), { recursive: true, force: true });
@@ -285,7 +282,6 @@ export default function App() {
   }
 
   test('custom attribute data-pw is policed and stripped in strict', () => {
-    test.skip(installFailed, 'npm registry unavailable');
     const dir = prepareApp();
     writeFileSync(join(dir, 'vite.config.ts'), `import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';

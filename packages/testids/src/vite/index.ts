@@ -28,11 +28,14 @@
  */
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { makeHelperResolver, unwrapped } from '../cli/resolve';
 import { GENERATOR_HEADER } from '../cli/model';
 import { loadTypescript, type Ts } from '../cli/tsload';
+import { danglingDiagnostic, findDanglingReferences } from './dangling';
+import { makePurityProver } from './purity';
+import { makeCanonical } from './symbols';
 
 /** Options for {@link testIdsPlugin}. */
 export interface TestIdsPluginOptions {
@@ -48,11 +51,16 @@ export interface TestIdsPluginOptions {
 interface ViteConfigLike {
   root: string;
   command: 'build' | 'serve';
-  build?: { sourcemap?: boolean | string };
+  build?: {
+    sourcemap?: boolean | string;
+    lib?: { entry?: unknown };
+    rollupOptions?: { input?: unknown };
+  };
 }
 
 interface HookContext {
   error(error: string | { message: string }): never;
+  getModuleIds?(): Iterable<string>;
 }
 
 interface TransformResult {
@@ -67,6 +75,7 @@ export interface TestIdsVitePlugin {
   configResolved(config: ViteConfigLike): void;
   buildStart(this: HookContext): Promise<void>;
   transform(this: HookContext, code: string, id: string): Promise<TransformResult | null>;
+  buildEnd(this: HookContext): void;
   generateBundle(this: HookContext, options: unknown, bundle: Record<string, unknown>): void;
   writeBundle(this: HookContext, options: { dir?: string }, bundle: Record<string, unknown>): void;
 }
@@ -77,12 +86,16 @@ const SOURCE_RE = /\.[cm]?[jt]sx?$/;
 interface Edit {
   start: number;
   end: number;
+  /** Replacement text; omitted means "delete the range". */
+  replacement?: string;
 }
 
 interface PluginError {
   file: string;
   pos: number;
   message: string;
+  /** Pre-computed `file:line:col` when the position belongs to rewritten code. */
+  loc?: string;
 }
 
 interface FileResult {
@@ -113,6 +126,68 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
 
   let root = process.cwd();
   let results = new Map<string, FileResult>();
+  let resolvedConfig: ViteConfigLike | undefined;
+  let analyzedFiles = new Set<string>();
+  let analyzedText = new Map<string, string>();
+
+  /** Every entry path a build can start from. */
+  const inputPaths = (input: unknown): string[] => {
+    if (typeof input === 'string') return [input];
+    if (Array.isArray(input)) return input.filter((entry): entry is string => typeof entry === 'string');
+    if (input && typeof input === 'object') return Object.values(input as Record<string, unknown>).filter((entry): entry is string => typeof entry === 'string');
+    return [];
+  };
+
+  /**
+   * Entries of the Vite module graph: explicit rollup input, a library entry, or
+   * the module scripts of index.html. These start the import walk; the tsconfig
+   * only contributes compiler options and path aliases.
+   */
+  const collectEntries = (config: ViteConfigLike | undefined, viteRoot: string): string[] => {
+    const configured = [...inputPaths(config?.build?.rollupOptions?.input), ...inputPaths(config?.build?.lib?.entry)];
+    if (configured.length) return configured.map((entry) => resolve(viteRoot, entry));
+    const html = join(viteRoot, 'index.html');
+    if (existsSync(html)) {
+      const text = readFileSync(html, 'utf8');
+      const srcs = [...text.matchAll(/<script[^>]+src=["']([^"']+)["']/g)]
+        .map((match) => match[1])
+        .filter((src) => !/^(?:[a-z]+:)?\/\//.test(src));
+      if (srcs.length) return srcs.map((src) => resolve(viteRoot, src.replace(/^\//, '')));
+    }
+    return [];
+  };
+
+  /**
+   * Syntactic import closure from the entries.
+   *
+   * This is the fix for the graph boundary: whatever Vite will build is what
+   * gets analysed - including a module that tsconfig `include` never mentions -
+   * and a file Vite never loads (a co-located test) is not analysed at all.
+   * Resolution uses the project's own compiler options, so path aliases work.
+   */
+  const collectClosure = (
+    ts: Ts,
+    entries: readonly string[],
+    options: import('typescript').CompilerOptions,
+  ): string[] => {
+    const seen = new Set<string>();
+    const queue = [...entries];
+    const limit = 5000;
+    while (queue.length && seen.size < limit) {
+      const file = resolve(queue.shift() as string);
+      if (seen.has(file) || !SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
+      if (!existsSync(file)) continue;
+      seen.add(file);
+      const pre = ts.preProcessFile(readFileSync(file, 'utf8'), true, true);
+      for (const imported of [...pre.importedFiles, ...pre.referencedFiles, ...pre.libReferenceDirectives]) {
+        const specifier = (imported as { fileName?: string }).fileName;
+        if (!specifier) continue;
+        const resolved = ts.resolveModuleName(specifier, file, options, ts.sys).resolvedModule?.resolvedFileName;
+        if (resolved && !resolved.includes('node_modules')) queue.push(resolved);
+      }
+    }
+    return [...seen];
+  };
 
   const analyzeAll = async (viteRoot: string): Promise<void> => {
     const ts: Ts = await loadTypescript();
@@ -126,21 +201,48 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       allowJs: true,
       skipLibCheck: true,
     };
-    let rootNames: string[] = ts.sys.readDirectory(viteRoot, ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'], ['node_modules', 'dist', 'build', 'coverage'], ['**/*']);
+    let configFiles: string[] = [];
     if (tsconfig) {
       const read = ts.readConfigFile(tsconfig, ts.sys.readFile);
       if (!read.error) {
         const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, viteRoot);
-        rootNames = parsed.fileNames;
+        configFiles = parsed.fileNames;
+        // A solution-style root config carries options and references only; its
+        // referenced projects supply the compiler settings the analysis needs.
+        for (const reference of parsed.projectReferences ?? []) {
+          const referenced = ts.readConfigFile(reference.path, ts.sys.readFile);
+          if (referenced.error) continue;
+          const referencedParsed = ts.parseJsonConfigFileContent(
+            referenced.config,
+            ts.sys,
+            dirname(reference.path),
+          );
+          compilerOptions = { ...compilerOptions, ...referencedParsed.options };
+        }
         compilerOptions = { ...compilerOptions, ...parsed.options };
       }
     }
-    const files = rootNames
-      .map((f) => resolve(f))
-      .filter((f) => SOURCE_RE.test(f) && !/\.d\.[cm]?ts$/.test(f) && !f.includes('node_modules'));
+
+    const entries = collectEntries(resolvedConfig, viteRoot);
+    let files = collectClosure(ts, entries, compilerOptions);
+    if (files.length === 0) {
+      // No entry found: fall back to the project's own sources, never to test
+      // files, so a co-located test cannot block a production build.
+      const candidates = configFiles.length
+        ? configFiles
+        : ts.sys.readDirectory(viteRoot, ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'], ['node_modules', 'dist', 'build', 'coverage'], ['**/*']);
+      files = candidates
+        .map((file) => resolve(file))
+        .filter((file) => SOURCE_RE.test(file) && !/\.d\.[cm]?ts$/.test(file) && !file.includes('node_modules') && !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file));
+    }
+
+    analyzedFiles = new Set(files);
+    analyzedText = new Map(files.map((file) => [file, readFileSync(file, 'utf8')]));
+
     const program = ts.createProgram({ rootNames: files, options: compilerOptions });
     const checker = program.getTypeChecker();
     const resolveHelper = makeHelperResolver(ts, checker);
+    const canonical = makeCanonical(ts, checker);
     const fileSet = new Set(files);
     const sources = new Map<string, import('typescript').SourceFile>();
     for (const f of files) {
@@ -211,6 +313,23 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       }
       return false;
     };
+    /** Same check for an arbitrary expression: `ids.weather.hero('w1')`, `keys.a.b(...)`. */
+    const isGeneratedRegistryRoot = (expression: import('typescript').Expression): boolean => {
+      const node = unwrapped(ts, expression);
+      if (ts.isIdentifier(node)) return rootIsGeneratedRegistry(node);
+      if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) return isGeneratedRegistryRoot(node.expression);
+      if (ts.isCallExpression(node) && !node.questionDotToken) return isGeneratedRegistryRoot(node.expression);
+      return false;
+    };
+    const proveStampArgument = makePurityProver({
+      ts,
+      checker,
+      unwrapped: (expression) => unwrapped(ts, expression),
+      resolveHelper,
+      canonical,
+      isGeneratedRegistryRoot,
+    });
+
     const locOf = (file: string, pos: number): string => {
       const source = sources.get(file);
       const rel = relative(root, file).split('\\').join('/');
@@ -219,18 +338,111 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return `${rel}:${lc.line + 1}:${lc.character + 1}`;
     };
 
-    const findReferences = (symbol: import('typescript').Symbol): { node: import('typescript').Node; file: string }[] => {
-      const refs: { node: import('typescript').Node; file: string }[] = [];
+    const removedNamesByFile = new Map<string, Set<string>>();
+    const recordRemovedName = (file: string, name: string): void => {
+      let names = removedNamesByFile.get(file);
+      if (!names) removedNamesByFile.set(file, (names = new Set()));
+      names.add(name);
+    };
+
+    /**
+     * References to a symbol.
+     *
+     * `canonicalize` matches through import aliases and re-export chains, which
+     * is what makes a read in another module visible. Liveness of a *local*
+     * import binding must not canonicalize: otherwise any other file's use of the
+     * same target would keep this binding alive.
+     */
+    const findReferences = (
+      symbol: import('typescript').Symbol,
+      canonicalize: boolean,
+    ): { node: import('typescript').Node; file: string; source: import('typescript').SourceFile }[] => {
+      const refs: { node: import('typescript').Node; file: string; source: import('typescript').SourceFile }[] = [];
       for (const source of program.getSourceFiles()) {
         const file = resolve(source.fileName);
         if (!fileSet.has(file) || source.isDeclarationFile) continue;
         const visit = (node: import('typescript').Node): void => {
-          if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) refs.push({ node, file });
+          if (ts.isIdentifier(node)) {
+            const found = checker.getSymbolAtLocation(node);
+            const matches = canonicalize ? Boolean(found) && canonical(found) === symbol : found === symbol;
+            if (matches) refs.push({ node, file, source });
+          }
           ts.forEachChild(node, visit);
         };
         visit(source);
       }
       return refs;
+    };
+
+    /**
+     * What a reference means for the removal decision. Only `runtime` blocks it:
+     * specifier names, type positions, consumed stamps and ranges inside another
+     * removed declaration do not keep a declaration alive.
+     */
+    const classifyReference = (
+      ref: { node: import('typescript').Node; source: import('typescript').SourceFile },
+      declarationName: import('typescript').Node,
+    ): 'stamp' | 'import' | 'export' | 'type' | 'removed' | 'runtime' => {
+      if (ref.node === declarationName) return 'removed';
+      const pos = ref.node.getStart(ref.source);
+      if (inRanges(consumedByFile.get(resolve(ref.source.fileName)) ?? [], pos)) return 'stamp';
+      if (inRanges(removedDeclRangesByFile.get(resolve(ref.source.fileName)) ?? [], pos)) return 'removed';
+      const parent = ref.node.parent;
+      if (ts.isImportSpecifier(parent) && (parent.name === ref.node || parent.propertyName === ref.node)) return 'import';
+      if (ts.isNamespaceImport(parent) && parent.name === ref.node) return 'import';
+      if (ts.isExportSpecifier(parent) && (parent.name === ref.node || parent.propertyName === ref.node)) return 'export';
+      // Type positions are erased before runtime and cannot dangle.
+      for (
+        let node: import('typescript').Node | undefined = ref.node.parent;
+        node && !ts.isStatement(node);
+        node = node.parent
+      ) {
+        if (node.kind >= ts.SyntaxKind.FirstTypeNode && node.kind <= ts.SyntaxKind.LastTypeNode) return 'type';
+      }
+      return 'runtime';
+    };
+
+    const effectFreeModules = new Map<string, boolean>();
+
+    /** True when the resolved package manifest declares `"sideEffects": false`. */
+    const packageDeclaresNoSideEffects = (resolvedFile: string): boolean => {
+      let dir = dirname(resolvedFile);
+      for (let depth = 0; depth < 12; depth++) {
+        const manifest = join(dir, 'package.json');
+        if (existsSync(manifest)) {
+          try {
+            return (JSON.parse(readFileSync(manifest, 'utf8')) as { sideEffects?: unknown }).sideEffects === false;
+          } catch {
+            return false;
+          }
+        }
+        const parent = dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+      return false;
+    };
+
+    /**
+     * True when importing the module provably only reads: our own generated
+     * registry, or a package that declares `"sideEffects": false`. A local module
+     * is never assumed inert, so a removed import keeps `import '...'` instead of
+     * silently dropping a module whose evaluation the application depends on.
+     */
+    const isEffectFreeModule = (moduleName: string, fromFile: string): boolean => {
+      const key = `${dirname(fromFile)}|${moduleName}`;
+      const cached = effectFreeModules.get(key);
+      if (cached !== undefined) return cached;
+      let verdict = false;
+      const resolved = ts.resolveModuleName(moduleName, fromFile, compilerOptions, ts.sys).resolvedModule?.resolvedFileName;
+      if (resolved) {
+        const source = program.getSourceFile(resolved);
+        const text = source ? source.text : existsSync(resolved) ? readFileSync(resolved, 'utf8') : '';
+        if (text.startsWith(GENERATOR_HEADER)) verdict = true;
+        else if (!moduleName.startsWith('.')) verdict = packageDeclaresNoSideEffects(resolved);
+      }
+      effectFreeModules.set(key, verdict);
+      return verdict;
     };
 
     // Pass A: JSX stamps (testIdProps spreads, testIdValue bindings, raw attrs).
@@ -239,26 +451,51 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
           for (const attr of node.attributes.properties) {
             if (ts.isJsxAttribute(attr)) {
-              if (attr.name.getText(source) === attribute) {
-                errors.push({ file, pos: attr.getStart(source), message: `RAW_ATTRIBUTE: raw ${attribute} attribute is not allowed in a strict build; use {...testIdProps(id)}` });
-                continue;
-              }
               const init = attr.initializer;
+              // A supported binding is recognised before the raw-attribute rule:
+              // `data-testid={testIdValue(id)}` names the policed attribute but is
+              // the allowed form, not a violation.
               if (init && ts.isJsxExpression(init) && init.expression) {
                 const expr = unwrapped(ts, init.expression);
                 if (ts.isCallExpression(expr) && resolveHelper(expr.expression) === 'testIdValue') {
+                  if (attr.name.getText(source) !== attribute) {
+                    errors.push({ file, pos: attr.getStart(source), message: `UNSAFE_STAMP: testIdValue must be bound to "${attribute}"` });
+                    continue;
+                  }
                   if (expr.arguments.length !== 1) {
                     errors.push({ file, pos: attr.getStart(source), message: 'UNSAFE_STAMP: testIdValue takes exactly one argument' });
                     continue;
                   }
                   consumed(file).push([expr.arguments[0].getStart(source), expr.arguments[0].getEnd()]);
                   edits(file).push({ start: attr.getStart(source), end: attr.getEnd() });
+                  continue;
                 }
+              }
+              if (attr.name.getText(source) === attribute) {
+                errors.push({ file, pos: attr.getStart(source), message: `RAW_ATTRIBUTE: raw ${attribute} attribute is not allowed in a strict build; use {...testIdProps(id)}` });
+                continue;
               }
               continue;
             }
             if (!ts.isJsxSpreadAttribute(attr)) continue;
             const spread = unwrapped(ts, attr.expression);
+            // A statically known key inside a spread is a raw attribute too:
+            // `{...{'data-testid': x}}` used to pass straight into the bundle.
+            if (ts.isObjectLiteralExpression(spread)) {
+              for (const property of spread.properties) {
+                if (!ts.isPropertyAssignment(property)) continue;
+                const name = property.name;
+                const literal = ts.isStringLiteralLike(name) || ts.isIdentifier(name) ? name.text : undefined;
+                if (literal === attribute) {
+                  errors.push({
+                    file,
+                    pos: property.getStart(source),
+                    message: `RAW_ATTRIBUTE: ${attribute} inside a JSX spread is not allowed in a strict build; use {...testIdProps(id)}`,
+                  });
+                }
+              }
+              continue;
+            }
             if (!ts.isCallExpression(spread) || resolveHelper(spread.expression) !== 'testIdProps') continue;
             const [idArg, attrArg, ...extra] = spread.arguments;
             if (extra.length || !idArg) {
@@ -272,31 +509,21 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                 continue;
               }
             }
-            // The ID expression must be provably test-only.
-            const checkPure = (expr: import('typescript').Expression): boolean => {
-              const e = unwrapped(ts, expr);
-              if (ts.isIdentifier(e) || ts.isStringLiteralLike(e) || ts.isNumericLiteral(e)) return true;
-              if (ts.isPropertyAccessExpression(e) && !e.questionDotToken) return checkPure(e.expression);
-              if (ts.isCallExpression(e) && !e.questionDotToken) {
-                let callee = unwrapped(ts, e.expression);
-                if (resolveHelper(callee) === 'defineTestId') return true;
-                while (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) callee = unwrapped(ts, callee.expression);
-                if (ts.isIdentifier(callee)) {
-                  const sym = checker.getSymbolAtLocation(callee);
-                  if (sym && removedSymbols.has(sym)) return true;
-                  const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
-                  if (decl && ts.isVariableDeclaration(decl) && decl.initializer) {
-                    const init = unwrapped(ts, decl.initializer);
-                    if (ts.isCallExpression(init) && resolveHelper(init.expression) === 'defineTestId') return true;
-                  }
-                  if (rootIsGeneratedRegistry(callee)) return true;
-                }
-                return false;
-              }
-              return false;
-            };
-            if (!checkPure(idArg)) {
-              errors.push({ file, pos: attr.getStart(source), message: 'SIDE_EFFECT: the testIdProps argument contains a call that cannot be proven test-only; move it out or restructure' });
+            if (!attrArg && attribute !== 'data-testid') {
+              // The runtime default is data-testid, which the configured attribute
+              // no longer matches: the E2E lane would look for an attribute that
+              // the stamp never emits.
+              errors.push({
+                file,
+                pos: attr.getStart(source),
+                message: `UNSAFE_STAMP: the stamp omits the attribute name and would emit "data-testid" while the plugin polices "${attribute}"; pass "${attribute}" explicitly`,
+              });
+              continue;
+            }
+            // Deleting the stamp deletes its argument: prove that is safe.
+            const verdict = proveStampArgument(idArg);
+            if (!verdict.ok) {
+              errors.push({ file, pos: verdict.node.getStart(source), message: `SIDE_EFFECT: ${verdict.reason}` });
               continue;
             }
             consumed(file).push([idArg.getStart(source), idArg.getEnd()]);
@@ -318,28 +545,38 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           if (ts.isCallExpression(init) && !init.questionDotToken) {
             const helper = resolveHelper(init.expression);
             if (helper === 'defineTestId' || helper === 'defineTestIdScope') {
-              const symbol = checker.getSymbolAtLocation(node.name);
+              const symbol = canonical(checker.getSymbolAtLocation(node.name));
               if (symbol) {
                 let safe = true;
-                for (const ref of findReferences(symbol)) {
-                  const refSource = sources.get(ref.file);
-                  if (!refSource) continue;
-                  const pos = ref.node.getStart(refSource);
-                  if (inRanges(consumedByFile.get(ref.file) ?? [], pos)) continue;
-                  const parent = ref.node.parent;
-                  if ((ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) && parent.name === ref.node) continue;
-                  if (inRanges(removedDeclRangesByFile.get(ref.file) ?? [], pos)) continue;
-                  if (ref.file === file && ref.node === node.name) continue;
-                  errors.push({ file: ref.file, pos, message: `TESTID_IN_BUSINESS_CODE: "${ref.node.getText(refSource)}" is used outside a test ID stamp; keep the use and restructure, or drop it` });
+                for (const ref of findReferences(symbol, true)) {
+                  const kind = classifyReference(ref, node.name);
+                  if (kind !== 'runtime') continue;
+                  errors.push({
+                    file: ref.file,
+                    pos: ref.node.getStart(ref.source),
+                    message: `TESTID_IN_BUSINESS_CODE: "${ref.node.getText(ref.source)}" is used outside a test ID stamp; keep the use and restructure, or drop it`,
+                  });
                   safe = false;
                 }
                 if (safe) {
                   removedSymbols.add(symbol);
+                  recordRemovedName(file, node.name.text);
                   const statement = node.parent.parent;
                   if (ts.isVariableStatement(statement) && statement.declarationList.declarations.length === 1) {
                     removedRanges(file).push([statement.getStart(source), statement.getEnd()]);
                     consumed(file).push([statement.getStart(source), statement.getEnd()]);
                     edits(file).push({ start: statement.getStart(source), end: statement.getEnd() });
+                  } else if (ts.isVariableStatement(statement)) {
+                    // Declarators are a comma-separated list: drop the separator on
+                    // the side the removed entry actually has, or the statement is
+                    // left with a dangling comma and stops parsing.
+                    const declarations = [...statement.declarationList.declarations];
+                    const index = declarations.indexOf(node as import('typescript').VariableDeclaration);
+                    const start = index > 0 ? declarations[index - 1].getEnd() : node.getStart(source);
+                    const end = index > 0 ? node.getEnd() : declarations[index + 1].getStart(source);
+                    removedRanges(file).push([node.getStart(source), node.getEnd()]);
+                    consumed(file).push([node.getStart(source), node.getEnd()]);
+                    edits(file).push({ start, end });
                   } else {
                     removedRanges(file).push([node.getStart(source), node.getEnd()]);
                     consumed(file).push([node.getStart(source), Math.min(node.getEnd() + 1, source.text.length)]);
@@ -353,6 +590,64 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         ts.forEachChild(node, visit);
       };
       visit(source);
+    }
+
+    // Pass B2: a local const that only deleted stamps read is stamp-only itself.
+    // `const key = keys.items.row('BTC', 42)` otherwise keeps the generated
+    // registry in the module graph even though nothing surviving reads the value.
+    const removeStampOnlyConsts = (): boolean => {
+      let changed = false;
+      for (const [file, source] of sources) {
+        if (changed) break;
+        const visit = (node: import('typescript').Node): void => {
+          if (changed) return;
+          if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name) || !node.initializer) {
+            ts.forEachChild(node, visit);
+            return;
+          }
+          const symbol = canonical(checker.getSymbolAtLocation(node.name));
+          if (!symbol || removedSymbols.has(symbol)) {
+            ts.forEachChild(node, visit);
+            return;
+          }
+          const initializer = unwrapped(ts, node.initializer);
+          const registryDerived = ts.isCallExpression(initializer)
+            ? isGeneratedRegistryRoot(initializer.expression)
+            : isGeneratedRegistryRoot(initializer);
+          if (!registryDerived) {
+            ts.forEachChild(node, visit);
+            return;
+          }
+          const refs = findReferences(symbol, true).filter((ref) => ref.node !== node.name);
+          const stampOnly = refs.every((ref) => inRanges(consumedByFile.get(ref.file) ?? [], ref.node.getStart(ref.source)));
+          if (!stampOnly) {
+            ts.forEachChild(node, visit);
+            return;
+          }
+          removedSymbols.add(symbol);
+          recordRemovedName(file, node.name.text);
+          const statement = node.parent.parent;
+          if (ts.isVariableStatement(statement) && statement.declarationList.declarations.length === 1) {
+            removedRanges(file).push([statement.getStart(source), statement.getEnd()]);
+            consumed(file).push([statement.getStart(source), statement.getEnd()]);
+            edits(file).push({ start: statement.getStart(source), end: statement.getEnd() });
+          } else if (ts.isVariableStatement(statement)) {
+            const declarations = [...statement.declarationList.declarations];
+            const index = declarations.indexOf(node);
+            const start = index > 0 ? declarations[index - 1].getEnd() : node.getStart(source);
+            const end = index > 0 ? node.getEnd() : declarations[index + 1].getStart(source);
+            removedRanges(file).push([node.getStart(source), node.getEnd()]);
+            consumed(file).push([node.getStart(source), node.getEnd()]);
+            edits(file).push({ start, end });
+          }
+          changed = true;
+        };
+        visit(source);
+      }
+      return changed;
+    };
+    while (removeStampOnlyConsts()) {
+      // one removal per sweep keeps the recorded ranges valid
     }
 
     // Pass C: drop import/export specifiers that are dead (aliased to a removed
@@ -372,57 +667,70 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
               if (spec.isTypeOnly) continue;
               const sym = checker.getSymbolAtLocation(spec.name);
               if (!sym) continue;
-              let aliased = sym;
-              if (sym.flags & ts.SymbolFlags.Alias) {
-                try {
-                  aliased = checker.getAliasedSymbol(sym);
-                } catch {
-                  continue;
-                }
-              }
-              if (removedSymbols.has(aliased)) {
+              if (removedSymbols.has(canonical(sym) ?? sym)) {
                 removed.push(spec);
                 continue;
               }
-              const refs = findReferences(sym);
-              const live = refs.some((ref) => {
-                const refSource = sources.get(ref.file);
-                if (!refSource) return false;
-                const pos = ref.node.getStart(refSource);
-                if (inRanges(consumedByFile.get(ref.file) ?? [], pos)) return false;
-                if (ref.node.parent === spec) return false;
-                return true;
+              // Liveness is about this binding only, so it must NOT canonicalize:
+              // another file's use of the same target does not keep it alive.
+              const live = findReferences(sym, false).some((ref) => {
+                if (ref.node === spec.name) return false;
+                const pos = ref.node.getStart(ref.source);
+                return !inRanges(consumedByFile.get(ref.file) ?? [], pos);
               });
               if (!live) removed.push(spec);
             }
             if (!clause.name && removed.length === bindings.elements.length) {
-              // No default import and every named specifier is gone: remove the
-              // whole statement so the module leaves the browser graph.
-              edits(file).push({ start: node.getStart(source), end: node.getEnd() });
+              const specifier = node.moduleSpecifier;
+              const moduleName = ts.isStringLiteralLike(specifier) ? specifier.text : undefined;
+              // Dropping the statement is only safe when the module provably has
+              // no side effects; otherwise its evaluation is kept in place.
+              if (moduleName && !isEffectFreeModule(moduleName, file)) {
+                edits(file).push({
+                  start: node.getStart(source),
+                  end: node.getEnd(),
+                  replacement: `import '${moduleName}';`,
+                });
+              } else {
+                edits(file).push({ start: node.getStart(source), end: node.getEnd() });
+              }
+              for (const spec of removed) recordRemovedName(file, spec.name.text);
             } else {
-              for (const spec of removed) removeSpecifier(spec);
+              for (const spec of removed) {
+                removeSpecifier(spec);
+                recordRemovedName(file, spec.name.text);
+              }
             }
           }
         }
-        if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause) && !node.moduleSpecifier) {
+        if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
+          const clause = node.exportClause;
+          // A re-export of a removed declaration names something that no longer
+          // exists, so it has to go with it - whether it is local or from a module.
           const removed: import('typescript').ExportSpecifier[] = [];
-          for (const spec of node.exportClause.elements) {
+          for (const spec of clause.elements) {
             const sym = checker.getSymbolAtLocation(spec.name);
             if (!sym) continue;
-            let aliased = sym;
-            if (sym.flags & ts.SymbolFlags.Alias) {
-              try {
-                aliased = checker.getAliasedSymbol(sym);
-              } catch {
-                continue;
-              }
-            }
-            if (removedSymbols.has(aliased)) removed.push(spec);
+            if (removedSymbols.has(canonical(sym) ?? sym)) removed.push(spec);
           }
-          if (removed.length === node.exportClause.elements.length) {
-            edits(file).push({ start: node.getStart(source), end: node.getEnd() });
+          if (removed.length === clause.elements.length && removed.length > 0) {
+            const specifier = node.moduleSpecifier;
+            const moduleName = specifier && ts.isStringLiteralLike(specifier) ? specifier.text : undefined;
+            if (moduleName && !isEffectFreeModule(moduleName, file)) {
+              edits(file).push({
+                start: node.getStart(source),
+                end: node.getEnd(),
+                replacement: `export {} from '${moduleName}';`,
+              });
+            } else {
+              edits(file).push({ start: node.getStart(source), end: node.getEnd() });
+            }
+            for (const spec of removed) recordRemovedName(file, spec.name.text);
           } else {
-            for (const spec of removed) removeSpecifier(spec);
+            for (const spec of removed) {
+              removeSpecifier(spec);
+              recordRemovedName(file, spec.name.text);
+            }
           }
         }
         ts.forEachChild(node, visit);
@@ -430,15 +738,26 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       visit(source);
     }
 
-    // Apply edits per file; record errors.
+    // Apply edits per file, then verify the rewritten text: a name removed from a
+    // file must not survive in it.
     for (const [file, source] of sources) {
       const fileEdits = editsByFile.get(file) ?? [];
       let code: string | null = null;
       if (fileEdits.length) {
         const sorted = [...fileEdits].sort((a, b) => b.start - a.start);
         let out = source.text;
-        for (const edit of sorted) out = out.slice(0, edit.start) + out.slice(edit.end);
+        for (const edit of sorted) out = out.slice(0, edit.start) + (edit.replacement ?? '') + out.slice(edit.end);
         code = out;
+        const rel = relative(root, file).split('\\').join('/');
+        const removed = removedNamesByFile.get(file) ?? new Set<string>();
+        for (const dangling of findDanglingReferences(ts, removed, file, out)) {
+          errors.push({
+            file,
+            pos: 0,
+            loc: `${rel}:${dangling.line}:${dangling.character}`,
+            message: danglingDiagnostic(dangling),
+          });
+        }
       }
       results.set(file, { code, errors: errors.filter((e) => e.file === file) });
     }
@@ -448,7 +767,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       else results.set(error.file, { code: null, errors: [error] });
     }
     // Any file with errors fails the build as a whole.
-    const allErrors = [...new Set(errors.map((e) => `${locOf(e.file, e.pos)} ${e.message}`))];
+    const allErrors = [...new Set(errors.map((e) => `${e.loc ?? locOf(e.file, e.pos)} ${e.message}`))];
     if (allErrors.length) {
       const err = new Error(
         `[playwright-elements/testids] strict build failed:\n${allErrors.map((m) => `  ${m}`).join('\n')}`,
@@ -470,17 +789,47 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     },
     configResolved(config) {
       root = config.root;
+      resolvedConfig = config;
     },
     async buildStart() {
       await analyzeAll(root);
     },
+    /**
+     * The plan must reflect the file as it is now. In dev a module changes
+     * between requests while `buildStart` already ran, and returning the startup
+     * plan handed Vite the old text; the on-disk content decides instead.
+     */
     async transform(_code, id) {
       const file = resolve(id.split('?')[0]);
       if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file)) return null;
       if (file.includes('node_modules')) return null;
+      if (existsSync(file) && analyzedText.get(file) !== readFileSync(file, 'utf8')) {
+        await analyzeAll(root);
+      }
       const result = results.get(file);
       if (!result || result.code === null) return null;
       return { code: result.code, map: null };
+    },
+    /**
+     * Every module Vite really built must have been analysed. A module the import
+     * walk cannot see (a glob import, a generated specifier) would otherwise ship
+     * untransformed, so the strict build fails instead.
+     */
+    buildEnd() {
+      if (!strict || typeof this.getModuleIds !== 'function') return;
+      const orphans = new Set<string>();
+      for (const id of this.getModuleIds()) {
+        const file = resolve(id.split('?')[0]);
+        if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
+        if (!existsSync(file) || analyzedFiles.has(file)) continue;
+        orphans.add(relative(root, file).split('\\').join('/'));
+      }
+      if (orphans.size) {
+        this.error(
+          `[playwright-elements/testids] UNANALYZED_MODULE: strict build found modules outside the analysed graph: ${[...orphans].sort().join(', ')}. ` +
+            'The import walk cannot see them, so they would ship unstripped; import them statically.',
+        );
+      }
     },
     generateBundle(_options, bundle) {
       // Never leak removed source text or identifier names through source maps.

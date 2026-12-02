@@ -1,0 +1,9 @@
+{
+  "title": "a module only reachable through import.meta.glob fails the strict build instead of shipping",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["UNANALYZED_MODULE"] },
+    "e2e": { "build": "ok" },
+    "text": { "section": "Ready" }
+  }
+}

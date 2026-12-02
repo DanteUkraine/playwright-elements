@@ -1,0 +1,27 @@
+{
+  "title": "a getter read inside a stamp argument must not vanish in production",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok-or-error",
+      "codes": [
+        "SIDE_EFFECT",
+        "UNSAFE_STAMP"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Read"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    },
+    "forbiddenInProd": [
+      "app-retry",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

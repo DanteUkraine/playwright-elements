@@ -1,0 +1,84 @@
+/**
+ * Unit contract of the post-transform dangling-reference net.
+ *
+ * The net exists because a bundle that keeps a removed name throws
+ * `ReferenceError` in production while every build step reports success. These
+ * cases pin the two halves of the decision: which identifier positions are real
+ * reads, and which are declarations or names that merely look like one.
+ *
+ * The adapter only ever runs in a child process, so it is measured in `lib/`
+ * (see check-coverage.sh). Importing the built module keeps this spec's
+ * coverage on the artifact that ships instead of the source it was built from.
+ */
+
+import { test, expect } from '@playwright/test';
+import * as ts from 'typescript';
+import { danglingDiagnostic, findDanglingReferences, type DanglingReference } from '../lib/vite/dangling';
+
+const find = (removed: string[], file: string, code: string): DanglingReference[] =>
+  findDanglingReferences(ts, new Set(removed), file, code);
+
+test.describe('findDanglingReferences', () => {
+  test('reports a removed name that is still read in JSX', () => {
+    const code = `export default function App() {\n  return <h1>{panel}</h1>;\n}\n`;
+    const found = find(['panel'], 'App.tsx', code);
+    expect(found).toEqual([{ name: 'panel', line: 2, character: 15 }]);
+  });
+
+  test('reports a plain expression read with its coordinates', () => {
+    const code = `const label = 'x';\nconsole.log(panel);\n`;
+    expect(find(['panel'], 'main.ts', code)).toEqual([{ name: 'panel', line: 2, character: 13 }]);
+  });
+
+  test('an empty removal set is never a finding', () => {
+    expect(find([], 'App.tsx', 'export const x = panel;')).toEqual([]);
+  });
+
+  test('a name declared again in the result is a different binding', () => {
+    const code = `export const panel = 'kept';\nexport const title = panel;\n`;
+    expect(find(['panel'], 'App.ts', code)).toEqual([]);
+  });
+
+  test('declaration positions are not reads', () => {
+    const code = [
+      `export const panel = 1;`,
+      `function panelFn(panel: string) {`,
+      `  const { panel: renamed } = { panel: 'v' };`,
+      `  return renamed;`,
+      `}`,
+      `export { panelFn };`,
+    ].join('\n');
+    expect(find(['panel'], 'App.ts', code)).toEqual([]);
+  });
+
+  test('member, key and attribute positions are not reads of the removed name', () => {
+    const code = [
+      `const box = { panel: 1 };`,
+      `const shorthand = { panel };`,
+      `export const a = box.panel;`,
+      `export const b = box['panel'];`,
+      `export const c = <div panel="x" />;`,
+      `export const shorthandValue = shorthand;`,
+    ].join('\n');
+    // `shorthand` is itself declared here, so only the object keys are left - and
+    // a key is a name, not a read.
+    expect(find(['panel', 'shorthand'], 'App.tsx', code)).toEqual([]);
+  });
+
+  test('import specifiers are declarations, so a live import is not dangling', () => {
+    const code = `import { panel } from './declarations';\nexport const title = panel;\n`;
+    expect(find(['panel'], 'App.ts', code)).toEqual([]);
+  });
+
+  test('a namespace read of the removed name is reported', () => {
+    const code = `export const value = panel.hero;\n`;
+    expect(find(['panel'], 'App.ts', code)).toEqual([{ name: 'panel', line: 1, character: 22 }]);
+  });
+
+  test('diagnostic text names the reference and the consequence', () => {
+    const message = danglingDiagnostic({ name: 'panel', line: 3, character: 5 });
+    expect(message).toContain('DANGLING_REFERENCE');
+    expect(message).toContain('"panel"');
+    expect(message).toContain('production bundle');
+  });
+});

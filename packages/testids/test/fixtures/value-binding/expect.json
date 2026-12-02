@@ -1,0 +1,21 @@
+{
+  "title": "testIdValue bound to the configured attribute is a supported stamp",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-root"
+    },
+    "forbiddenInProd": [
+      "app-root"
+    ]
+  }
+}

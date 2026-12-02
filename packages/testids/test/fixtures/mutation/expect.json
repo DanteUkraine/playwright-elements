@@ -1,0 +1,27 @@
+{
+  "title": "a mutation inside a factory argument must not vanish in production",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok-or-error",
+      "codes": [
+        "SIDE_EFFECT",
+        "UNSAFE_STAMP"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Before After"
+    },
+    "attributes": {
+      "h1": "app-retry-Before After"
+    },
+    "forbiddenInProd": [
+      "app-retry",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

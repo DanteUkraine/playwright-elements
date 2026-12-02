@@ -1,0 +1,21 @@
+{
+  "title": "an aliased import used only for a stamp is not business code",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-root"
+    },
+    "forbiddenInProd": [
+      "app-root"
+    ]
+  }
+}
