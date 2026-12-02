@@ -340,6 +340,32 @@ runtime emitter: `PE_TESTIDS=on` keeps attributes even in a production build
 to `vite build` only. The DOM-only mode above remains available for other
 bundlers; a webpack/Babel adapter is a future addition.
 
+A stamp argument is deleted with the stamp, so it must be provably deletable:
+literals, reads of bindings, plain data, and calls to the package's own pure
+builders (`defineTestId`, `sid`, `factory`, `ns`, generated-registry
+projections) whose arguments are deletable in turn. A call to your code, a
+property read that may run a getter, `await`, `new`, an assignment, `++` or
+`delete` is rejected with `SIDE_EFFECT` pointing at the exact sub-expression;
+compute it into a `const` before the element and the stamp stays legal. A
+declaration reached through an alias, namespace import or re-export chain is
+still matched, and a read of it outside a stamp fails with
+`TESTID_IN_BUSINESS_CODE` at the usage line. When the last imported name of a
+module goes, the import keeps evaluating it (`import './x';`) unless the module
+is this package, a generated registry, or a package that declares
+`"sideEffects": false`.
+
+Two consequences worth knowing before a release:
+
+- A local `const` computed from the generated registry
+  (`const key = keys.items.row('BTC', 42)` before `testIdProps(row(key))`) is
+  removed together with the stamp when nothing else reads it, so `keys` and the
+  registry module leave the bundle instead of shipping alongside a stripped DOM.
+  If the value has a real business use, it stays and is emitted unchanged.
+- A stamp that omits the attribute name is rejected with `UNSAFE_STAMP` when
+  `attribute` is configured to something other than `data-testid`: the runtime
+  default would emit an attribute the strict build does not police. Pass the
+  configured name explicitly.
+
 ## The model in one minute
 
 ```text

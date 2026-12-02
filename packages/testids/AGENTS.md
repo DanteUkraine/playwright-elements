@@ -75,7 +75,11 @@ Grammar (strictly validated by the CLI; violations get `file:line:col`):
   `aliasPrefixes` and cross-checked by `assertNoPrefixCollisions`.
 - `keySamples`: `[1, '1', ['BTC', 42]]` — serialized key samples checked for
   collisions (`KEY_COLLISION`, `INVALID_KEY`). Plain factory: `f(1) === f('1')`;
-  `bare(0) === '0'`.
+  `bare(0) === '0'`. A sample is a value the factory really emits, so it is also
+  matched against other factories' `prefix + '-'` selectors: a bare
+  `keySamples: ['items-row-x']` inside `defineTestId('items.row', { type:
+  'factory' })` fails with `PREFIX_COLLISION` and both declaration locations.
+  Bare keys that are not declared as samples are outside static checking.
 - `keyCodec` (factory only): `['string', 'number']` — composite key tuple.
   Emits `keys.<path>(symbol, time)` with strict tuple typing; wire format
   `v1` + segments `<s|n><UTF-16 length>:<value>` (`-0` ≠ `0`, number ≠ string,
@@ -138,7 +142,13 @@ npx generate-registry --version           # prints package version
   `aliasPrefixes` → directed aliases, `bareFactory`, local `ns<K>()`,
   `unsafeId('literal')` (kept as externally-owned static with a note),
   comments → `note`, `<string>` → `kindMode: 'generic'`, `'string'` →
-  `kind: 'string'`, repeated kinds → `sharedKind`. Unsupported expressions →
+  `kind: 'string'`, repeated kinds → `sharedKind`. Literal arguments are
+  evaluated with the PUBLIC builder's rules, not with a local join:
+  `sid('market', '', 'label')` → `market-label` (empty parts drop), and an
+  argument the builder would throw on (`sid('')`, empty first part) is reported
+  as unsupported instead of guessed. A comment above a declaration is kept as
+  `note` and never costs it its `aliasPrefixes`; pending aliases are resolved
+  by dot path, so a moved or annotated declaration keeps its directed alias. Unsupported expressions →
   `MIGRATE_UNSUPPORTED`, result marked `incomplete: true`, exit 2, source file
   untouched. Syntax errors → `MIGRATE_SYNTAX`, exit 2.
 - `discover`: JSX inventory with statuses `registered` (statically bound to a
@@ -207,9 +217,32 @@ export default defineConfig({
   Preserves `onClick`, `key`, `ref`, ARIA, other spreads and their order, and
   unrelated module side effects.
 - FAILS the strict build (with `file:line:col`) on: raw `data-testid`/custom
-  attribute (`RAW_ATTRIBUTE`), stamp with mismatched attribute
-  (`UNSAFE_STAMP`), test ID used in business logic (`TESTID_IN_BUSINESS_CODE`),
-  unproven side-effecting argument (`SIDE_EFFECT`).
+  attribute (`RAW_ATTRIBUTE`, including a statically known key inside a JSX
+  object spread), stamp with mismatched attribute or with the attribute name
+  omitted while `attribute` is configured (`UNSAFE_STAMP`), test ID used in
+  business logic (`TESTID_IN_BUSINESS_CODE`), unproven side-effecting argument
+  (`SIDE_EFFECT`), and a name that survives its own removal
+  (`DANGLING_REFERENCE`, a post-transform net). A module in the bundle that the
+  analysis never saw fails with `UNANALYZED_MODULE` instead of shipping.
+- A local `const` computed from the generated registry that only removed stamps
+  read (`const key = keys.items.row('BTC', 42)`) is removed with them, so the
+  registry module leaves the graph; a business read keeps it unchanged.
+- Deletable stamp argument — the whole expression is removed with the stamp, so
+  only an expression whose evaluation has no observable effect is accepted:
+  literals, template literals with deletable substitutions, reads of bindings,
+  plain data (object/array literals of literals, or a `const` bound to one), and
+  calls to pure builders (`defineTestId`, `defineTestIdScope`, `sid`, `factory`,
+  `bareFactory`, `unsafeId`, `ns`, generated-registry projections) whose own
+  arguments are deletable. Anything else — a call to user code, a property read
+  that may run a getter, `await`, `new`, an assignment, `++`, `delete`, a
+  conditional — fails with `SIDE_EFFECT` naming the offending sub-expression and
+  asking to compute it into a `const` before the element.
+- Declarations and imports are matched through aliases, namespace imports and
+  re-export chains; a read in another module blocks the removal and reports
+  `TESTID_IN_BUSINESS_CODE` at the usage line.
+- When the last imported name of a module goes, the import keeps its evaluation
+  (`import './x';`, `export {} from './x';`) unless the module is this package, a
+  generated registry, or a package declaring `"sideEffects": false`.
 - Flag priority matches the emitter: `PE_TESTIDS=on` keeps attributes in a
   production build (E2E lane), `PE_TESTIDS=off` strips even in dev, otherwise
   stripping applies to `vite build` only.
@@ -229,7 +262,7 @@ export default defineConfig({
 | `DUPLICATE_KIND` | brand reused without `sharedKind` on all entries | add `sharedKind: true` to each, or change kind |
 | `DUPLICATE_VALUE` | same static DOM value in two entries | change value; same-name fields under different roots are scoped in DOM |
 | `LEAF_AND_GROUP` | a path is both an ID and a group | restructure paths |
-| `PREFIX_COLLISION` | factory `prefix+'-'` matches another entry | rename, or add directed `aliases` with `reason` on both sides for equal prefixes |
+| `PREFIX_COLLISION` | factory `prefix+'-'` matches another entry, including a declared `keySamples` value | rename, or add directed `aliases` with `reason` on both sides for equal prefixes |
 | `INVALID_ALIAS` | alias target missing/not overlapping/duplicate | point at a real overlapping entry |
 | `KEY_COLLISION` / `INVALID_KEY` | key sample serializes to a used value / bad type-arity | fix samples or use `keyCodec` |
 | `DUPLICATE_SCOPE` / `INVALID_SCOPE` / `SCOPE_CYCLE` | scope name/target/mode/cycle invalid | fix the scope declaration |
@@ -237,7 +270,7 @@ export default defineConfig({
 | `UNOWNED_OUTPUT` / `UNSAFE_OUTPUT` / `PATH_OUTSIDE_ROOT` | unsafe output path | choose a fresh path inside the project |
 | `OUTPUT_LOCKED` (exit 3) | another run holds the lock | check the lock owner before removing a stale lock |
 | `TYPESCRIPT_MISSING` (exit 2) | compiler API unavailable | `npm i -D typescript` |
-| `RAW_ATTRIBUTE` / `UNSAFE_STAMP` / `SIDE_EFFECT` / `TESTID_IN_BUSINESS_CODE` | strict build violations | use `testIdProps(defineTestId(...))`, keep IDs out of business logic, extract side-effecting calls |
+| `RAW_ATTRIBUTE` / `UNSAFE_STAMP` / `SIDE_EFFECT` / `TESTID_IN_BUSINESS_CODE` / `DANGLING_REFERENCE` | strict build violations | use `testIdProps(defineTestId(...))`, keep IDs out of business logic, extract side-effecting calls |
 | `DECLARATION_PATH` / `DECLARATION_GRAMMAR` / `DECLARATION_TYPE` / `UNKNOWN_OPTION` / `DUPLICATE_OPTION` | declaration grammar violation | use literal options only |
 
 ## 7. CI integration (recommended)

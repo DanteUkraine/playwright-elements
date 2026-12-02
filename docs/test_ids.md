@@ -228,8 +228,11 @@ const locationId = defineTestId('weather.locationName');
   composite `keyCodec` tuples). `npx generate-registry check` is the read-only
   CI gate (exit `1` on drift). Exit codes: `0` ok, `1` check drift, `2` invalid
   input/incomplete `migrate`, `3` I/O or lock. `migrate --from <file>` converts
-  a legacy handwritten `ids` registry; `discover` inventories JSX stamps
-  (`registered | candidate | missing | unresolved`).
+  a legacy handwritten `ids` registry — with the public builder's own semantics:
+  `sid('market', '', 'label')` becomes `market-label`, `aliasPrefixes` survive a
+  comment above the declaration, and an argument the builder would reject
+  (`sid('')`) is reported as unsupported instead of guessed. `discover`
+  inventories JSX stamps (`registered | candidate | missing | unresolved`).
 - Scopes: declare `defineTestIdScope({ name, parent, target, ... })` from
   `playwright-elements/testIds/registry` (or
   `@playwright-elements/testids/registry`); the generator emits
@@ -241,7 +244,11 @@ const locationId = defineTestId('weather.locationName');
   code itself (declarations, stamps, unused imports) from the bundle — not just
   the DOM attribute — while `PE_TESTIDS=on` still keeps attributes for a
   production E2E lane. Unsafe leftovers (raw `data-testid`, test IDs in business
-  logic, side-effect expressions) fail the strict build with coordinates.
+  logic, side-effect expressions) fail the strict build with coordinates. A
+  stamp argument is removed with the stamp, so it must be a literal, a read, a
+  plain value, or a call to the package's own pure builders; a getter read, an
+  assignment or any other call is rejected and should be computed into a `const`
+  before the element.
 - CI gate (GitHub Actions):
 
 ```yaml

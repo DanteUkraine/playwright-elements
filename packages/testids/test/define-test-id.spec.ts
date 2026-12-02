@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { defineTestId, testIdPathToValue, testIdProps, testIdValue, type TestId, type IdFactory } from '../src/builder';
+import { defineTestIdScope, isTestIdScope } from '../src/registry';
 
 test.describe('testIdPathToValue (deterministic kebab-case)', () => {
   test('camelCase segments', () => {
@@ -81,5 +82,19 @@ test.describe('defineTestId type-level contract', () => {
     expect(b('a')).toBe('market-watchlist-row-a');
     expect(notPath('a')).toBe('market-watchlist-row-a');
     expect(g).toBe('any-thing');
+  });
+});
+
+test.describe('isTestIdScope', () => {
+  test('accepts a marker built by defineTestIdScope', () => {
+    const scope = defineTestIdScope({ name: 'heroLocation', parent: 'app.hero', target: 'app.location' });
+    expect(isTestIdScope(scope)).toBe(true);
+  });
+
+  test('rejects values that only look like a scope', () => {
+    expect(isTestIdScope({ name: 'heroLocation', parent: ['app', 'hero'], target: ['app', 'location'] })).toBe(false);
+    expect(isTestIdScope('pe/testids/scope')).toBe(false);
+    expect(isTestIdScope(null)).toBe(false);
+    expect(isTestIdScope(undefined)).toBe(false);
   });
 });
