@@ -25,6 +25,11 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: Install dependencies
         run: npm ci
+      - name: Cache fixture toolchain
+        uses: actions/cache@v4
+        with:
+          path: node_modules/.cache/pe-testids-toolchain
+          key: pe-testids-toolchain-${{ runner.os }}-node${{ matrix.node }}-${{ hashFiles('packages/testids/test/toolchain.ts') }}
       - name: Install browsers
         run: npm run install:browsers
       - name: Build
@@ -41,6 +46,10 @@ jobs:
       - name: Run test ids package tests
         run: npm run test:unit --workspace @playwright-elements/testids
         timeout-minutes: 5
+      - name: Coverage gate (package)
+        if: matrix.platform == 'ubuntu-latest' && matrix.node == '22'
+        run: npm run ci:check-coverage
+        timeout-minutes: 10
       - name: Run integration tests
         run: npm run integration:test
         timeout-minutes: 15
@@ -59,6 +68,11 @@ jobs:
           bun-version: 1.4.5
       - name: Install dependencies
         run: bun install
+      - name: Cache fixture toolchain
+        uses: actions/cache@v4
+        with:
+          path: node_modules/.cache/pe-testids-toolchain
+          key: pe-testids-toolchain-${{ runner.os }}-bun-${{ hashFiles('packages/testids/test/toolchain.ts') }}
       - name: Install browsers
         run: npm run install:browsers
       - name: Build

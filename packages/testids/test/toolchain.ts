@@ -1,0 +1,141 @@
+/**
+ * Shared toolchain for the strict-build fixtures.
+ *
+ * A strict-build fixture needs Vite, React and TypeScript. Installing them per
+ * test put the npm registry on the hot path of the narrowest and most important
+ * suite, and a registry outage degraded into `test.skip` — a green run with no
+ * coverage of the adapter at all. The toolchain is installed once per
+ * (spec, Node major, platform), reused by every fixture, and a preparation
+ * failure is a hard error.
+ *
+ * `PE_TESTIDS_TOOLCHAIN=/path/to/toolchain` (a directory whose root holds
+ * `node_modules`) skips installation entirely — use it for offline runs.
+ */
+
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+
+const PKG_ROOT = resolve(__dirname, '..');
+const CACHE_ROOT = resolve(__dirname, '../../../node_modules/.cache/pe-testids-toolchain');
+const FIXTURES = join(__dirname, 'fixtures');
+
+/** Exact specs the fixtures build against; changing them invalidates the cache. */
+export const TOOLCHAIN_SPEC = [
+  'vite@^8',
+  '@vitejs/plugin-react@latest',
+  'react@^19',
+  'react-dom@^19',
+  'typescript@~6.0',
+];
+
+const cacheKey = (): string =>
+  createHash('sha256')
+    .update(
+      JSON.stringify({
+        spec: TOOLCHAIN_SPEC,
+        node: process.versions.node.split('.')[0],
+        platform: process.platform,
+      }),
+    )
+    .digest('hex')
+    .slice(0, 12);
+
+let toolchain: string | undefined;
+
+const hasVite = (modules: string): boolean => existsSync(join(modules, 'vite/package.json'));
+
+/**
+ * Returns the shared toolchain directory: one `node_modules` with Vite, React,
+ * TypeScript and this package linked in. Installs on first use, then reuses.
+ */
+export function prepareToolchain(): string {
+  if (toolchain) return toolchain;
+
+  const override = process.env.PE_TESTIDS_TOOLCHAIN;
+  const dir = override ? resolve(override) : join(CACHE_ROOT, cacheKey());
+  const modules = join(dir, 'node_modules');
+
+  if (!hasVite(modules)) {
+    if (override) {
+      throw new Error(
+        `[testids] PE_TESTIDS_TOOLCHAIN=${dir} is not a prepared toolchain (no node_modules/vite). ` +
+          `Point it at a directory built from: npm install ${TOOLCHAIN_SPEC.join(' ')}`,
+      );
+    }
+    // Install into a private staging directory and publish it with a rename:
+    // parallel workers may race here, and a half-written toolchain must never
+    // be visible under the cache key.
+    mkdirSync(CACHE_ROOT, { recursive: true });
+    const staging = `${dir}.staging-${process.pid}`;
+    rmSync(staging, { recursive: true, force: true });
+    mkdirSync(staging, { recursive: true });
+    // npm resolves the nearest package.json: without this, the repo root is
+    // treated as the parent project and the install walks the whole workspace.
+    writeFileSync(join(staging, 'package.json'), JSON.stringify({ name: 'pe-testids-toolchain', private: true }));
+    const install = spawnSync(
+      'npm',
+      ['install', '--no-audit', '--no-fund', '--loglevel=error', '--prefix', staging, ...TOOLCHAIN_SPEC],
+      { cwd: staging, encoding: 'utf8', timeout: 300_000 },
+    );
+    if (install.status !== 0) {
+      rmSync(staging, { recursive: true, force: true });
+      throw new Error(
+        `[testids] fixture toolchain install failed (exit ${install.status ?? 'null'}):\n` +
+          `  npm install ${TOOLCHAIN_SPEC.join(' ')}\n` +
+          `  cwd: ${staging}\n` +
+          `${(install.stderr ?? '') + (install.stdout ?? '')}`,
+      );
+    }
+    try {
+      renameSync(staging, dir);
+    } catch {
+      // Another worker published first; keep theirs.
+      rmSync(staging, { recursive: true, force: true });
+    }
+    if (!hasVite(modules)) {
+      throw new Error(`[testids] fixture toolchain at ${dir} is incomplete after install (no node_modules/vite)`);
+    }
+  }
+
+  // The package under test is linked once into the shared tree, so every
+  // fixture resolves it exactly as a consumer would.
+  const link = join(modules, '@playwright-elements/testids');
+  if (!existsSync(link)) {
+    mkdirSync(dirname(link), { recursive: true });
+    symlinkSync(PKG_ROOT, link, 'dir');
+  }
+
+  toolchain = dir;
+  return dir;
+}
+
+export interface FixtureApp {
+  /** Absolute path of the fixture copy. */
+  readonly dir: string;
+  /** Removes the fixture copy. Safe to call twice. */
+  cleanup(): void;
+}
+
+/**
+ * Copies a fixture from `test/fixtures` into a temp directory and gives it the
+ * shared `node_modules`. Each fixture gets its own copy so Vite's optimizer
+ * cache and build output never cross between tests or workers.
+ */
+export function prepareFixture(name: string): FixtureApp {
+  const source = join(FIXTURES, name);
+  if (!existsSync(source)) {
+    throw new Error(`[testids] unknown fixture "${name}" (expected ${source})`);
+  }
+  const shared = join(prepareToolchain(), 'node_modules');
+  const dir = mkdtempSync(join(tmpdir(), `pe-${basename(name)}-`));
+  cpSync(source, dir, { recursive: true });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: `pe-${name}`, private: true, type: 'module' }));
+  cpSync(shared, join(dir, 'node_modules'), { recursive: true, dereference: false });
+  return {
+    dir,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
