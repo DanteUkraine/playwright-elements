@@ -1,0 +1,23 @@
+{
+  "title": "testIdValue over a hand-written registry leaves the production graph too",
+  "status": "known-defect",
+  "defect": "the bound stamp is removed but the value it carried survives in the artifact",
+  "reason": "same stamp-only gate as the spread form: the const and the registry module are kept",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "registry-hero-zzz"
+    },
+    "forbiddenInProd": [
+      "registry-hero-zzz"
+    ]
+  }
+}

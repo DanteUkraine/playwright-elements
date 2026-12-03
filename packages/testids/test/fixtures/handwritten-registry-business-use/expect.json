@@ -1,0 +1,24 @@
+{
+  "title": "a registry value rendered in the UI must not ship silently",
+  "status": "known-defect",
+  "defect": "the build succeeds and the test ID reaches the production artifact through business code",
+  "reason": "removal is only planned for defineTestId declarations; a stamp-only check must leave the const and report the live read",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "TESTID_IN_BUSINESS_CODE",
+        "RETAINED_TEST_ID"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "registry-hero-zzz"
+    },
+    "attributes": {
+      "h1": "registry-hero-zzz"
+    }
+  }
+}
