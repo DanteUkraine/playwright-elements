@@ -326,8 +326,10 @@ test-ID *metadata* (values, prefixes, registry keys, scope metadata) from the
 bundled JavaScript, add the strict Vite plugin. Production then carries no test
 attributes at all, so application logic must never read one: key an animation or
 a persisted state by an identifier you own (`data-card-id`, a store key), never
-by `element.dataset.testid` - that read works in the E2E lane and breaks in
-production:
+by `element.dataset.testid` or `getAttribute('data-testid')` - that read works in
+the E2E lane and compares `null` in production, which is how a drag-and-drop
+board reorders the wrong card. Pass your own attribute from the component, read
+it where the logic needs an identity, and let the stamp stay a test hook:
 
 ```typescript
 import { defineConfig } from 'vite';
@@ -367,18 +369,27 @@ arguments of every call in the chain, not only the outermost one. Reading a fiel
 is not an effect: `ids.card.shell(entry.id)` and
 ``ids.crypto.sparkPoint(`${symbol}-${point.openTime}`)`` are legal, and the
 adapter resolves the property so that it refuses only what really runs code - a
-`get id()` accessor, a getter behind a structural type
-(`const row: { id: string } = { get id() { ... } }`), a call to your code, an
-implicit `toString` of a non-primitive inside a template, a key expression
-computed inside a literal, `await`, `new`, an assignment, `++` or `delete`. Those are rejected with `SIDE_EFFECT` pointing at the exact
-sub-expression; compute it into a `const` before the element and the stamp stays
-legal. A
+`get id()` accessor, a call to your code, `await`, `new`, an assignment, `++` or
+`delete`. The proof follows the *value*, because a type describes the shape of a
+result and not how it is produced: a getter is caught when the object is a local
+literal (`const row: { id: string } = { get id() { ... } }`), when a local
+function returns it (`getRow(): { id: string }`), and when it reaches a child
+through props (the parent's call site is read). A conversion is refused the same
+way: an implicit `toString` of a non-primitive inside a template, `obj + ''`, a
+substitution of an `any`/`unknown` value (neither proves a primitive) and a key
+expression computed inside a literal. Those are rejected with `SIDE_EFFECT`
+pointing at the exact sub-expression. Hoisting does not buy safety here - the
+`const` would go with the stamp - so pass a plain value, or keep the read in code
+that survives (`{label}`, a prop, state). A
 declaration reached through an alias, namespace import or re-export chain is
 still matched, and a read of it outside a stamp fails with
 `TESTID_IN_BUSINESS_CODE` at the usage line. When the last imported name of a
 module goes, the import keeps evaluating it (`import './x';`) unless the module
 is this package, a generated registry, or a package that declares
-`"sideEffects": false`.
+`"sideEffects": false`. The module counts as effect-free only when it can do
+nothing but declare: a namespace (an IIFE whose exported consts are assigned on
+import), a computed class member name, a decorator, an enum member initialiser, a
+static block and a top-level `if` all keep the import alive.
 
 The analysed set is the Vite module graph, not the tsconfig file list: files
 reached through `import.meta.glob(...)` or a template/concatenated `import()`
@@ -408,13 +419,28 @@ Two consequences worth knowing before a release:
   `TESTID_IN_BUSINESS_CODE`. If you keep IDs in a plain object, name the module
   `*.testids.ts` to opt in.
 - In a Vite **library build** the entry module's exported declarations are the
-  package itself: `export const version`, `export default defaults` and anything
-  they read are kept, because a library has no consumer code to keep them alive.
-  Stamps inside the same entry are still stripped.
+  package itself: `export const version`, `export default defaults`, a later
+  `const title = ...; export { title }` and a re-export from another module
+  (`export { title } from './config'`) and anything they read are kept, because a
+  library has no consumer code to keep them alive. Stamps inside the same entry
+  are still stripped. The post-transform net reads positions, not names: a
+  clause that re-exports from a module binds from that module, so removing the
+  matching local import is not a dangling read.
 - A raw attribute can also arrive through a spread: an inline literal
   (`{...{'data-testid': x}}`), a computed but statically known key
-  (`{...{['data-testid']: x}}`), a nested spread and a const-bound local object
-  are all resolved and refused (`RAW_ATTRIBUTE`).
+  (`{...{['data-testid']: x}}`), a nested spread, a const-bound local object and
+  an object a local helper returns (`{...attrs()}`) are all resolved and refused
+  (`RAW_ATTRIBUTE`). A key only counts as known when a `const` fixes it: `let key
+  = 'data-safe'` that is reassigned before the element is a computed key. An
+  object the build cannot read (a parameter, an import, a call into another
+  module) stays legal here; the artifact scan is what covers it.
+- The HTML entry is read as HTML: attribute names are case-insensitive, and a
+  comment or a text node that mentions `data-testid` is not an attribute. A
+  `DATA-TESTID` written in `index.html` still fails with `index.html:line:col`.
+- One statement is decided once. Two declarators in one `const` can leave through
+  different passes (a `defineTestId` declaration and a stamp-only key): either
+  every declarator goes and the statement goes with them, or the survivors keep a
+  valid list.
 - The last line of defence is the artifact itself: the plugin knows every ID the
   declarations and builder calls can emit and refuses to write a chunk that still
   contains one, naming the declaration and the file (`RETAINED_TEST_ID`). The

@@ -234,19 +234,27 @@ export default defineConfig({
   reads of bindings **and of data fields**, plain data, and pure builder calls
   whose arguments are proven **for every link of the chain** — not only the
   outermost call. Reading a field is not an effect, so `ids.card.shell(entry.id)`
-  and ``ids.crypto.sparkPoint(`${symbol}-${point.openTime}`)`` are legal. Three
-  effects hide behind a type and are refused even though the type looks like
-  data: a real `get id()` accessor, a getter on a value the program constructs
-  (`const row: { id: string } = { get id() {...} }` — the type lies, the concrete
-  object decides), an implicit `ToString` of a value that may define `toString`
-  (a template substitution of a non-primitive), and a key expression computed
-  inside a literal (`{ [label += ' x']: v }`). Writes (`=`, `+=`, `++`,
-  `delete`), `new`, `await`, tagged templates and calls into user code stay
-  refused. Tests: `test/vite-purity.spec.ts` (rules), `test/vite-transform.spec.ts`
-  (through the adapter), `fixtures/registry-field-reads` (the accepted shapes) and
+  and ``ids.crypto.sparkPoint(`${symbol}-${point.openTime}`)`` are legal. The
+  proof follows the *value*, because a type describes the shape of a result and
+  never how it is produced. A getter is therefore refused in every frame the
+  analysis can see: a local literal (`const row: { id: string } = { get id()
+  {...} }`), what a local function returns (`getRow(): { id: string }`), and what
+  a component receives as a prop — the parent's JSX call site supplies the value
+  the child reads. A conversion is refused the same way: an implicit `ToString` of
+  a non-primitive in a template, the concatenation `obj + ''`, an `any`/`unknown`
+  substitution (neither proves a primitive) and a key expression computed inside a
+  literal (`{ [label += ' x']: v }`). Writes (`=`, `+=`, `++`, `delete`), `new`,
+  `await`, tagged templates and calls into user code stay refused. The advice is
+  the honest one: hoisting does not make such a read safe — the `const` would go
+  with the stamp — so pass a plain value or keep the read in code that survives.
+  A value the analysis cannot follow (an import, an API result, a callback
+  parameter such as `entries.map((entry) => ...)`) stays a data read. Tests:
+  `test/vite-purity.spec.ts` (rules), `test/vite-transform.spec.ts` (through the
+  adapter), `fixtures/registry-field-reads` (the accepted shapes) and
   `fixtures/stamp-getter-structural`, `fixtures/stamp-key-coercion`,
-  `fixtures/stamp-computed-key` (the refused ones, with the E2E lane proving the
-  behaviour the removal would have dropped).
+  `fixtures/stamp-computed-key`, `fixtures/stamp-getter-call`,
+  `fixtures/stamp-getter-prop`, `fixtures/stamp-implicit-conversion` (the refused
+  ones, with the E2E lane proving the behaviour the removal would have dropped).
 - A hand-written registry needs positive evidence: at least one leaf built by a
   package builder (`sid`/`factory`/`bareFactory`/`unsafeId`/`ns`/`defineTestId`)
   or a `*.testids.ts` module. Shape alone is not evidence — a module-level config
@@ -267,27 +275,45 @@ export default defineConfig({
   write from the read (`label += ' After'; const key = label`,
   `fixtures/hoisted-write-side-effect`, `fixtures/hoisted-assignment-split`); a
   write in an inner call of a builder chain is proven like any other argument
-  (`fixtures/stamp-chain-side-effect`). Tests: `fixtures/library-mode-exports`,
-  and the library entry case in `fixtures/registry-field-reads`.
+  (`fixtures/stamp-chain-side-effect`). The post-transform net reads positions,
+  not names: `export { title } from './config'` binds from that module, so
+  removing the local `import { title } from './config'` is not a
+  `DANGLING_REFERENCE`, while a local `export { title }` over a removed binding
+  still is. Tests: `fixtures/library-mode-exports` (all four export shapes), and
+  the library entry case in `fixtures/registry-field-reads`.
+- One statement is decided once. Declarators of one `const` can leave through
+  different passes (a `defineTestId` declaration and a stamp-only key): if every
+  declarator leaves, the statement goes with them, and a surviving list keeps
+  valid separators and its comments (`fixtures/stamp-two-declarators`,
+  `fixtures/stamp-mixed-declarators`).
 - A local module is dropped with its last import only when evaluating it cannot
   do anything but declare. The test is a whitelist: declarations, type-only
   statements, and imports/re-exports whose own target is inert. Any control flow
   (a top-level `if`, `for`, `try`), an expression statement, a static block or an
   initializer that calls/constructs/awaits/assigns is an effect, and so is a
   re-export of a module that has one — a barrel (`export { stamp } from './tick'`)
-  is not inert merely because it only re-exports. Otherwise the import survives as
-  `import './x';` so the module effect still runs. Tests:
+  is not inert merely because it only re-exports. Every import-time mechanism
+  counts, not only an expression statement: a namespace (an IIFE whose exported
+  consts are assigned when the module evaluates), a computed member name in a
+  class (computed at definition even for an instance member), a decorator, an
+  enum member initialiser (`enum E { A = f() }`), a class `static {}` block, a
+  heritage expression and an `import x = require('y')`. Otherwise the import
+  survives as `import './x';` so the module effect still runs. Tests:
   `fixtures/reexport-side-effect`, `fixtures/reexport-transitive-effect`,
-  `fixtures/reexport-top-level-if`, and the transform cases in
+  `fixtures/reexport-top-level-if`, `fixtures/reexport-namespace-effect`,
+  `fixtures/reexport-class-member-effect`, and the transform cases in
   `test/vite-transform.spec.ts`.
 - FAILS the strict build (with `file:line:col`) on: raw `data-testid`/custom
   attribute (`RAW_ATTRIBUTE`, including a statically known key inside a JSX
   object spread: an inline literal, a computed but statically known key, a nested
-  spread, a const-bound local object), a spread **object literal** whose key is
-  computed at runtime (it could be the policed attribute and no static rule can
-  exclude it), the attribute written in the HTML entry (`RETAINED_ATTRIBUTE` at
-  `index.html:line:col`; Vite emits HTML after `generateBundle`, so
-  `transformIndexHtml` is the hook), the attribute name reaching a chunk through a
+  spread, a const-bound local object, an object a local helper returns), a spread
+  **object literal** whose key is computed at runtime (it could be the policed
+  attribute and no static rule can exclude it; only a `const` fixes a key, so a
+  reassigned `let` is a computed key), the attribute written in the HTML entry
+  (`RETAINED_ATTRIBUTE` at `index.html:line:col`; Vite emits HTML after
+  `generateBundle`, so `transformIndexHtml` is the hook, and the scan reads HTML
+  as HTML — names are case-insensitive while a comment or a text node that
+  mentions the attribute is not one), the attribute name reaching a chunk through a
   spread the analysis could not read (`RETAINED_ATTRIBUTE`), stamp with
   mismatched attribute or with the attribute name
   omitted while `attribute` is configured (`UNSAFE_STAMP`), test ID used in
@@ -316,8 +342,19 @@ never read one. An animation keyed by `element.dataset.testid`, a persisted
 (`PE_TESTIDS=on` keeps the attribute) and in production (it is gone) — the same
 code with two behaviours, and the production one is the bug. Key by an
 identifier the application owns (`data-card-id`, a store key, a row id) and let
-the attribute stay a test hook. Fixture:
-`fixtures/dom-attribute-not-a-business-key`.
+the attribute stay a test hook. Fixtures:
+`fixtures/dom-attribute-not-a-business-key`, and
+`fixtures/flip-drag-card-keys` with `test/flip-drag.spec.ts` — a board whose drag
+reorder compares `data-card-id` of the dragged card with the drop target,
+asserted by a real drag in Chromium in both lanes (identical keys, zero
+attributes in production, expected stamps in the E2E lane, `a b c` → `b a c`).
+
+A product that compares the stamped attribute (Info Board's board FLIP read
+`getAttribute('data-testid')` and compared it with `drag.id`) must be refactored
+before it upgrades the factory: pass a stable `data-card-id` from the card shell,
+read it in the grid and compare that. The library PR cannot fix it — the
+attribute is genuinely gone from production — so the product MR owes the change
+and the `flip-drag-card-keys` fixture is the shape to copy.
 
 - The analysed set is the Vite module graph, not the tsconfig file list: the walk
   starts at the real entries (rollup input, library entry, `index.html` scripts)

@@ -252,17 +252,25 @@ const locationId = defineTestId('weather.locationName');
   (including a data field such as `entry.id`, and the arguments of every call in
   a builder chain), a plain value, or a call to the package's own pure builders;
   a real `get id()` accessor, a value whose implicit `toString` may run code
-  (a template substitution of a non-primitive), a key expression computed inside
-  a literal, an assignment, or a call to your own code is rejected and should be
-  computed into a `const` before the element. A spread object literal whose key
-  is computed at runtime is refused (it could be the policed attribute), while
-  property forwarding (`{...props}`) stays legal, and the attribute written in
-  the HTML entry fails the build with `index.html:line:col`. The artifact scan is
+  (a template substitution of a non-primitive, an `any`/`unknown` substitution,
+  `obj + ''`), a key expression computed inside a literal, an assignment, or a
+  call to your own code is rejected. The proof follows the value, not its type: a
+  getter is caught in a local literal, in what a local function returns, and in
+  what a parent passes to a child as a prop. Hoisting such a read into a `const`
+  does not help - the `const` would go with the stamp - so pass a plain value or
+  keep the read in code that survives. A spread object literal whose key is
+  computed at runtime is refused (it could be the policed attribute), so is an
+  object a local helper returns, while property forwarding (`{...props}`) stays
+  legal. The HTML entry is read as HTML - names are case-insensitive and a
+  comment that mentions the attribute is not one - and a written attribute fails
+  the build with `index.html:line:col`. The artifact scan is
   collision-aware: a value the application also uses as ordinary data (a CSS
   class that spells the same string) is not reported as residue, while the
   attribute name is refused unconditionally. Because production carries no
   attributes, application code must never read one — key your own logic by an
-  identifier you own (`data-card-id`), not by `data-testid`.
+  identifier you own (`data-card-id`) and read that, never
+  `getAttribute('data-testid')`: the stamped read works in the E2E lane and
+  compares `null` in production.
 - The same removal applies to the registry, not only to the stamp: a hand-written
   `sid`/`factory` registry a stamp alone reads leaves the bundle exactly like a
   generated one, and a read that survives is `TESTID_IN_BUSINESS_CODE`. A
@@ -270,7 +278,11 @@ const locationId = defineTestId('weather.locationName');
   `*.testids.ts` module), never by shape: a module-level config object of plain
   data is application data. Removal follows the stamps, so a declaration nothing
   reads is kept — and in a Vite library build the entry module's exports
-  (`version`, `defaults`) are the public surface and are never removed. The
+  (`version`, `defaults`, a later `export { title }`, a re-export from another
+  module) are the public surface and are never removed. A module that only
+  re-exports keeps evaluating unless it provably can only declare: a namespace, a
+  computed class member name, a decorator, an enum initialiser, a static block or
+  a top-level `if` keeps its import. The
   emitted chunks are then checked against every ID the analysis knows, so a value
   that still reaches the artifact fails the build with `RETAINED_TEST_ID` (naming
   the declaration and the chunk) instead of shipping quietly. The same scan
