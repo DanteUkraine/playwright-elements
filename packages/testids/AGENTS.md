@@ -211,6 +211,9 @@ export default defineConfig({
 - Runs `enforce: 'pre'` (AST transform BEFORE JSX lowering), analyzes the
   whole project once with the TS checker (aliases/namespace/re-exports;
   shadowed locals are not helpers).
+- Validated against Vite 8.4.1, `@vitejs/plugin-react` 6.3.1, React 19.3.1 and
+  TypeScript 6.0.3 (pinned in `test/toolchain.ts`) on Node 22/24/26. Peers stay
+  open (`vite >=5`, `typescript >=5`) — do not narrow them to the tested set.
 - Removes: supported `testIdProps` JSX spreads, `testIdValue` bindings,
   `defineTestId`/`defineTestIdScope` declarations, and imports left unused —
   so the library and the generated registry leave the browser graph entirely.

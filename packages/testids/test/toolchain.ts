@@ -22,13 +22,20 @@ const PKG_ROOT = resolve(__dirname, '..');
 const CACHE_ROOT = resolve(__dirname, '../../../node_modules/.cache/pe-testids-toolchain');
 const FIXTURES = join(__dirname, 'fixtures');
 
-/** Exact specs the fixtures build against; changing them invalidates the cache. */
+/**
+ * Exact specs the fixtures build against; changing them invalidates the cache.
+ *
+ * Pinned, not floating: a release candidate has to be validated against one set
+ * of versions, and `latest`/`^` silently changed the toolchain between runs. The
+ * peer ranges stay open (`vite >=5`, `typescript >=5`) - pinning here is about
+ * reproducibility, not about narrowing what consumers may install.
+ */
 export const TOOLCHAIN_SPEC = [
-  'vite@^8',
-  '@vitejs/plugin-react@latest',
-  'react@^19',
-  'react-dom@^19',
-  'typescript@~6.0',
+  'vite@8.4.1',
+  '@vitejs/plugin-react@6.3.1',
+  'react@19.3.1',
+  'react-dom@19.3.1',
+  'typescript@6.0.3',
 ];
 
 const cacheKey = (): string =>

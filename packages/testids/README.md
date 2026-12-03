@@ -138,6 +138,11 @@ production dependency when your application components import it directly:
 npm install @playwright-elements/testids
 ```
 
+Validated against Vite 8.4.1, `@vitejs/plugin-react` 6.3.1, React 19.3.1 and
+TypeScript 6.0.3 on Node 22/24/26 (Linux, macOS, Windows). The peer ranges stay
+open (`vite >= 5`, `typescript >= 5`): those are the versions the adapter and the
+CLI are tested against, not a restriction on what you may install.
+
 ## Quick start
 
 ```typescript
