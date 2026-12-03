@@ -14,7 +14,7 @@ import { test, expect } from '@playwright/test';
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { testIdsPlugin } from '../lib/vite/index';
+import { sanitizeInlineMaps, testIdsPlugin } from '../lib/vite/index';
 
 const dirs: string[] = [];
 
@@ -200,6 +200,8 @@ test.describe('source map sanitising', () => {
     const dir = project({ 'src/App.tsx': 'export {};\n' });
     const out = join(dir, 'dist', 'assets');
     mkdirSync(out, { recursive: true });
+    const script = join(out, 'app.js');
+    writeFileSync(script, 'console.log(1);\n//# sourceMappingURL=app.js.map');
     const mapFile = join(out, 'app.js.map');
     writeFileSync(mapFile, JSON.stringify(map));
     const plugin = testIdsPlugin({ strip: 'strict' });
@@ -212,5 +214,60 @@ test.describe('source map sanitising', () => {
     const written = JSON.parse(readFileSync(mapFile, 'utf8')) as { sourcesContent: unknown[]; names: string[] };
     expect(written.sourcesContent).toEqual([null]);
     expect(written.names).toEqual([]);
+  });
+});
+
+test.describe('inline source maps on disk', () => {
+  const encode = (map: unknown): string => Buffer.from(JSON.stringify(map), 'utf8').toString('base64');
+  const decode = (code: string): { sourcesContent: unknown[]; names: string[] } => {
+    const payload = code.split('base64,')[1];
+    return JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as { sourcesContent: unknown[]; names: string[] };
+  };
+  const removable = {
+    version: 3,
+    sources: ['src/App.tsx'],
+    sourcesContent: ["const hero = 'app-hero';"],
+    names: ['app-hero', 'testIdProps'],
+    mappings: '',
+  };
+
+  test('sanitizeInlineMaps cleans the payload and keeps the code around it', () => {
+    const code = `const a = 1;\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,${encode(removable)}`;
+    const out = sanitizeInlineMaps(code);
+    expect(out.startsWith('const a = 1;')).toBe(true);
+    expect(out).toContain('charset=utf-8;base64,');
+    expect(decode(out).sourcesContent).toEqual([null]);
+    expect(decode(out).names).toEqual([]);
+    expect(JSON.stringify(decode(out))).not.toContain('app-hero');
+  });
+
+  test('a map with nothing to remove is left byte-identical', () => {
+    const clean = { ...removable, sourcesContent: [null], names: [] };
+    const code = `//# sourceMappingURL=data:application/json;base64,${encode(clean)}`;
+    expect(sanitizeInlineMaps(code)).toBe(code);
+  });
+
+  test('a payload that is not JSON is left alone', () => {
+    const code = '//# sourceMappingURL=data:application/json;base64,bm90LWpzb24=';
+    expect(sanitizeInlineMaps(code)).toBe(code);
+  });
+
+  test('writeBundle sanitises an inline map embedded in the written script', () => {
+    const dir = project({ 'src/App.tsx': 'export {};\n' });
+    const out = join(dir, 'dist', 'assets');
+    mkdirSync(out, { recursive: true });
+    const script = join(out, 'app.js');
+    writeFileSync(script, `console.log(1);\n//# sourceMappingURL=data:application/json;base64,${encode(removable)}`);
+    const plugin = testIdsPlugin({ strip: 'strict' });
+    plugin.configResolved({ root: dir });
+    plugin.writeBundle.call(
+      { error: () => { throw new Error('unused'); } },
+      { dir: join(dir, 'dist') },
+      { 'assets/app.js': { fileName: 'assets/app.js' } },
+    );
+    const written = readFileSync(script, 'utf8');
+    expect(written.startsWith('console.log(1);')).toBe(true);
+    expect(decode(written).sourcesContent).toEqual([null]);
+    expect(decode(written).names).toEqual([]);
   });
 });

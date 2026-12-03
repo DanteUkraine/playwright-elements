@@ -334,7 +334,7 @@ declarations and their now-unused imports are removed; `onClick`, `key`,
 configured `attribute`), a test ID used in business logic, or an expression
 with an unproven side effect **fails the build** with `file:line:col`
 diagnostics. Published source maps never return the removed text
-(`sourcesContent` is nulled, `names` cleared). Flag priority matches the
+(`sourcesContent` is nulled, `names` cleared) — external and inline maps alike. Flag priority matches the
 runtime emitter: `PE_TESTIDS=on` keeps attributes even in a production build
 (E2E lane), `PE_TESTIDS=off` strips even in dev, otherwise stripping applies
 to `vite build` only. The DOM-only mode above remains available for other

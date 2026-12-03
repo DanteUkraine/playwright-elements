@@ -27,6 +27,7 @@
  * @packageDocumentation
  */
 
+import { Buffer } from 'node:buffer';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
@@ -118,6 +119,47 @@ interface FileResult {
  * });
  * ```
  */
+interface MapLike {
+  sourcesContent?: (string | null)[];
+  names?: string[];
+}
+
+/** Nulls removed source text and identifier names. Returns true when it changed anything. */
+const applyMapSanitizing = (map: MapLike): boolean => {
+  let changed = false;
+  if (Array.isArray(map.sourcesContent) && map.sourcesContent.some((content) => content !== null)) {
+    map.sourcesContent = map.sourcesContent.map(() => null);
+    changed = true;
+  }
+  if (Array.isArray(map.names) && map.names.length > 0) {
+    map.names = [];
+    changed = true;
+  }
+  return changed;
+};
+
+/**
+ * Rewrites every inline `sourceMappingURL` payload in `code`. An inline map
+ * hides the removed source text in base64, where no artifact scan can see it,
+ * and it is embedded in the script itself - so it has to be decoded, cleaned
+ * and re-encoded.
+ */
+export const sanitizeInlineMaps = (code: string): string =>
+  code.replace(
+    /sourceMappingURL=data:application\/json;(charset=utf-8;)?base64,([A-Za-z0-9+/=]+)/g,
+    (whole, charset: string | undefined, payload: string) => {
+      let map: MapLike;
+      try {
+        map = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as MapLike;
+      } catch {
+        return whole;
+      }
+      if (!applyMapSanitizing(map)) return whole;
+      const encoded = Buffer.from(JSON.stringify(map), 'utf8').toString('base64');
+      return `sourceMappingURL=data:application/json;${charset ?? ''}base64,${encoded}`;
+    },
+  );
+
 export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePlugin => {
   const attribute = options.attribute ?? 'data-testid';
   if (!ATTRIBUTE_RE.test(attribute)) {
@@ -857,30 +899,34 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     generateBundle(_options, bundle) {
       // Never leak removed source text or identifier names through source maps.
       for (const item of Object.values(bundle)) {
-        const chunk = item as { map?: { sourcesContent?: (string | null)[]; names?: string[] } | null };
-        if (chunk && chunk.map) {
-          if (Array.isArray(chunk.map.sourcesContent)) chunk.map.sourcesContent = chunk.map.sourcesContent.map(() => null);
-          if (Array.isArray(chunk.map.names)) chunk.map.names = [];
-        }
+        const chunk = item as { map?: MapLike | null };
+        if (chunk && chunk.map) applyMapSanitizing(chunk.map);
       }
     },
     writeBundle(options, bundle) {
       // rolldown-vite may re-attach sourcesContent after generateBundle, so
-      // sanitize the written .map files on disk as the reliable last step.
+      // sanitize what actually landed on disk as the reliable last step - in a
+      // separate `.map` file and inside an inline `sourceMappingURL` alike.
       const dir = options.dir ?? join(root, 'dist');
       for (const item of Object.values(bundle)) {
         const chunk = item as { fileName?: string; map?: unknown };
-        if (!chunk.fileName || !chunk.map) continue;
-        const mapFile = join(dir, chunk.fileName + '.map');
+        if (!chunk.fileName) continue;
+        const written = join(dir, chunk.fileName);
+        if (!existsSync(written)) continue;
+        if (/\.(?:[cm]?js|css)$/.test(chunk.fileName)) {
+          const code = readFileSync(written, 'utf8');
+          if (code.includes('sourceMappingURL=data:')) {
+            const sanitized = sanitizeInlineMaps(code);
+            if (sanitized !== code) writeFileSync(written, sanitized);
+            continue;
+          }
+        }
+        if (!chunk.map) continue;
+        const mapFile = written + '.map';
         if (!existsSync(mapFile)) continue;
         try {
-          const map = JSON.parse(readFileSync(mapFile, 'utf8')) as {
-            sourcesContent?: (string | null)[];
-            names?: string[];
-          };
-          if (Array.isArray(map.sourcesContent)) map.sourcesContent = map.sourcesContent.map(() => null);
-          if (Array.isArray(map.names)) map.names = [];
-          writeFileSync(mapFile, JSON.stringify(map));
+          const map = JSON.parse(readFileSync(mapFile, 'utf8')) as MapLike;
+          if (applyMapSanitizing(map)) writeFileSync(mapFile, JSON.stringify(map));
         } catch {
           // not a JSON map — leave it
         }

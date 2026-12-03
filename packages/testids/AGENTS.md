@@ -262,7 +262,9 @@ export default defineConfig({
 - Artifact contract: production HTML/JS/CSS/lazy chunks contain no test DOM
   attributes, values, prefixes, registry keys, scope metadata, or generated
   module content; published source maps never return removed text
-  (`sourcesContent` nulled, `names` cleared). Prove it with unique control IDs
+  (`sourcesContent` nulled, `names` cleared) — in a separate `.map` file and in
+  an inline `sourceMappingURL` alike, which has to be decoded, cleaned and
+  re-encoded because an artifact scan cannot see inside base64. Prove it with unique control IDs
   in a bundle scan — a green typecheck or a grep for one string is not proof.
 - DOM-only mode (default, no plugin) remains for other bundlers/frameworks.
   webpack/Babel adapter is a future addition — do not claim it works.
