@@ -62,6 +62,15 @@ test.describe('findDanglingReferences', () => {
     expect(find(['panel'], 'App.tsx', code)).toEqual([]);
   });
 
+  test('a read passed as a call argument is reported', () => {
+    const code = 'export const value = render(panel);\n';
+    expect(find(['panel'], 'App.tsx', code)).toEqual([{ name: 'panel', line: 1, character: 29 }]);
+  });
+
+  test('a shorthand inside a JSX spread is a read', () => {
+    expect(find(['panel'], 'App.tsx', 'export const view = <h1 {...{ panel }} />;\n')).toHaveLength(1);
+  });
+
   test('a shorthand property IS a read of the removed name', () => {
     // `{ panel }` reads the binding: deleting its declaration leaves a live use,
     // which is how a stripped page threw `panel is not defined`.
