@@ -1,0 +1,10 @@
+{
+  "title": "a spread built at runtime is caught by the artifact scan: RETAINED_ATTRIBUTE",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RETAINED_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-hero", "p": "parsed-marker" }
+  }
+}

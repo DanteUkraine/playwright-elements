@@ -400,9 +400,15 @@ Two consequences worth knowing before a release:
   package itself: `export const version`, `export default defaults` and anything
   they read are kept, because a library has no consumer code to keep them alive.
   Stamps inside the same entry are still stripped.
+- A raw attribute can also arrive through a spread: an inline literal
+  (`{...{'data-testid': x}}`), a computed but statically known key
+  (`{...{['data-testid']: x}}`), a nested spread and a const-bound local object
+  are all resolved and refused (`RAW_ATTRIBUTE`).
 - The last line of defence is the artifact itself: the plugin knows every ID the
   declarations and builder calls can emit and refuses to write a chunk that still
-  contains one, naming the declaration and the file (`RETAINED_TEST_ID`). A
+  contains one, naming the declaration and the file (`RETAINED_TEST_ID`). The
+  policed attribute name is refused the same way (`RETAINED_ATTRIBUTE`), which is
+  what catches a spread built at runtime - a value the analysis cannot read. A
   literal collision with your own data is the one case it cannot tell apart - set
   `verify: 'off'` there (default is `'artifacts'`).
 - A stamp that omits the attribute name is rejected with `UNSAFE_STAMP` when

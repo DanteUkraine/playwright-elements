@@ -253,7 +253,10 @@ export default defineConfig({
   still runs. Test: `fixtures/reexport-side-effect`.
 - FAILS the strict build (with `file:line:col`) on: raw `data-testid`/custom
   attribute (`RAW_ATTRIBUTE`, including a statically known key inside a JSX
-  object spread), stamp with mismatched attribute or with the attribute name
+  object spread: an inline literal, a computed but statically known key, a nested
+  spread, a const-bound local object), `RETAINED_ATTRIBUTE` when the attribute
+  name reaches a chunk through a spread the analysis could not read, stamp with
+  mismatched attribute or with the attribute name
   omitted while `attribute` is configured (`UNSAFE_STAMP`), test ID used in
   business logic (`TESTID_IN_BUSINESS_CODE`), unproven side-effecting argument
   (`SIDE_EFFECT`), a name that survives its own removal (`DANGLING_REFERENCE`, a

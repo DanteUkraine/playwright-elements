@@ -740,6 +740,63 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return verdict;
     };
 
+    /** Statically known property name of an object member, if the code fixes it. */
+    const staticKeyName = (name: import('typescript').PropertyName): string | undefined => {
+      if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
+        return name.text;
+      }
+      if (!ts.isComputedPropertyName(name)) return undefined;
+      const value = unwrapped(ts, name.expression);
+      if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value)) return value.text;
+      if (ts.isIdentifier(value)) {
+        const declaration = canonical(checker.getSymbolAtLocation(value))?.valueDeclaration;
+        if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
+          const initializer = unwrapped(ts, declaration.initializer);
+          if (ts.isStringLiteralLike(initializer) || ts.isNoSubstitutionTemplateLiteral(initializer)) {
+            return initializer.text;
+          }
+        }
+      }
+      return undefined;
+    };
+
+    /**
+     * Members of a spread value that name the policed attribute. Resolves an object
+     * literal, a nested spread and a const-bound local object; a value it cannot
+     * read (an import, a parameter) is left to the artifact scan.
+     */
+    const rawAttributeSites = (
+      expression: import('typescript').Expression,
+      depth = 0,
+    ): import('typescript').Node[] => {
+      if (depth > 6) return [];
+      const node = unwrapped(ts, expression);
+      if (ts.isObjectLiteralExpression(node)) {
+        const hits: import('typescript').Node[] = [];
+        for (const property of node.properties) {
+          if (ts.isSpreadAssignment(property)) {
+            hits.push(...rawAttributeSites(property.expression, depth + 1));
+            continue;
+          }
+          if (ts.isPropertyAssignment(property) && staticKeyName(property.name) === attribute) hits.push(property);
+        }
+        return hits;
+      }
+      if (ts.isIdentifier(node)) {
+        const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+        // Only a const: a `let` may be reassigned before the element renders.
+        if (
+          declaration &&
+          ts.isVariableDeclaration(declaration) &&
+          declaration.initializer &&
+          (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+        ) {
+          return rawAttributeSites(declaration.initializer, depth + 1);
+        }
+      }
+      return [];
+    };
+
     // Pass A: JSX stamps (testIdProps spreads, testIdValue bindings, raw attrs).
     for (const [file, source] of sources) {
       const visit = (node: import('typescript').Node): void => {
@@ -785,24 +842,21 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             }
             if (!ts.isJsxSpreadAttribute(attr)) continue;
             const spread = unwrapped(ts, attr.expression);
-            // A statically known key inside a spread is a raw attribute too:
-            // `{...{'data-testid': x}}` used to pass straight into the bundle.
-            if (ts.isObjectLiteralExpression(spread)) {
-              for (const property of spread.properties) {
-                if (!ts.isPropertyAssignment(property)) continue;
-                const name = property.name;
-                const literal = ts.isStringLiteralLike(name) || ts.isIdentifier(name) ? name.text : undefined;
-                if (literal === attribute) {
-                  errors.push({
-                    file,
-                    pos: property.getStart(source),
-                    message: `RAW_ATTRIBUTE: ${attribute} inside a JSX spread is not allowed in a strict build; use {...testIdProps(id)}`,
-                  });
-                }
+            const isStamp = ts.isCallExpression(spread) && resolveHelper(spread.expression) === 'testIdProps';
+            // Every other spread is a possible raw attribute: an inline literal, a
+            // computed but statically known key (`{['data-testid']: x}`), a nested
+            // spread, or a const-bound local object (`{...attrs}`). What cannot be
+            // read statically is caught by the artifact scan (`RETAINED_ATTRIBUTE`).
+            if (!isStamp) {
+              for (const site of rawAttributeSites(spread)) {
+                errors.push({
+                  file,
+                  pos: site.getStart(source),
+                  message: `RAW_ATTRIBUTE: ${attribute} inside a JSX spread is not allowed in a strict build; use {...testIdProps(id)}`,
+                });
               }
               continue;
             }
-            if (!ts.isCallExpression(spread) || resolveHelper(spread.expression) !== 'testIdProps') continue;
             const [idArg, attrArg, ...extra] = spread.arguments;
             if (extra.length || !idArg) {
               errors.push({ file, pos: attr.getStart(source), message: 'UNSAFE_STAMP: testIdProps takes one ID and an optional attribute name' });
@@ -1215,6 +1269,29 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * a quoted literal, so minifier tables, base64 inline maps and bare prefixes in
    * unrelated text cannot produce a hit.
    */
+  /**
+   * The policed attribute NAME must not reach a chunk either: a spread the
+   * analysis could not read (an imported object, a parameter) carries it past
+   * every static rule. The name is known, so the artifact is the place to refuse it.
+   */
+  const retainedAttribute = (bundle: Record<string, unknown>): string[] => {
+    const hits: string[] = [];
+    for (const [fileName, item] of Object.entries(bundle)) {
+      if (fileName.endsWith('.map')) continue;
+      const chunk = item as { code?: unknown };
+      const text = typeof chunk.code === 'string' ? chunk.code : undefined;
+      if (!text) continue;
+      const needles = [`'${attribute}'`, `"${attribute}"`, '`' + attribute + '`'];
+      if (needles.some((needle) => text.includes(needle))) {
+        hits.push(
+          `  RETAINED_ATTRIBUTE: "${attribute}" reaches ${fileName}; a raw attribute arrived through a spread the analysis could not read. ` +
+            'Use {...testIdProps(id)}, or set `verify: \'off\'` when your own code legitimately names the attribute',
+        );
+      }
+    }
+    return hits;
+  };
+
   const retainedIds = (bundle: Record<string, unknown>): string[] => {
     const hits: string[] = [];
     for (const [fileName, item] of Object.entries(bundle)) {
@@ -1301,8 +1378,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         const chunk = item as { map?: MapLike | null };
         if (chunk && chunk.map) applyMapSanitizing(chunk.map);
       }
-      if (!strict || !verifyArtifacts || scanTokens.size === 0) return;
-      const hits = retainedIds(bundle);
+      if (!strict || !verifyArtifacts) return;
+      const hits = [...retainedAttribute(bundle), ...retainedIds(bundle)];
       if (hits.length) {
         this.error(
           `[playwright-elements/testids] strict build failed:\n${hits.join('\n')}\n  ` +

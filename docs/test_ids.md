@@ -263,7 +263,11 @@ const locationId = defineTestId('weather.locationName');
   (`version`, `defaults`) are the public surface and are never removed. The
   emitted chunks are then checked against every ID the analysis knows, so a value
   that still reaches the artifact fails the build with `RETAINED_TEST_ID` (naming
-  the declaration and the chunk) instead of shipping quietly. `verify: 'off'`
+  the declaration and the chunk) instead of shipping quietly. The same scan
+  refuses a chunk that still carries the policed attribute name
+  (`RETAINED_ATTRIBUTE`) — the net for a spread built at runtime, which no static
+  rule can read; a computed key, a nested spread and a const-bound object are
+  resolved statically and fail earlier with `RAW_ATTRIBUTE`. `verify: 'off'`
   disables that last scan for a literal that legitimately matches your own data.
 - CI gate (GitHub Actions):
 
