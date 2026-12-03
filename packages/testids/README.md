@@ -323,7 +323,11 @@ In the full `playwright-elements` package the same works with
 
 The default mode strips only the DOM attribute. For a build that also removes
 test-ID *metadata* (values, prefixes, registry keys, scope metadata) from the
-bundled JavaScript, add the strict Vite plugin:
+bundled JavaScript, add the strict Vite plugin. Production then carries no test
+attributes at all, so application logic must never read one: key an animation or
+a persisted state by an identifier you own (`data-card-id`, a store key), never
+by `element.dataset.testid` - that read works in the E2E lane and breaks in
+production:
 
 ```typescript
 import { defineConfig } from 'vite';
@@ -340,10 +344,14 @@ spreads, `testIdValue` bindings, `defineTestId`/`defineTestIdScope`
 declarations, stamp-only bindings built from a registry (generated or
 hand-written `sid`/`factory`), and their now-unused imports are removed;
 `onClick`, `key`, `ref`, ARIA and other spreads keep their order. A raw
-`data-testid` (or the configured `attribute`), a test ID used in business logic,
-an expression with an unproven side effect, or a value that still reaches a
-chunk (`RETAINED_TEST_ID`) **fails the build** with `file:line:col`
-diagnostics. Published source maps never return the removed text
+`data-testid` (or the configured `attribute`), a spread object literal whose key
+is computed at runtime (it could be the policed attribute), the attribute written
+in the HTML entry, a test ID used in business logic, an expression with an
+unproven side effect, or a value that still reaches a chunk without being
+application data (`RETAINED_TEST_ID`) **fails the build** with `file:line:col`
+diagnostics. Property forwarding (`{...props}`) stays legal, and the artifact
+scan is collision-aware: a CSS class that spells the same string as a test ID
+value is not residue, while the attribute name is refused unconditionally. Published source maps never return the removed text
 (`sourcesContent` is nulled, `names` cleared *and* every segment's name index
 rewritten, so the map stays decodable) — external and inline maps alike. Flag priority matches the
 runtime emitter: `PE_TESTIDS=on` keeps attributes even in a production build
@@ -359,8 +367,10 @@ arguments of every call in the chain, not only the outermost one. Reading a fiel
 is not an effect: `ids.card.shell(entry.id)` and
 ``ids.crypto.sparkPoint(`${symbol}-${point.openTime}`)`` are legal, and the
 adapter resolves the property so that it refuses only what really runs code - a
-`get id()` accessor, a call to your code, `await`, `new`, an assignment, `++` or
-`delete`. Those are rejected with `SIDE_EFFECT` pointing at the exact
+`get id()` accessor, a getter behind a structural type
+(`const row: { id: string } = { get id() { ... } }`), a call to your code, an
+implicit `toString` of a non-primitive inside a template, a key expression
+computed inside a literal, `await`, `new`, an assignment, `++` or `delete`. Those are rejected with `SIDE_EFFECT` pointing at the exact
 sub-expression; compute it into a `const` before the element and the stamp stays
 legal. A
 declaration reached through an alias, namespace import or re-export chain is

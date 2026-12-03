@@ -234,11 +234,19 @@ export default defineConfig({
   reads of bindings **and of data fields**, plain data, and pure builder calls
   whose arguments are proven **for every link of the chain** — not only the
   outermost call. Reading a field is not an effect, so `ids.card.shell(entry.id)`
-  and ``ids.crypto.sparkPoint(`${symbol}-${point.openTime}`)`` are legal; the
-  property is resolved through the checker and refused only when it is a real
-  `get id()` accessor. Writes (`=`, `+=`, `++`, `delete`), `new`, `await`, tagged
-  templates and calls into user code stay refused. Tests: the accept/reject table
-  in `test/vite-analysis.spec.ts` plus `fixtures/registry-field-reads`.
+  and ``ids.crypto.sparkPoint(`${symbol}-${point.openTime}`)`` are legal. Three
+  effects hide behind a type and are refused even though the type looks like
+  data: a real `get id()` accessor, a getter on a value the program constructs
+  (`const row: { id: string } = { get id() {...} }` — the type lies, the concrete
+  object decides), an implicit `ToString` of a value that may define `toString`
+  (a template substitution of a non-primitive), and a key expression computed
+  inside a literal (`{ [label += ' x']: v }`). Writes (`=`, `+=`, `++`,
+  `delete`), `new`, `await`, tagged templates and calls into user code stay
+  refused. Tests: `test/vite-purity.spec.ts` (rules), `test/vite-transform.spec.ts`
+  (through the adapter), `fixtures/registry-field-reads` (the accepted shapes) and
+  `fixtures/stamp-getter-structural`, `fixtures/stamp-key-coercion`,
+  `fixtures/stamp-computed-key` (the refused ones, with the E2E lane proving the
+  behaviour the removal would have dropped).
 - A hand-written registry needs positive evidence: at least one leaf built by a
   package builder (`sid`/`factory`/`bareFactory`/`unsafeId`/`ns`/`defineTestId`)
   or a `*.testids.ts` module. Shape alone is not evidence — a module-level config
@@ -250,33 +258,67 @@ export default defineConfig({
   binding (the checker resolves the shorthand *name* to the property symbol, so
   the index must ask for the value symbol), and in a Vite **library build** the exported declarations
   of the entry module (`export const version`, `export default defaults`) are the
-  public surface and are never removed. A stamp-only const whose initializer
-  writes is refused with `SIDE_EFFECT` (`fixtures/hoisted-write-side-effect`), and
-  a write in an inner call of a builder chain is proven like any other argument
+  public surface and are never removed. The published set is the entry's own
+  export table, re-export chains followed — `export const title`, the later
+  `const title = ...; export { title }` and `export { title } from './config'`
+  are all public, which is what `test/library-exports.spec.ts` proves by importing
+  the emitted module in both lanes. A stamp-only const whose initializer
+  writes is refused with `SIDE_EFFECT`, and the message says how to split the
+  write from the read (`label += ' After'; const key = label`,
+  `fixtures/hoisted-write-side-effect`, `fixtures/hoisted-assignment-split`); a
+  write in an inner call of a builder chain is proven like any other argument
   (`fixtures/stamp-chain-side-effect`). Tests: `fixtures/library-mode-exports`,
   and the library entry case in `fixtures/registry-field-reads`.
 - A local module is dropped with its last import only when evaluating it cannot
-  do anything but declare: no top-level expression statement, no side-effect
-  `import './x.css'`, and no initializer that calls, constructs, awaits or
-  assigns. Otherwise the import survives as `import './x';` so the module effect
-  still runs. Test: `fixtures/reexport-side-effect`.
+  do anything but declare. The test is a whitelist: declarations, type-only
+  statements, and imports/re-exports whose own target is inert. Any control flow
+  (a top-level `if`, `for`, `try`), an expression statement, a static block or an
+  initializer that calls/constructs/awaits/assigns is an effect, and so is a
+  re-export of a module that has one — a barrel (`export { stamp } from './tick'`)
+  is not inert merely because it only re-exports. Otherwise the import survives as
+  `import './x';` so the module effect still runs. Tests:
+  `fixtures/reexport-side-effect`, `fixtures/reexport-transitive-effect`,
+  `fixtures/reexport-top-level-if`, and the transform cases in
+  `test/vite-transform.spec.ts`.
 - FAILS the strict build (with `file:line:col`) on: raw `data-testid`/custom
   attribute (`RAW_ATTRIBUTE`, including a statically known key inside a JSX
   object spread: an inline literal, a computed but statically known key, a nested
-  spread, a const-bound local object), `RETAINED_ATTRIBUTE` when the attribute
-  name reaches a chunk through a spread the analysis could not read, stamp with
+  spread, a const-bound local object), a spread **object literal** whose key is
+  computed at runtime (it could be the policed attribute and no static rule can
+  exclude it), the attribute written in the HTML entry (`RETAINED_ATTRIBUTE` at
+  `index.html:line:col`; Vite emits HTML after `generateBundle`, so
+  `transformIndexHtml` is the hook), the attribute name reaching a chunk through a
+  spread the analysis could not read (`RETAINED_ATTRIBUTE`), stamp with
   mismatched attribute or with the attribute name
   omitted while `attribute` is configured (`UNSAFE_STAMP`), test ID used in
   business logic (`TESTID_IN_BUSINESS_CODE`), unproven side-effecting argument
   (`SIDE_EFFECT`), a name that survives its own removal (`DANGLING_REFERENCE`, a
   post-transform net), and a test ID that still reaches an emitted chunk
   (`RETAINED_TEST_ID`, a bundle-level scan; `verify: 'off'` opts out).
+  Property forwarding (`{...props}`) stays legal: it is a value from elsewhere,
+  not a literal key, and the attribute scan covers the literal name. The value
+  scan is collision-aware — a token the analysed sources also use as ordinary
+  data (`className="app-root"` beside a test ID `app.root`) is not evidence of
+  residue, while the attribute name is refused unconditionally. Tests:
+  `fixtures/jsx-spread-*`, `fixtures/html-attribute-entry`,
+  `fixtures/class-name-collision`, `fixtures/retained-id-collision`.
 - The dangling net reads positions, not names: a member name that happens to
   match a removed declaration declares a shape rather than reading the binding,
   so an interface property, class field, method, accessor, enum member, object
   key, JSX attribute name and label are not findings, while a shorthand
   `{ panel }`, a destructuring write, a `typeof`, a call, a JSX attribute *value*
   and a type reference are (`fixtures/dangling-member-name`).
+### Integration requirement: the attribute is not application state
+
+A strict production build serves no test attributes, so application code must
+never read one. An animation keyed by `element.dataset.testid`, a persisted
+`data-testid`, or a stored selector behaves differently in the E2E lane
+(`PE_TESTIDS=on` keeps the attribute) and in production (it is gone) — the same
+code with two behaviours, and the production one is the bug. Key by an
+identifier the application owns (`data-card-id`, a store key, a row id) and let
+the attribute stay a test hook. Fixture:
+`fixtures/dom-attribute-not-a-business-key`.
+
 - The analysed set is the Vite module graph, not the tsconfig file list: the walk
   starts at the real entries (rollup input, library entry, `index.html` scripts)
   and additionally expands `import.meta.glob(...)` (string or array, `*`/`**`,

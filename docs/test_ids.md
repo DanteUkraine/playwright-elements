@@ -251,8 +251,18 @@ const locationId = defineTestId('weather.locationName');
   stamp argument is removed with the stamp, so it must be a literal, a read
   (including a data field such as `entry.id`, and the arguments of every call in
   a builder chain), a plain value, or a call to the package's own pure builders;
-  a real `get id()` accessor, an assignment, or a call to your own code is
-  rejected and should be computed into a `const` before the element.
+  a real `get id()` accessor, a value whose implicit `toString` may run code
+  (a template substitution of a non-primitive), a key expression computed inside
+  a literal, an assignment, or a call to your own code is rejected and should be
+  computed into a `const` before the element. A spread object literal whose key
+  is computed at runtime is refused (it could be the policed attribute), while
+  property forwarding (`{...props}`) stays legal, and the attribute written in
+  the HTML entry fails the build with `index.html:line:col`. The artifact scan is
+  collision-aware: a value the application also uses as ordinary data (a CSS
+  class that spells the same string) is not reported as residue, while the
+  attribute name is refused unconditionally. Because production carries no
+  attributes, application code must never read one — key your own logic by an
+  identifier you own (`data-card-id`), not by `data-testid`.
 - The same removal applies to the registry, not only to the stamp: a hand-written
   `sid`/`factory` registry a stamp alone reads leaves the bundle exactly like a
   generated one, and a read that survives is `TESTID_IN_BUSINESS_CODE`. A
