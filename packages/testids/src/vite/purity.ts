@@ -150,12 +150,16 @@ export const makePurityProver = (context: PurityContext) => {
       if (node.questionDotToken) {
         return reject(node, `"${sourceText(node)}" is an optional read that may be skipped; pass a plain value instead`);
       }
-      const base = unwrapped(node.expression);
-      if (isPlainData(base) || isGeneratedRegistryRoot(base)) return { ok: true };
-      return reject(
-        node,
-        `"${sourceText(node)}" reads a property that may run a getter; compute it into a const before the element`,
-      );
+      // A data field read is not an effect; only a real accessor can run code.
+      const property = checker.getSymbolAtLocation(node.name);
+      const accessor = (property?.declarations ?? []).some((decl) => ts.isGetAccessorDeclaration(decl));
+      if (accessor) {
+        return reject(
+          node,
+          `"${sourceText(node)}" reads a getter that may run code; compute it into a const before the element`,
+        );
+      }
+      return prove(node.expression, depth + 1);
     }
     if (ts.isElementAccessExpression(node)) {
       if (!isPlainData(unwrapped(node.expression))) {

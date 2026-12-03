@@ -221,6 +221,31 @@ export default defineConfig({
   the library, the registry module and the values leave the browser graph
   entirely. Preserves `onClick`, `key`, `ref`, ARIA, other spreads and their
   order, and unrelated module side effects.
+- Proof contract for a deleted stamp argument (`SIDE_EFFECT` otherwise): literals,
+  reads of bindings **and of data fields**, plain data, and pure builder calls
+  whose arguments are proven **for every link of the chain** — not only the
+  outermost call. Reading a field is not an effect, so `ids.card.shell(entry.id)`
+  and ``ids.crypto.sparkPoint(`${symbol}-${point.openTime}`)`` are legal; the
+  property is resolved through the checker and refused only when it is a real
+  `get id()` accessor. Writes (`=`, `+=`, `++`, `delete`), `new`, `await`, tagged
+  templates and calls into user code stay refused. Tests: the accept/reject table
+  in `test/vite-analysis.spec.ts` plus `fixtures/registry-field-reads`.
+- A hand-written registry needs positive evidence: at least one leaf built by a
+  package builder (`sid`/`factory`/`bareFactory`/`unsafeId`/`ns`/`defineTestId`)
+  or a `*.testids.ts` module. Shape alone is not evidence — a module-level config
+  object of plain data (`WHITELIST_DOMAINS`, `feedUrls`, `defaults`) is
+  application data and must not raise `TESTID_IN_BUSINESS_CODE`. Test:
+  `fixtures/business-data-not-registry`.
+- Removal is driven by deleted stamps, never by "no references": a declaration
+  nothing reads stays, and in a Vite **library build** the exported declarations
+  of the entry module (`export const version`, `export default defaults`) are the
+  public surface and are never removed. Tests: `fixtures/library-mode-exports`,
+  and the library entry case in `fixtures/registry-field-reads`.
+- A local module is dropped with its last import only when evaluating it cannot
+  do anything but declare: no top-level expression statement, no side-effect
+  `import './x.css'`, and no initializer that calls, constructs, awaits or
+  assigns. Otherwise the import survives as `import './x';` so the module effect
+  still runs. Test: `fixtures/reexport-side-effect`.
 - FAILS the strict build (with `file:line:col`) on: raw `data-testid`/custom
   attribute (`RAW_ATTRIBUTE`, including a statically known key inside a JSX
   object spread), stamp with mismatched attribute or with the attribute name

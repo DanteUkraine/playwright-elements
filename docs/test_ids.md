@@ -248,13 +248,19 @@ const locationId = defineTestId('weather.locationName');
   covered too; only what cannot be read is refused (`UNANALYZED_MODULE`) — in
   practice a query import such as `?raw`, whose source ships verbatim. Unsafe leftovers (raw `data-testid`, test IDs in business
   logic, side-effect expressions) fail the strict build with coordinates. A
-  stamp argument is removed with the stamp, so it must be a literal, a read, a
-  plain value, or a call to the package's own pure builders; a getter read, an
-  assignment or any other call is rejected and should be computed into a `const`
-  before the element.
+  stamp argument is removed with the stamp, so it must be a literal, a read
+  (including a data field such as `entry.id`, and the arguments of every call in
+  a builder chain), a plain value, or a call to the package's own pure builders;
+  a real `get id()` accessor, an assignment, or a call to your own code is
+  rejected and should be computed into a `const` before the element.
 - The same removal applies to the registry, not only to the stamp: a hand-written
   `sid`/`factory` registry a stamp alone reads leaves the bundle exactly like a
-  generated one, and a read that survives is `TESTID_IN_BUSINESS_CODE`. The
+  generated one, and a read that survives is `TESTID_IN_BUSINESS_CODE`. A
+  registry is recognised by positive evidence (a builder leaf, or a
+  `*.testids.ts` module), never by shape: a module-level config object of plain
+  data is application data. Removal follows the stamps, so a declaration nothing
+  reads is kept — and in a Vite library build the entry module's exports
+  (`version`, `defaults`) are the public surface and are never removed. The
   emitted chunks are then checked against every ID the analysis knows, so a value
   that still reaches the artifact fails the build with `RETAINED_TEST_ID` (naming
   the declaration and the chunk) instead of shipping quietly. `verify: 'off'`

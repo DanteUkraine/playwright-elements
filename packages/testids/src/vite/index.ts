@@ -292,6 +292,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     }
 
     const entries = collectEntries(resolvedConfig, viteRoot);
+    const entryFiles = new Set(entries.map((entry) => resolve(entry)));
     let files = collectClosure(ts, entries, compilerOptions, viteRoot);
     if (files.length === 0) {
       // No entry found: fall back to the project's own sources, never to test
@@ -443,6 +444,42 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
      * binding carries test ID values and nothing else. A component-local const is
      * not a registry, and one leaf that calls user code disqualifies the object.
      */
+    /** The CLI's own convention: a `*.testids.ts` module is a registry by opt-in. */
+    const isTestIdsModule = (file: string): boolean => /\.testids\.[cm]?[jt]sx?$/.test(file.split('\\').join('/'));
+
+    /**
+     * True when the object/array carries at least one leaf built by a package
+     * builder. Shape alone is not evidence: any module-level config object of
+     * plain strings (`WHITELIST_DOMAINS`, `feedUrls`, `defaults`) has exactly the
+     * registry shape, and treating it as one turned ordinary application data
+     * into TESTID_IN_BUSINESS_CODE.
+     */
+    const hasBuilderLeaf = (expression: import('typescript').Expression, depth = 0): boolean => {
+      if (depth > 8) return false;
+      const node = unwrapped(ts, expression);
+      if (ts.isCallExpression(node) && !node.questionDotToken) {
+        const helper = resolveHelper(node.expression);
+        return (
+          helper === 'sid' ||
+          helper === 'factory' ||
+          helper === 'bareFactory' ||
+          helper === 'unsafeId' ||
+          helper === 'ns' ||
+          helper === 'defineTestId' ||
+          helper === 'defineTestIdScope'
+        );
+      }
+      if (ts.isObjectLiteralExpression(node)) {
+        return node.properties.some(
+          (property) => ts.isPropertyAssignment(property) && hasBuilderLeaf(property.initializer, depth + 1),
+        );
+      }
+      if (ts.isArrayLiteralExpression(node)) {
+        return node.elements.some((element) => !ts.isSpreadElement(element) && hasBuilderLeaf(element, depth + 1));
+      }
+      return false;
+    };
+
     const handwrittenRegistrySymbols = new Map<import('typescript').Symbol, boolean>();
     const isHandwrittenRegistry = (symbol: import('typescript').Symbol | undefined): boolean => {
       if (!symbol) return false;
@@ -453,10 +490,13 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       let verdict = false;
       if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
         const initializer = unwrapped(ts, declaration.initializer);
+        // Positive evidence only: a builder leaf, or the `*.testids.ts` opt-in.
+        // An app config object of plain strings is data, not a registry.
         verdict =
           ts.isSourceFile(declaration.parent.parent.parent) &&
           (ts.isObjectLiteralExpression(initializer) || ts.isArrayLiteralExpression(initializer)) &&
-          isRegistryLeaf(initializer);
+          isRegistryLeaf(initializer) &&
+          (hasBuilderLeaf(initializer) || isTestIdsModule(declaration.getSourceFile().fileName));
       }
       handwrittenRegistrySymbols.set(symbol, verdict);
       return verdict;
@@ -627,6 +667,45 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
      * is never assumed inert, so a removed import keeps `import '...'` instead of
      * silently dropping a module whose evaluation the application depends on.
      */
+    /**
+     * True when evaluating the module can only declare: every top-level statement
+     * is a declaration and no initializer calls, constructs, awaits or assigns. A
+     * bare expression statement (`document.title = ...`) or a side-effect
+     * `import './x.css'` is an effect, so such a module keeps its import.
+     *
+     * This is what lets a re-export barrel drop out of the graph once the stamps
+     * that read it are gone: the barrel has no effect of its own, while the
+     * registry module behind it is recognised by its generator header.
+     */
+    const hasNoTopLevelEffect = (text: string): boolean => {
+      const parsed = ts.createSourceFile('probe.ts', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+      const runsCode = (node: import('typescript').Node): boolean => {
+        if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isAwaitExpression(node)) return true;
+        if (
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+        ) {
+          return true;
+        }
+        let found = false;
+        ts.forEachChild(node, (child) => {
+          if (!found && runsCode(child)) found = true;
+        });
+        return found;
+      };
+      for (const statement of parsed.statements) {
+        if (ts.isExpressionStatement(statement)) return false;
+        if (ts.isImportDeclaration(statement) && !statement.importClause) return false;
+        if (ts.isVariableStatement(statement)) {
+          for (const declaration of statement.declarationList.declarations) {
+            if (declaration.initializer && runsCode(declaration.initializer)) return false;
+          }
+        }
+      }
+      return true;
+    };
+
     const isEffectFreeModule = (moduleName: string, fromFile: string): boolean => {
       const key = `${dirname(fromFile)}|${moduleName}`;
       const cached = effectFreeModules.get(key);
@@ -636,8 +715,10 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (resolved) {
         const source = program.getSourceFile(resolved);
         const text = source ? source.text : existsSync(resolved) ? readFileSync(resolved, 'utf8') : '';
+        const inside = !relative(root, resolved).startsWith('..');
         if (text.startsWith(GENERATOR_HEADER)) verdict = true;
-        else if (!moduleName.startsWith('.')) verdict = packageDeclaresNoSideEffects(resolved);
+        else if (inside) verdict = hasNoTopLevelEffect(text);
+        else verdict = packageDeclaresNoSideEffects(resolved);
       }
       effectFreeModules.set(key, verdict);
       return verdict;
@@ -672,7 +753,10 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                     errors.push({ file, pos: verdict.node.getStart(source), message: `SIDE_EFFECT: ${verdict.reason}` });
                     continue;
                   }
-                  consumed(file).push([expr.arguments[0].getStart(source), expr.arguments[0].getEnd()]);
+                  // The whole attribute is deleted, so every reference inside it is
+                  // consumed: a binding kept "live" by a removed stamp survives as an
+                  // unused import, and the next compile step drops its module.
+                  consumed(file).push([attr.getStart(source), attr.getEnd()]);
                   edits(file).push({ start: attr.getStart(source), end: attr.getEnd() });
                   continue;
                 }
@@ -732,7 +816,10 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
               errors.push({ file, pos: verdict.node.getStart(source), message: `SIDE_EFFECT: ${verdict.reason}` });
               continue;
             }
-            consumed(file).push([idArg.getStart(source), idArg.getEnd()]);
+            // Cover the whole attribute: the stamp call names helpers and registry
+            // roots outside its argument, and a reference left "live" there keeps
+            // the module in the graph after the attribute is gone.
+            consumed(file).push([attr.getStart(source), attr.getEnd()]);
             edits(file).push({ start: attr.getStart(source), end: attr.getEnd() });
           }
         }
@@ -828,6 +915,22 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       visit(source);
     }
 
+    /** `export const x` - a declaration with the export modifier. */
+    const isExportedDeclaration = (declaration: import('typescript').VariableDeclaration): boolean => {
+      const statement = declaration.parent.parent;
+      if (!ts.isVariableStatement(statement) || !ts.canHaveModifiers(statement)) return false;
+      return (ts.getModifiers(statement) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+    };
+
+    /**
+     * An entry module's exported declaration is the library's public surface. A
+     * Vite library build has no consumer code to keep it alive, so the analysis
+     * used to delete `export const version` / `export default defaults` and ship
+     * an empty package.
+     */
+    const isEntryExport = (file: string, declaration: import('typescript').VariableDeclaration): boolean =>
+      entryFiles.has(resolve(file)) && isExportedDeclaration(declaration);
+
     // Pass B2: a local const that only deleted stamps read is stamp-only itself.
     // `const key = keys.items.row('BTC', 42)` otherwise keeps the generated
     // registry in the module graph even though nothing surviving reads the value.
@@ -867,6 +970,18 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             return;
           }
           const refs = findReferences(symbol, true).filter((ref) => ref.node !== node.name);
+          // Only a declaration that deleted stamps actually read may leave with
+          // them. A declaration nothing reads is not ours to delete: that is how
+          // a library entry lost its public `version` and `defaults`, and how a
+          // plain data object disappeared from a build with no stamps in it.
+          if (!refs.length) {
+            ts.forEachChild(node, visit);
+            return;
+          }
+          if (isEntryExport(file, node)) {
+            ts.forEachChild(node, visit);
+            return;
+          }
           const blocking = refs.filter((ref) => classifyReference(ref, node.name) === 'runtime');
           if (blocking.length) {
             // Only a binding that *carries* a test ID turns a surviving read into

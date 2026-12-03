@@ -25,6 +25,14 @@ const PREAMBLE = [
   'declare function defineTestId(a: any, b?: any): any;',
   "let label = 'a';",
   'let count = 0;',
+  'interface Entry { id: string; title: string }',
+  'declare const boardEntry: Entry;',
+  'interface WatchRow { symbol: string }',
+  'declare const watchRow: WatchRow;',
+  'interface SparkPoint { openTime: number; close: number }',
+  'declare const sparkPoint: SparkPoint;',
+  'interface Article { url: string }',
+  'declare const article: Article;',
 ].join('\n');
 
 const programFor = (code: string): { program: import('typescript').Program; source: import('typescript').SourceFile } => {
@@ -94,6 +102,12 @@ test.describe('purity prover — what may be deleted with a stamp', () => {
     'a property of a const object literal': "const card = { id: 'w1' }; stamp(card.id);",
     'an element of a literal array': "const ids = ['w1']; stamp(ids[0]);",
     'a template with a plain substitution': 'const w = 1; stamp(`app-${w}`);',
+    // Info Board shapes: component props are interfaces, so the stamped fields
+    // are PropertySignatures. A data field read is not an effect.
+    'a field of an interface-typed value': 'stamp(boardEntry.id);',
+    'a field read on a destructured prop': 'const { id } = boardEntry; stamp(id);',
+    'a template with two field interpolations': 'stamp(`${watchRow.symbol}-${sparkPoint.openTime}`);',
+    'a field of a serialized record': 'stamp(article.url);',
   };
 
   for (const [name, body] of Object.entries(allowed)) {
@@ -112,6 +126,10 @@ test.describe('purity prover — what may be deleted with a stamp', () => {
     ['an optional read', 'const o: any = {}; stamp(o?.id);', 'optional read'],
     ['a nested unknown call in a builder', 'stamp(sid(compute()));', 'calls code'],
     ['a conditional', "stamp(count ? 'a' : 'b');", 'conditional'],
+    // The relaxation above stops at real accessors and writes: these are the
+    // cases it must still refuse, or deleting a stamp would run nothing.
+    ['a class accessor', "class C { get id(): string { return 'x'; } } const c = new C(); stamp(c.id);", 'getter'],
+    ['a write through a field', "stamp((boardEntry.id = 'x'));", 'assigns'],
   ];
 
   for (const [name, body, reason] of rejected) {

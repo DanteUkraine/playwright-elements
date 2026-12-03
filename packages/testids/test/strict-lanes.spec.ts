@@ -109,6 +109,16 @@ const visit = async (dir: string, outDir: string, manifest: Manifest): Promise<O
   }
 };
 
+/**
+ * Modules Vite really bundled, as recorded by the fixture's `module-graph-probe`.
+ * Only fixtures that declare `absentFromGraph` need the probe.
+ */
+const readModuleGraph = (dir: string): string[] => {
+  const file = join(dir, '.module-graph.json');
+  expect(existsSync(file), 'a fixture declaring absentFromGraph must ship the module-graph probe').toBe(true);
+  return JSON.parse(readFileSync(file, 'utf8')) as string[];
+};
+
 const assertLane = (
   lane: string,
   result: { status: number; output: string },
@@ -147,6 +157,10 @@ for (const { name, manifest } of fixtures) {
       generate(app.dir);
 
       const prod = buildLane(app.dir, 'prod', {});
+      // The probe rewrites its dump per build, so read the production graph
+      // before the E2E lane overwrites it. Only fixtures that assert on the
+      // graph ship the probe.
+      const prodGraph = manifest.expect.absentFromGraph?.length ? readModuleGraph(app.dir) : [];
       const e2e = buildLane(app.dir, 'e2e', { PE_TESTIDS: 'on' });
       assertLane('production', prod, manifest.expect.prod);
       assertLane('e2e', e2e, manifest.expect.e2e ?? { build: 'ok' });
@@ -156,8 +170,14 @@ for (const { name, manifest } of fixtures) {
       for (const marker of manifest.expect.forbiddenInProd ?? []) {
         expect(prodArtifact, `production artifact must not contain "${marker}"`).not.toContain(marker);
       }
+      for (const marker of manifest.expect.requiredInProd ?? []) {
+        expect(prodArtifact, `production artifact must contain "${marker}"`).toContain(marker);
+      }
 
-      if (prod.status === 0) {
+      if (prod.status === 0 && manifest.expect.oracle !== 'build') {
+        for (const entry of manifest.expect.absentFromGraph ?? []) {
+          expect(prodGraph, `"${entry}" must not be in the production module graph`).not.toContain(entry);
+        }
         const view = await visit(app.dir, 'prod', manifest);
         expect(view.stamped, 'production DOM must carry no test attribute').toBe(0);
         expect(view.errors, 'production must not raise page errors').toEqual([]);
@@ -171,7 +191,7 @@ for (const { name, manifest } of fixtures) {
         }
       }
 
-      if (e2e.status === 0) {
+      if (e2e.status === 0 && manifest.expect.oracle !== 'build') {
         const view = await visit(app.dir, 'e2e', manifest);
         expect(view.errors, 'the E2E lane must not raise page errors').toEqual([]);
         for (const [selector, expected] of Object.entries(manifest.expect.text ?? {})) {

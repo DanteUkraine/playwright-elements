@@ -40,6 +40,23 @@ export interface Manifest {
     /** marker that must not appear in the production artifact. */
     readonly forbiddenInProd?: readonly string[];
     /**
+     * marker that must appear in the production artifact - the public surface of
+     * a library entry, which a strict build must never strip.
+     */
+    readonly requiredInProd?: readonly string[];
+    /**
+     * `dom` (default) serves both lanes and checks the rendered page; `build`
+     * checks artifacts only, for a fixture without an HTML entry (Vite lib mode).
+     */
+    readonly oracle?: 'dom' | 'build';
+    /**
+     * Fixture-relative modules that must not be in the production bundle graph.
+     * A module can be bundled with every identifier inlined away, so artifact
+     * text cannot prove it left; the fixture's `module-graph-probe` writes the
+     * ids Vite really built, and this list is checked against them.
+     */
+    readonly absentFromGraph?: readonly string[];
+    /**
      * selector -> { attribute: value }, asserted identically in BOTH lanes.
      * This is how ordinary React attributes (class, aria-*, ref-written data
      * attributes) prove they survived stripping unchanged.

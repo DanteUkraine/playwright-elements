@@ -1,0 +1,11 @@
+{
+  "title": "a library entry keeps its public exports: version, defaults and greet survive a strict build",
+  "status": "fixed",
+  "expect": {
+    "oracle": "build",
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "requiredInProd": ["version", "defaults", "greet"],
+    "forbiddenInProd": ["data-testid"]
+  }
+}

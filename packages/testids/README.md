@@ -351,12 +351,17 @@ to `vite build` only. The DOM-only mode above remains available for other
 bundlers; a webpack/Babel adapter is a future addition.
 
 A stamp argument is deleted with the stamp, so it must be provably deletable:
-literals, reads of bindings, plain data, and calls to the package's own pure
-builders (`defineTestId`, `sid`, `factory`, `ns`, generated-registry
-projections) whose arguments are deletable in turn. A call to your code, a
-property read that may run a getter, `await`, `new`, an assignment, `++` or
-`delete` is rejected with `SIDE_EFFECT` pointing at the exact sub-expression;
-compute it into a `const` before the element and the stamp stays legal. A
+literals, reads of bindings and of data fields, plain data, and calls to the
+package's own pure builders (`defineTestId`, `sid`, `factory`, `ns`,
+generated-registry projections) whose arguments are deletable in turn - the
+arguments of every call in the chain, not only the outermost one. Reading a field
+is not an effect: `ids.card.shell(entry.id)` and
+``ids.crypto.sparkPoint(`${symbol}-${point.openTime}`)`` are legal, and the
+adapter resolves the property so that it refuses only what really runs code - a
+`get id()` accessor, a call to your code, `await`, `new`, an assignment, `++` or
+`delete`. Those are rejected with `SIDE_EFFECT` pointing at the exact
+sub-expression; compute it into a `const` before the element and the stamp stays
+legal. A
 declaration reached through an alias, namespace import or re-export chain is
 still matched, and a read of it outside a stamp fails with
 `TESTID_IN_BUSINESS_CODE` at the usage line. When the last imported name of a
@@ -378,7 +383,21 @@ Two consequences worth knowing before a release:
   (`const titleId = ids.hero.title`). The registry module and the package entry
   then leave the bundle instead of shipping alongside a stripped DOM. A value
   your own code reads is not a test ID anymore: the build stops with
-  `TESTID_IN_BUSINESS_CODE` at the usage line.
+  `TESTID_IN_BUSINESS_CODE` at the usage line. Removal is driven by the stamps,
+  never by the absence of references: a declaration nothing reads is left where
+  it is, so an unrelated export cannot disappear from a build that contains no
+  stamps at all.
+- A hand-written registry is recognised by positive evidence - at least one leaf
+  built by a package builder (`sid`, `factory`, `bareFactory`, `unsafeId`, `ns`,
+  `defineTestId`), or a `*.testids.ts` module - and never by its shape. A
+  module-level config object of plain data (`WHITELIST_DOMAINS`, `feedUrls`,
+  `defaults`) is your data, not a registry, and reading it in the UI is not
+  `TESTID_IN_BUSINESS_CODE`. If you keep IDs in a plain object, name the module
+  `*.testids.ts` to opt in.
+- In a Vite **library build** the entry module's exported declarations are the
+  package itself: `export const version`, `export default defaults` and anything
+  they read are kept, because a library has no consumer code to keep them alive.
+  Stamps inside the same entry are still stripped.
 - The last line of defence is the artifact itself: the plugin knows every ID the
   declarations and builder calls can emit and refuses to write a chunk that still
   contains one, naming the declaration and the file (`RETAINED_TEST_ID`). A
