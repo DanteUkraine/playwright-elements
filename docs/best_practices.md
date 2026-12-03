@@ -181,8 +181,13 @@ export * from '../utils';
 | Type | Convention | Example |
 |------|------------|---------|
 | Static IDs | kebab-case | `submit-button`, `login-form` |
-| Factory prefixes | kebab-case + `-` | `btn-`, `nav-`, `form-` |
+| Factory prefixes | kebab-case, no trailing `-` | `btn`, `nav-item`, `form-input` |
 | Type parameters | dot notation | `'auth.loginButton'`, `'form.input'` |
+
+A factory joins its prefix and its key with `-`, so the prefix must not end in
+one: `factory('btn-')('x')` produces `btn--x`, and a declarative
+`defineTestId('ui.btn', { type: 'factory', prefix: 'btn-' })` is rejected by the
+CLI with `DECLARATION_TYPE` (exit `2`).
 
 ### Tests
 
@@ -336,7 +341,7 @@ export const ids = {
       button: sid<'nav.menu.button'>('nav-menu-button'),
       item: factory<'nav.menu.item'>('nav-menu-item'),
     },
-    breadcrumb: factory<'nav.breadcrumb'>('breadcrumb-'),
+    breadcrumb: factory<'nav.breadcrumb'>('nav-breadcrumb'),
   },
   
   // Forms
@@ -584,10 +589,18 @@ For lists, tables, and dynamic content:
 const row = factory<'table.row'>('table-row');
 const cell = factory<'table.cell'>('table-cell');
 
-// In component
-<tr {...testIdProps(row(user.id))}>
-  <td {...testIdProps(cell(`${user.id}-name`))}>{user.name}</td>
-</tr>
+// In component: compute the ID before the element. A call inlined in the stamp
+// is a side effect the strict adapter cannot prove away, so it fails the
+// strict build with SIDE_EFFECT.
+function UserRow({ user }: { user: User }) {
+  const rowId = row(user.id);
+  const nameCellId = cell(`${user.id}-name`);
+  return (
+    <tr {...testIdProps(rowId)}>
+      <td {...testIdProps(nameCellId)}>{user.name}</td>
+    </tr>
+  );
+}
 
 // In test
 const userRow = $byTestId(row(userId));

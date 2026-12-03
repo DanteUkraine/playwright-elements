@@ -91,9 +91,14 @@ const ids = {
 // Validate no prefix collisions at module load time
 assertNoPrefixCollisions(ids);
 
-// Use in React/Vue/Angular components
+// Use in React/Vue/Angular components.
+// Property reads are computed before the element: strict stripping deletes a
+// stamp with its argument and rejects what it cannot prove free of side effects
+// (`SIDE_EFFECT`); a property read is not a binding read.
+const usernameId = ids.login.username;
+
 function MyComponent() {
-  return <input {...testIdProps(ids.login.username)} />;
+  return <input {...testIdProps(usernameId)} />;
 }
 
 // Use in tests
@@ -386,12 +391,16 @@ export const ids = {
 import { testIdProps } from 'playwright-elements';
 import { ids } from '../testIds';
 
+const usernameInputId = ids.login.usernameInput;
+const passwordInputId = ids.login.passwordInput;
+const submitButtonId = ids.login.submitButton;
+
 export function LoginForm() {
   return (
     <form>
-      <input {...testIdProps(ids.login.usernameInput)} type="text" />
-      <input {...testIdProps(ids.login.passwordInput)} type="password" />
-      <button {...testIdProps(ids.login.submitButton)} type="submit">Login</button>
+      <input {...testIdProps(usernameInputId)} type="text" />
+      <input {...testIdProps(passwordInputId)} type="password" />
+      <button {...testIdProps(submitButtonId)} type="submit">Login</button>
     </form>
   );
 }

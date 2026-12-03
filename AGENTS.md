@@ -22,7 +22,8 @@ package re-exports it.
 ```bash
 npm ci                      # install (or: bun install)
 npm run build               # builds packages/testids then the root package
-npm run lint                # eslint (pre-commit hook runs it too)
+npm run lint                # eslint over src (pre-commit hook runs it too)
+npm run lint:tests          # eslint over test suites (playwright ruleset)
 npm run ci:check-all        # entry points, subpath purity, readme fences, docs coverage
 npm run test:types          # tsc type tests
 npm run test:unit           # root unit suite (playwright runner)
@@ -62,7 +63,11 @@ npm run integration:test    # needs `npm run integration:server` running on :345
   `test/ci/check-subpath-purity.sh`.
 - Tests: Playwright test runner (`*.spec.ts`), no new test frameworks. Fixtures
   in tmp dirs. Avoid `toBeTruthy()`/`toBeFalsy()` (vacuous-assertion hook).
-- Commits: small, per stage; pre-commit hook runs lint + vacuous-assertion check.
+- Commits: small, per stage; pre-commit hook runs `npm run lint`, `npm run
+  lint:tests` and the vacuous-assertion check.
+- `test/eslint-suppressions.json` is a ratchet: it records the pre-existing
+  violations in the legacy suites so the tests can be linted today. Counts may
+  only go down — lower one when you fix a file, never raise one for new code.
 
 ## Test IDs package (v1.1.0) — where the full agent guide lives
 

@@ -172,8 +172,11 @@ const ids = {
 assertNoPrefixCollisions(ids);
 
 // 3. Stamp attributes in components (stripped in production builds).
-//    React / JSX spread:
-<button {...testIdProps(ids.form.submit)}>Submit</button>
+//    React / JSX spread. A property read has to be computed before the element:
+//    the strict Vite adapter deletes the stamp together with its argument and
+//    reports SIDE_EFFECT for what it cannot prove safe.
+const submitId = ids.form.submit;
+<button {...testIdProps(submitId)}>Submit</button>
 //    Angular / Vue bound form:
 //    <div [attr.data-testid]="testIdValue(ids.form.username)"></div>
 
@@ -871,16 +874,25 @@ plugins: [testIdsPlugin({ strip: 'strict' }), react()],
 The emission helpers are framework-agnostic — they only produce objects/values,
 so they work anywhere attributes are bound.
 
+A property read such as `ids.form.submit` is computed before the element.
+Strict stripping deletes a stamp together with its argument, so it accepts only
+a value it can prove free of side effects and reports `SIDE_EFFECT` when the
+read is written inline in the spread.
+
+```typescript
+const submitId = ids.form.submit;
+```
+
 **React / Preact / Solid (spread):**
 
 ```tsx
-<button {...testIdProps(ids.form.submit)}>Submit</button>
+<button {...testIdProps(submitId)}>Submit</button>
 ```
 
 **Svelte / Vue `v-bind` (spread):**
 
 ```svelte
-<button {...testIdProps(ids.form.submit)}>Submit</button>
+<button {...testIdProps(submitId)}>Submit</button>
 ```
 
 **Vue `:attr` (bound):**
@@ -898,8 +910,12 @@ so they work anywhere attributes are bound.
 **Custom attribute** (matches Playwright's `use.testIdAttribute: 'data-pw'`):
 
 ```tsx
-<button {...testIdProps(ids.form.submit, 'data-pw')}>Submit</button>
+<button {...testIdProps(submitId, 'data-pw')}>Submit</button>
 ```
+
+The strict plugin checks the attribute name against its own option, so pass the
+same name there: `testIdsPlugin({ strip: 'strict', attribute: 'data-pw' })`.
+A stamp with a different attribute fails the build with `UNSAFE_STAMP`.
 
 ---
 
@@ -939,21 +955,29 @@ assertNoPrefixCollisions(ids);
 import { testIdProps } from '@playwright-elements/testids';
 import { ids } from './testIds';
 
+// Property reads and factory calls are computed before the element, so strict
+// stripping can delete them together with the stamp.
+const logoId = ids.nav.logo;
+const menuButtonId = ids.nav.menuButton;
+
 function Navigation() {
+  const dashboardId = ids.nav.item('/dashboard');
+  const settingsId = ids.nav.item('/settings');
   return (
-    <nav {...testIdProps(ids.nav.logo)}>
-      <button {...testIdProps(ids.nav.menuButton)}>Menu</button>
-      <a {...testIdProps(ids.nav.item('/dashboard'))}>Dashboard</a>
-      <a {...testIdProps(ids.nav.item('/settings'))}>Settings</a>
+    <nav {...testIdProps(logoId)}>
+      <button {...testIdProps(menuButtonId)}>Menu</button>
+      <a {...testIdProps(dashboardId)}>Dashboard</a>
+      <a {...testIdProps(settingsId)}>Settings</a>
     </nav>
   );
 }
 
 function FormField({ name }: { name: string }) {
+  const inputId = ids.form.input(name);
   return (
     <div>
       <label htmlFor={name}>{name}</label>
-      <input id={name} {...testIdProps(ids.form.input(name))} />
+      <input id={name} {...testIdProps(inputId)} />
     </div>
   );
 }
@@ -1071,7 +1095,9 @@ export const ids = {
 import { testIdProps } from '@playwright-elements/testids';
 import { ids } from './testIds';
 
-<button {...testIdProps(ids.buttons.submit)}>Submit</button>
+const submitButtonId = ids.buttons.submit;
+
+<button {...testIdProps(submitButtonId)}>Submit</button>
 ```
 
 ```typescript
