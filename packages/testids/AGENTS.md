@@ -269,7 +269,10 @@ export default defineConfig({
   asking to compute it into a `const` before the element.
 - Declarations and imports are matched through aliases, namespace imports and
   re-export chains; a read in another module blocks the removal and reports
-  `TESTID_IN_BUSINESS_CODE` at the usage line.
+  `TESTID_IN_BUSINESS_CODE` at the usage line. A read that sits inside a
+  declarator whose own reads are all stamps is not a business read: the hoist the
+  docs recommend (`const heroId = hero('w1')`, `const id = locationName`) removes
+  the declaration together with the const.
 - When the last imported name of a module goes, the import keeps its evaluation
   (`import './x';`, `export {} from './x';`) unless the module is this package, a
   generated registry, or a package declaring `"sideEffects": false`.

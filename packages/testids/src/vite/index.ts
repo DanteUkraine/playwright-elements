@@ -741,6 +741,33 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       visit(source);
     }
 
+    /**
+     * True when a declaration exists only to feed stamps, so every read of it is
+     * removed with them. `const heroId = hero('w1')` is the hoist the docs
+     * recommend; without this check the call reads as a live use of the factory
+     * declaration and the build refuses a correct pattern.
+     */
+    const isStampOnlyDeclarator = (declaration: import('typescript').VariableDeclaration): boolean => {
+      if (!ts.isIdentifier(declaration.name) || !declaration.initializer) return false;
+      const symbol = canonical(checker.getSymbolAtLocation(declaration.name));
+      if (!symbol) return false;
+      return findReferences(symbol, true)
+        .filter((ref) => ref.node !== declaration.name)
+        .every((ref) => classifyReference(ref, declaration.name) !== 'runtime');
+    };
+
+    /** The nearest enclosing declarator, if the reference sits inside one. */
+    const enclosedByStampOnlyDeclarator = (node: import('typescript').Node): boolean => {
+      for (
+        let current: import('typescript').Node | undefined = node.parent;
+        current && !ts.isStatement(current);
+        current = current.parent
+      ) {
+        if (ts.isVariableDeclaration(current)) return isStampOnlyDeclarator(current);
+      }
+      return false;
+    };
+
     // Pass B: defineTestId / defineTestIdScope declarations — remove only when
     // every program-wide reference is consumed by a stamp, an import/export
     // specifier of the same symbol, or another removed declaration.
@@ -757,6 +784,9 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                 for (const ref of findReferences(symbol, true)) {
                   const kind = classifyReference(ref, node.name);
                   if (kind !== 'runtime') continue;
+                  // A factory call hoisted into a const that only stamps read is
+                  // not business code: the const goes with the stamps.
+                  if (enclosedByStampOnlyDeclarator(ref.node)) continue;
                   errors.push({
                     file: ref.file,
                     pos: ref.node.getStart(ref.source),

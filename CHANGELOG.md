@@ -30,6 +30,13 @@ purpose. The migration block at the end says what to adjust.
   graph (`RETAINED_TEST_ID` guards the artifact if anything still slips through),
   and a value your own code reads fails with `TESTID_IN_BUSINESS_CODE` instead of
   shipping quietly.
+- **A hoisted declaration factory is a stamp, not business code.** The documented
+  advice "compute it into a `const` before the element" was rejected for
+  declarations: `const heroId = hero('w1')` (or `const id = locationName`) read as
+  a live use of the `defineTestId` declaration and failed with
+  `TESTID_IN_BUSINESS_CODE`, so the hoist threw away the declaration and could not
+  be used at all. A read inside a declarator whose own reads are all stamps is now
+  treated as part of the stamp chain.
 - **The bound stamp proves its argument.** `data-testid={testIdValue(bump())}`
   deleted the attribute without asking the purity prover that the spread form
   already uses, so the call vanished while `<h2 {...testIdProps(bump())}>` was

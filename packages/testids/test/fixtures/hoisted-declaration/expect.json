@@ -1,0 +1,11 @@
+{
+  "title": "a hoisted declaration factory is a stamp, not business code",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "p": "Kyiv" },
+    "attributes": { "section": "weather-hero-w1", "p": "weather-location-name" },
+    "forbiddenInProd": ["weather-hero", "weather-location-name"]
+  }
+}
