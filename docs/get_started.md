@@ -255,16 +255,16 @@ await usernameField.fill('admin');
 - **Autocompletion** - IDE suggests available IDs
 - **Refactoring support** - Change IDs in one place
 - **No IDs in the production bundle** - brands are erased at compile time, and
-  with `testIdsPlugin({ strip: 'strict' })` the stamps and the values they carry
-  are removed from the build as well (see [Test IDs](test_ids.md)). Without the
-  strict plugin the values stay in the bundle and only the DOM attribute follows
-  `PE_TESTIDS`.
+  with `testIdsPlugin({ strip: 'strict' })` the stamps, the registry that builds
+  them and the values they carry are removed from the build as well (see
+  [Test IDs](test_ids.md)). Without the strict plugin the values stay in the
+  bundle and only the DOM attribute follows `PE_TESTIDS`.
 
-For new code prefer declarative IDs next to the component
-(`defineTestId('login.username')`) plus `npx generate-registry`: the generated
-registry is a plain constant module, so strict stripping removes it completely
-instead of leaving a hand-written `sid`/`factory` registry in the graph. Both
-styles work with the locators below.
+Both styles work with the locators below: a declarative registry next to the
+component (`defineTestId('login.username')` plus `npx generate-registry`), and a
+hand-written `sid`/`factory` registry. Strict stripping removes either one once
+only stamps read it, and the build fails with `RETAINED_TEST_ID` if a value still
+reaches the artifact.
 
 ---
 

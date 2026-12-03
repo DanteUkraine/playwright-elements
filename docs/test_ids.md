@@ -252,6 +252,13 @@ const locationId = defineTestId('weather.locationName');
   plain value, or a call to the package's own pure builders; a getter read, an
   assignment or any other call is rejected and should be computed into a `const`
   before the element.
+- The same removal applies to the registry, not only to the stamp: a hand-written
+  `sid`/`factory` registry a stamp alone reads leaves the bundle exactly like a
+  generated one, and a read that survives is `TESTID_IN_BUSINESS_CODE`. The
+  emitted chunks are then checked against every ID the analysis knows, so a value
+  that still reaches the artifact fails the build with `RETAINED_TEST_ID` (naming
+  the declaration and the chunk) instead of shipping quietly. `verify: 'off'`
+  disables that last scan for a literal that legitimately matches your own data.
 - CI gate (GitHub Actions):
 
 ```yaml

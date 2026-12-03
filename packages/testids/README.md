@@ -337,10 +337,12 @@ export default defineConfig({
 
 The plugin transforms the AST before JSX lowering: supported `testIdProps`
 spreads, `testIdValue` bindings, `defineTestId`/`defineTestIdScope`
-declarations and their now-unused imports are removed; `onClick`, `key`,
-`ref`, ARIA and other spreads keep their order. A raw `data-testid` (or the
-configured `attribute`), a test ID used in business logic, or an expression
-with an unproven side effect **fails the build** with `file:line:col`
+declarations, stamp-only bindings built from a registry (generated or
+hand-written `sid`/`factory`), and their now-unused imports are removed;
+`onClick`, `key`, `ref`, ARIA and other spreads keep their order. A raw
+`data-testid` (or the configured `attribute`), a test ID used in business logic,
+an expression with an unproven side effect, or a value that still reaches a
+chunk (`RETAINED_TEST_ID`) **fails the build** with `file:line:col`
 diagnostics. Published source maps never return the removed text
 (`sourcesContent` is nulled, `names` cleared) — external and inline maps alike. Flag priority matches the
 runtime emitter: `PE_TESTIDS=on` keeps attributes even in a production build
@@ -370,11 +372,18 @@ import such as `?raw`/`?url`, whose source ships verbatim.
 
 Two consequences worth knowing before a release:
 
-- A local `const` computed from the generated registry
-  (`const key = keys.items.row('BTC', 42)` before `testIdProps(row(key))`) is
-  removed together with the stamp when nothing else reads it, so `keys` and the
-  registry module leave the bundle instead of shipping alongside a stripped DOM.
-  If the value has a real business use, it stays and is emitted unchanged.
+- A binding that only removed stamps read is removed with them - a local `const`
+  computed from the generated registry (`const key = keys.items.row('BTC', 42)`)
+  as well as a read from a hand-written registry
+  (`const titleId = ids.hero.title`). The registry module and the package entry
+  then leave the bundle instead of shipping alongside a stripped DOM. A value
+  your own code reads is not a test ID anymore: the build stops with
+  `TESTID_IN_BUSINESS_CODE` at the usage line.
+- The last line of defence is the artifact itself: the plugin knows every ID the
+  declarations and builder calls can emit and refuses to write a chunk that still
+  contains one, naming the declaration and the file (`RETAINED_TEST_ID`). A
+  literal collision with your own data is the one case it cannot tell apart - set
+  `verify: 'off'` there (default is `'artifacts'`).
 - A stamp that omits the attribute name is rejected with `UNSAFE_STAMP` when
   `attribute` is configured to something other than `data-testid`: the runtime
   default would emit an attribute the strict build does not police. Pass the
@@ -857,7 +866,7 @@ Type guard for scope markers.
 
 ### Vite plugin (`/vite`, node-only)
 
-#### `testIdsPlugin(options?: { strip?: 'strict'; attribute?: string }): Plugin`
+#### `testIdsPlugin(options?: { strip?: 'strict'; attribute?: string; verify?: 'artifacts' | 'off' }): Plugin`
 
 Strict production stripping at the AST level (see
 [Strict production builds (Vite)](#strict-production-builds-vite)):

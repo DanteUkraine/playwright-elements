@@ -215,17 +215,20 @@ export default defineConfig({
   TypeScript 6.0.3 (pinned in `test/toolchain.ts`) on Node 22/24/26. Peers stay
   open (`vite >=5`, `typescript >=5`) — do not narrow them to the tested set.
 - Removes: supported `testIdProps` JSX spreads, `testIdValue` bindings,
-  `defineTestId`/`defineTestIdScope` declarations, and imports left unused —
-  so the library and the generated registry leave the browser graph entirely.
-  Preserves `onClick`, `key`, `ref`, ARIA, other spreads and their order, and
-  unrelated module side effects.
+  `defineTestId`/`defineTestIdScope` declarations, bindings that removed stamps
+  alone read (a generated-registry projection, a read from a hand-written
+  `sid`/`factory` registry, a pure builder call), and imports left unused — so
+  the library, the registry module and the values leave the browser graph
+  entirely. Preserves `onClick`, `key`, `ref`, ARIA, other spreads and their
+  order, and unrelated module side effects.
 - FAILS the strict build (with `file:line:col`) on: raw `data-testid`/custom
   attribute (`RAW_ATTRIBUTE`, including a statically known key inside a JSX
   object spread), stamp with mismatched attribute or with the attribute name
   omitted while `attribute` is configured (`UNSAFE_STAMP`), test ID used in
   business logic (`TESTID_IN_BUSINESS_CODE`), unproven side-effecting argument
-  (`SIDE_EFFECT`), and a name that survives its own removal
-  (`DANGLING_REFERENCE`, a post-transform net).
+  (`SIDE_EFFECT`), a name that survives its own removal (`DANGLING_REFERENCE`, a
+  post-transform net), and a test ID that still reaches an emitted chunk
+  (`RETAINED_TEST_ID`, a bundle-level scan; `verify: 'off'` opts out).
 - The analysed set is the Vite module graph, not the tsconfig file list: the walk
   starts at the real entries (rollup input, library entry, `index.html` scripts)
   and additionally expands `import.meta.glob(...)` (string or array, `*`/`**`,
@@ -240,9 +243,20 @@ export default defineConfig({
   A specifier computed at runtime never gets here: Vite cannot bundle it either,
   so nothing of it is emitted. There is no `allow` list in 1.1.0: import the
   module normally, or drop the query.
-- A local `const` computed from the generated registry that only removed stamps
-  read (`const key = keys.items.row('BTC', 42)`) is removed with them, so the
-  registry module leaves the graph; a business read keeps it unchanged.
+- A binding that only removed stamps read is removed with them: a local `const`
+  computed from the generated registry (`const key = keys.items.row('BTC', 42)`)
+  and a read from a hand-written registry (`const titleId = ids.hero.title`,
+  where `ids` is a module-level object/array literal whose leaves are plain data
+  or `sid`/`factory`/`bareFactory`/`unsafeId`/`ns` calls). The registry module
+  then leaves the graph. A runtime read of such a value is
+  `TESTID_IN_BUSINESS_CODE` at the usage line; plain app data that happens to
+  feed a stamp (`const label = 'Before'`) is not a test ID and is left alone.
+- The emitted bundle is scanned for the values the declarations and builder calls
+  can emit (quoted-literal match, so minifier tables and base64 inline maps never
+  hit). A surviving copy fails the build with `RETAINED_TEST_ID` naming the
+  declaration and the chunk — the contract is about the artifact, not about the
+  analyser's confidence. `verify: 'off'` exists for a literal collision the app
+  cannot rename and must be justified in review.
 - Deletable stamp argument — the whole expression is removed with the stamp, so
   only an expression whose evaluation has no observable effect is accepted:
   literals, template literals with deletable substitutions, reads of bindings,
@@ -289,6 +303,7 @@ export default defineConfig({
 | `OUTPUT_LOCKED` (exit 3) | another run holds the lock | check the lock owner before removing a stale lock |
 | `TYPESCRIPT_MISSING` (exit 2) | compiler API unavailable | `npm i -D typescript` |
 | `RAW_ATTRIBUTE` / `UNSAFE_STAMP` / `SIDE_EFFECT` / `TESTID_IN_BUSINESS_CODE` / `DANGLING_REFERENCE` | strict build violations | use `testIdProps(defineTestId(...))`, keep IDs out of business logic, extract side-effecting calls |
+| `RETAINED_TEST_ID` | a test ID the analysis planned to remove still appears (quoted) in an emitted chunk | find the module that kept it, or set `verify: 'off'` if the literal is your own data |
 | `UNANALYZED_MODULE` | the bundle carries an application module the analysis could not read (a query import such as `?raw`/`?url`, or an import injected by another build step) | import the module normally, or drop the query |
 | `DECLARATION_PATH` / `DECLARATION_GRAMMAR` / `DECLARATION_TYPE` / `UNKNOWN_OPTION` / `DUPLICATE_OPTION` | declaration grammar violation | use literal options only |
 
