@@ -315,7 +315,8 @@ export default defineConfig({
 - Artifact contract: production HTML/JS/CSS/lazy chunks contain no test DOM
   attributes, values, prefixes, registry keys, scope metadata, or generated
   module content; published source maps never return removed text
-  (`sourcesContent` nulled, `names` cleared) — in a separate `.map` file and in
+  (`sourcesContent` nulled, `names` cleared and the name indices rewritten in
+  `mappings`, so the map stays decodable) — in a separate `.map` file and in
   an inline `sourceMappingURL` alike, which has to be decoded, cleaned and
   re-encoded because an artifact scan cannot see inside base64. Prove it with unique control IDs
   in a bundle scan — a green typecheck or a grep for one string is not proof.
