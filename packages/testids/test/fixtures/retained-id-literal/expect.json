@@ -1,0 +1,9 @@
+{
+  "title": "a test ID that survives in the artifact fails the strict build",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RETAINED_TEST_ID"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" }
+  }
+}

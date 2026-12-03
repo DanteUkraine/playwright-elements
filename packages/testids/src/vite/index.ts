@@ -36,6 +36,7 @@ import { GENERATOR_HEADER } from '../cli/model';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
+import { testIdPathToValue } from '../builder';
 import { makePurityProver } from './purity';
 import { makeCanonical } from './symbols';
 
@@ -48,6 +49,13 @@ export interface TestIdsPluginOptions {
   readonly strip?: 'strict';
   /** Test ID attribute to police (default `data-testid`). */
   readonly attribute?: string;
+  /**
+   * `verify: 'artifacts'` (default in `strip: 'strict'`) scans the emitted chunks
+   * for test IDs the analysis planned to remove and fails the build with
+   * `RETAINED_TEST_ID` when one survives. `'off'` skips the scan - use it only
+   * when a literal collision with your own data cannot be renamed.
+   */
+  readonly verify?: 'artifacts' | 'off';
 }
 
 interface ViteConfigLike {
@@ -166,12 +174,15 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     throw new Error(`[playwright-elements/testids] invalid test ID attribute: ${attribute}`);
   }
   const strict = options.strip === 'strict';
+  const verifyArtifacts = (options.verify ?? 'artifacts') === 'artifacts';
 
   let root = process.cwd();
   let results = new Map<string, FileResult>();
   let resolvedConfig: ViteConfigLike | undefined;
   let analyzedFiles = new Set<string>();
   let analyzedText = new Map<string, string>();
+  /** Test IDs the analysis planned to remove: value/prefix -> declaration site. */
+  let scanTokens = new Map<string, { kind: 'exact' | 'prefix'; at: string }>();
 
   /** Every entry path a build can start from. */
   const inputPaths = (input: unknown): string[] => {
@@ -472,6 +483,58 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       const lc = source.getLineAndCharacterOfPosition(pos);
       return `${rel}:${lc.line + 1}:${lc.character + 1}`;
     };
+
+    /**
+     * Everything the declarations and builder calls can emit, so the artifact
+     * scan looks for real IDs instead of guessing. Only literal calls are
+     * recorded: a computed argument cannot be named, and the analysis already
+     * refuses it where it matters.
+     */
+    scanTokens = new Map();
+    const recordToken = (value: string, kind: 'exact' | 'prefix', file: string, pos: number): void => {
+      if (value.length < 5 || scanTokens.has(value)) return;
+      scanTokens.set(value, { kind, at: locOf(file, pos) });
+    };
+    const literalText = (expression: import('typescript').Expression): string | undefined => {
+      const node = unwrapped(ts, expression);
+      if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return node.text;
+      return undefined;
+    };
+    for (const [file, source] of sources) {
+      const visit = (node: import('typescript').Node): void => {
+        if (ts.isCallExpression(node) && !node.questionDotToken) {
+          const helper = resolveHelper(node.expression);
+          const args = node.arguments.map((argument) => (ts.isSpreadElement(argument) ? undefined : literalText(argument)));
+          if (helper === 'sid' || helper === 'unsafeId') {
+            if (args.length && args.every((part): part is string => part !== undefined)) {
+              recordToken(args.filter((part) => part !== '').join('-'), 'exact', file, node.getStart(source));
+            }
+          } else if (helper === 'factory' || helper === 'bareFactory') {
+            if (args[0] !== undefined) recordToken(args[0], 'prefix', file, node.getStart(source));
+          } else if (helper === 'defineTestId' && args[0] !== undefined) {
+            const path = args[0];
+            let type = 'static';
+            let explicitValue: string | undefined;
+            let explicitPrefix: string | undefined;
+            const optionsArg = node.arguments[1];
+            if (optionsArg && ts.isObjectLiteralExpression(unwrapped(ts, optionsArg))) {
+              for (const property of (unwrapped(ts, optionsArg) as import('typescript').ObjectLiteralExpression).properties) {
+                if (!ts.isPropertyAssignment(property) || !property.name) continue;
+                const name = property.name.getText(source);
+                const value = literalText(property.initializer);
+                if (name === 'type' && value) type = value;
+                if (name === 'value') explicitValue = value;
+                if (name === 'prefix') explicitPrefix = value;
+              }
+            }
+            if (type === 'factory') recordToken(explicitPrefix ?? testIdPathToValue(path), 'prefix', file, node.getStart(source));
+            else if (type !== 'bare') recordToken(explicitValue ?? testIdPathToValue(path), 'exact', file, node.getStart(source));
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+    }
 
     const removedNamesByFile = new Map<string, Set<string>>();
     const recordRemovedName = (file: string, name: string): void => {
@@ -945,6 +1008,31 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     }
   };
 
+  /**
+   * Last line of defence: whatever path kept a test ID in the graph - a module
+   * shape the walk cannot prove, a plugin ordering surprise - the emitted chunk
+   * is checked against the IDs the analysis planned to remove. The match must be
+   * a quoted literal, so minifier tables, base64 inline maps and bare prefixes in
+   * unrelated text cannot produce a hit.
+   */
+  const retainedIds = (bundle: Record<string, unknown>): string[] => {
+    const hits: string[] = [];
+    for (const [fileName, item] of Object.entries(bundle)) {
+      if (fileName.endsWith('.map')) continue;
+      const chunk = item as { code?: unknown; source?: unknown };
+      const text = typeof chunk.code === 'string' ? chunk.code : typeof chunk.source === 'string' ? chunk.source : undefined;
+      if (!text) continue;
+      for (const [token, meta] of scanTokens) {
+        const needles = [`'${token}'`, `"${token}"`, '`' + token + '`'];
+        if (meta.kind === 'prefix') needles.push(`'${token}-`, `"${token}-`, '`' + token + '-');
+        if (needles.some((needle) => text.includes(needle))) {
+          hits.push(`  RETAINED_TEST_ID: "${token}" (declared at ${meta.at}) survives in ${fileName}`);
+        }
+      }
+    }
+    return hits;
+  };
+
   return {
     name: 'playwright-elements-testids',
     enforce: 'pre',
@@ -1012,6 +1100,16 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       for (const item of Object.values(bundle)) {
         const chunk = item as { map?: MapLike | null };
         if (chunk && chunk.map) applyMapSanitizing(chunk.map);
+      }
+      if (!strict || !verifyArtifacts || scanTokens.size === 0) return;
+      const hits = retainedIds(bundle);
+      if (hits.length) {
+        this.error(
+          `[playwright-elements/testids] strict build failed:\n${hits.join('\n')}\n  ` +
+            'A test ID reached the artifact although the analysis planned to remove it. Reach the module ' +
+            'through a static import (the walk cannot prove a computed one), or set `verify: \'off\'` when ' +
+            'your own data legitimately contains the same literal.',
+        );
       }
     },
     writeBundle(options, bundle) {
