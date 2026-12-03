@@ -22,6 +22,18 @@ purpose. The migration block at the end says what to adjust.
   `card.id` dropped a getter call: production rendered `Before` where the E2E
   lane rendered `Before After`. Every argument is now proven recursively, or the
   build fails with `SIDE_EFFECT` naming the sub-expression to hoist.
+- **A hand-written registry no longer ships with a green build.** A strict build
+  exited 0 while the artifact kept the test IDs: `const titleId = ids.hero.title`
+  over a `{ sid(...), factory(...) }` registry was never removed, because the
+  removal pass only accepted bindings that derived from the *generated* registry.
+  Such a binding, the registry declaration and the package entry now leave the
+  graph (`RETAINED_TEST_ID` guards the artifact if anything still slips through),
+  and a value your own code reads fails with `TESTID_IN_BUSINESS_CODE` instead of
+  shipping quietly.
+- **The bound stamp proves its argument.** `data-testid={testIdValue(bump())}`
+  deleted the attribute without asking the purity prover that the spread form
+  already uses, so the call vanished while `<h2 {...testIdProps(bump())}>` was
+  rejected 12 lines earlier. It reports the same `SIDE_EFFECT` now.
 - **A removed declaration cannot leave a dangling reference across modules.** An
   imported ID used in business code (`<h1>{panel}</h1>`) kept its reference while
   the declaration and the import were removed: production threw
@@ -60,6 +72,12 @@ purpose. The migration block at the end says what to adjust.
 
 ### Added
 
+- **The artifact is checked, not assumed** (`verify: 'artifacts'`, default in
+  strict): the plugin knows every ID the declarations and builder calls can emit
+  and refuses to write a chunk that still contains one, naming the declaration and
+  the file. `verify: 'off'` covers a literal that legitimately matches the app's
+  own data. `no-restricted-syntax` now also rejects `await await`, the shape an
+  `eslint --fix` run produced in the integration suite.
 - **The suite owns its contract**: a traceability guard (every runtime export of
   every published entry point, every diagnostic code, CLI command, flag, exit
   code and stripping mode is referenced by a test or recorded as a known gap), a
@@ -85,7 +103,9 @@ purpose. The migration block at the end says what to adjust.
    `DANGLING_REFERENCE` (stop using the ID as UI text), `RAW_ATTRIBUTE` (a raw
    attribute, including a statically known key in a JSX spread), `UNSAFE_STAMP`
    (pass the configured attribute name explicitly), `UNANALYZED_MODULE` (drop the
-   `?raw`/`?url` query or make the specifier static).
+   `?raw`/`?url` query or make the specifier static), `RETAINED_TEST_ID` (an ID
+   still reached a chunk: find the module that kept it, or set `verify: 'off'`
+   when the literal is your own data).
 2. Re-run `generate-registry check`. A `PREFIX_COLLISION` on a declared
    `keySamples` value means the sample already matches another factory's selector
    family: rename the sample, or declare a directed alias with a reason on both
