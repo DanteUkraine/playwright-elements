@@ -397,6 +397,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       resolveHelper,
       canonical,
       isGeneratedRegistryRoot,
+      // Declared below: the thunk keeps the reference lazy instead of hitting TDZ.
+      isRegistryChain: (expression) => chainRootsAtHandwrittenRegistry(expression),
     });
 
     /**
@@ -929,6 +931,26 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       visit(source);
     }
 
+    /** A write anywhere inside an expression: the effect that cannot survive. */
+    const writesInside = (node: import('typescript').Node): boolean => {
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      ) {
+        return true;
+      }
+      if (ts.isPrefixUnaryExpression(node)) {
+        return node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken;
+      }
+      if (ts.isPostfixUnaryExpression(node) || ts.isDeleteExpression(node)) return true;
+      let found = false;
+      ts.forEachChild(node, (child) => {
+        if (!found && writesInside(child)) found = true;
+      });
+      return found;
+    };
+
     /** `export const x` - a declaration with the export modifier. */
     const isExportedDeclaration = (declaration: import('typescript').VariableDeclaration): boolean => {
       const statement = declaration.parent.parent;
@@ -973,13 +995,32 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             isGeneratedRegistryRoot(initializer) ||
             chainRootsAtHandwrittenRegistry(initializer) ||
             isHandwrittenRegistry(symbol);
-          const deletable = fromRegistry || proveStampArgument(initializer).ok;
+          // Origin does not prove safety: `keys.items.row(label += ' x')` comes from
+          // the registry and still writes. Removal always owes the proof.
+          const verdict = proveStampArgument(initializer);
+          const deletable = verdict.ok;
           const helper = ts.isCallExpression(initializer) ? resolveHelper(initializer.expression) : undefined;
           // A builder call produces a test ID value; a literal or a read does not.
           const builderCall =
             helper === 'sid' || helper === 'factory' || helper === 'bareFactory' || helper === 'unsafeId' || helper === 'ns';
           const carriesTestId = fromRegistry || builderCall;
           if (!deletable) {
+            // If the deleted stamps are this binding's only readers, the bundler
+            // drops the declaration and its effect with them. Refuse the pattern
+            // instead of trusting that tree-shaking to keep the behaviour.
+            const others = findReferences(symbol, true).filter((ref) => ref.node !== node.name);
+            const onlyStamps =
+              others.length > 0 && others.every((ref) => classifyReference(ref, node.name) !== 'runtime');
+            // Only a write is guaranteed to disappear with the declaration: a
+            // function member or an unprovable read has no effect to lose, and the
+            // bundler keeps a call it cannot prove pure.
+            if (onlyStamps && writesInside(initializer)) {
+              errors.push({
+                file,
+                pos: verdict.ok ? node.getStart(source) : verdict.node.getStart(source),
+                message: `SIDE_EFFECT: "${node.name.getText(source)}" is initialised by an expression that writes, and the deleted stamps were its only readers, so the write would leave the bundle; move it before the element`,
+              });
+            }
             ts.forEachChild(node, visit);
             return;
           }

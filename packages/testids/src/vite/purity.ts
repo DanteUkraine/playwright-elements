@@ -28,6 +28,8 @@ export interface PurityContext {
   readonly resolveHelper: (expression: Expression) => string | undefined;
   readonly canonical: (symbol: Symbol | undefined) => Symbol | undefined;
   readonly isGeneratedRegistryRoot: (expression: Expression) => boolean;
+  /** A chain rooted at a hand-written `sid`/`factory` registry, if the caller can tell. */
+  readonly isRegistryChain?: (expression: Expression) => boolean;
 }
 
 export type PurityVerdict =
@@ -54,6 +56,7 @@ const MAX_TEXT = 60;
 
 export const makePurityProver = (context: PurityContext) => {
   const { ts, checker, unwrapped, resolveHelper, canonical, isGeneratedRegistryRoot } = context;
+  const isRegistryChain = context.isRegistryChain ?? (() => false);
 
   const sourceText = (node: Node): string => {
     const raw = node.getText();
@@ -119,6 +122,7 @@ export const makePurityProver = (context: PurityContext) => {
         }
       }
     }
+    if (isRegistryChain(callee)) return true;
     return isGeneratedRegistryRoot(callee);
   };
 
@@ -179,12 +183,23 @@ export const makePurityProver = (context: PurityContext) => {
           `"${sourceText(node)}" calls code that cannot be proven free of side effects; compute it into a const before the element`,
         );
       }
-      for (const argument of node.arguments) {
-        if (ts.isSpreadElement(argument)) {
-          return reject(argument, `a spread argument in "${sourceText(node)}" cannot be proven`);
+      // `factory(x)('k')` is one deletable expression, but each link has its own
+      // arguments: `factory(label += ' After')('x')` used to pass because only the
+      // outermost call was inspected, and the write vanished with the stamp.
+      const links: CallExpression[] = [node];
+      let callee = unwrapped(node.expression);
+      while (ts.isCallExpression(callee)) {
+        links.push(callee);
+        callee = unwrapped(callee.expression);
+      }
+      for (const link of links) {
+        for (const argument of link.arguments) {
+          if (ts.isSpreadElement(argument)) {
+            return reject(argument, `a spread argument in "${sourceText(link)}" cannot be proven`);
+          }
+          const verdict = prove(argument, depth + 1);
+          if (!verdict.ok) return verdict;
         }
-        const verdict = prove(argument, depth + 1);
-        if (!verdict.ok) return verdict;
       }
       return { ok: true };
     }
@@ -223,10 +238,25 @@ export const makePurityProver = (context: PurityContext) => {
     if (ts.isConditionalExpression(node)) {
       return reject(node, `"${sourceText(node)}" is conditional; compute it into a const before the element`);
     }
-    if (ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node)) {
-      return isPlainData(node)
-        ? { ok: true }
-        : reject(node, `"${sourceText(node)}" holds values that cannot be proven to be plain data`);
+    // A literal is deletable when every member is: `{ hero: sid('x') }` is a
+    // registry of pure builders, not an opaque value.
+    if (ts.isObjectLiteralExpression(node)) {
+      for (const property of node.properties) {
+        if (!ts.isPropertyAssignment(property)) {
+          return reject(property, `"${property.getText()}" cannot be proven (only plain property assignments are)`);
+        }
+        const verdict = prove(property.initializer, depth + 1);
+        if (!verdict.ok) return verdict;
+      }
+      return { ok: true };
+    }
+    if (ts.isArrayLiteralExpression(node)) {
+      for (const element of node.elements) {
+        if (ts.isSpreadElement(element)) return reject(element, 'a spread element cannot be proven');
+        const verdict = prove(element, depth + 1);
+        if (!verdict.ok) return verdict;
+      }
+      return { ok: true };
     }
     return reject(node, `"${sourceText(node)}" cannot be proven free of side effects`);
   };

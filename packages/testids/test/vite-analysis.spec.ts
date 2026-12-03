@@ -218,7 +218,9 @@ test.describe('canonical symbols', () => {
 
 test.describe('dev transform', () => {
   test('returns the current file content instead of the plan built at startup', async () => {
-    const app = prepareFixture('hoisted-key-control');
+    // Any fixture whose analysis has no diagnostics works here; this one keeps a
+    // plain string literal in the output, so an edit on disk is observable.
+    const app = prepareFixture('shorthand-property-reference');
     try {
       const { testIdsPlugin } = require('../src/vite/index') as typeof import('../src/vite/index');
       const plugin = testIdsPlugin({ strip: 'strict' });
@@ -228,14 +230,14 @@ test.describe('dev transform', () => {
       const file = join(app.dir, 'src', 'App.tsx');
       const before = readFileSync(file, 'utf8');
       const first = await plugin.transform(before, file);
-      expect(first?.code).toContain("'Before'");
+      expect(first?.code).toContain("'app-panel'");
 
       // The dev server sees the edited file on disk between requests.
-      const edited = before.replace("'Before'", "'Updated'");
+      const edited = before.replace("'app-panel'", "'panel-updated'");
       writeFileSync(file, edited);
       const second = await plugin.transform(edited, file);
-      expect(second?.code).toContain("'Updated'");
-      expect(second?.code).not.toContain("'Before'");
+      expect(second?.code).toContain("'panel-updated'");
+      expect(second?.code).not.toContain("'app-panel'");
     } finally {
       app.cleanup();
     }

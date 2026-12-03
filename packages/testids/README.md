@@ -386,7 +386,9 @@ Two consequences worth knowing before a release:
   `TESTID_IN_BUSINESS_CODE` at the usage line. Removal is driven by the stamps,
   never by the absence of references: a declaration nothing reads is left where
   it is, so an unrelated export cannot disappear from a build that contains no
-  stamps at all.
+  stamps at all. A binding whose only readers were the deleted stamps and whose
+  initializer writes (`const key = row(label += ' After')`) is refused with
+  `SIDE_EFFECT` rather than trusted to the bundler's tree-shaking.
 - A hand-written registry is recognised by positive evidence - at least one leaf
   built by a package builder (`sid`, `factory`, `bareFactory`, `unsafeId`, `ns`,
   `defineTestId`), or a `*.testids.ts` module - and never by its shape. A

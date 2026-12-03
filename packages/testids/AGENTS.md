@@ -241,7 +241,10 @@ export default defineConfig({
   binding (the checker resolves the shorthand *name* to the property symbol, so
   the index must ask for the value symbol), and in a Vite **library build** the exported declarations
   of the entry module (`export const version`, `export default defaults`) are the
-  public surface and are never removed. Tests: `fixtures/library-mode-exports`,
+  public surface and are never removed. A stamp-only const whose initializer
+  writes is refused with `SIDE_EFFECT` (`fixtures/hoisted-write-side-effect`), and
+  a write in an inner call of a builder chain is proven like any other argument
+  (`fixtures/stamp-chain-side-effect`). Tests: `fixtures/library-mode-exports`,
   and the library entry case in `fixtures/registry-field-reads`.
 - A local module is dropped with its last import only when evaluating it cannot
   do anything but declare: no top-level expression statement, no side-effect
