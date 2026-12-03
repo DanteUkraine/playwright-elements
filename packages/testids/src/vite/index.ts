@@ -387,6 +387,84 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       isGeneratedRegistryRoot,
     });
 
+    /**
+     * A registry leaf: plain data, or a pure value builder whose own arguments
+     * are registry leaves. `isPlainData` inside the purity prover stops at calls
+     * on purpose - a stamp argument that calls things must be hoisted - so the
+     * registry shape needs its own, narrower test.
+     */
+    const isRegistryLeaf = (expression: import('typescript').Expression, depth = 0): boolean => {
+      if (depth > 8) return false;
+      const node = unwrapped(ts, expression);
+      if (
+        ts.isStringLiteralLike(node) ||
+        ts.isNumericLiteral(node) ||
+        ts.isNoSubstitutionTemplateLiteral(node) ||
+        node.kind === ts.SyntaxKind.TrueKeyword ||
+        node.kind === ts.SyntaxKind.FalseKeyword ||
+        node.kind === ts.SyntaxKind.NullKeyword
+      ) {
+        return true;
+      }
+      if (ts.isTemplateExpression(node)) return node.templateSpans.every((span) => isRegistryLeaf(span.expression, depth + 1));
+      if (ts.isCallExpression(node)) {
+        if (node.questionDotToken) return false;
+        const helper = resolveHelper(node.expression);
+        if (helper !== 'sid' && helper !== 'factory' && helper !== 'bareFactory' && helper !== 'unsafeId' && helper !== 'ns') {
+          return false;
+        }
+        return node.arguments.every((argument) => !ts.isSpreadElement(argument) && isRegistryLeaf(argument, depth + 1));
+      }
+      if (ts.isObjectLiteralExpression(node)) {
+        return node.properties.every(
+          (property) => ts.isPropertyAssignment(property) && isRegistryLeaf(property.initializer, depth + 1),
+        );
+      }
+      if (ts.isArrayLiteralExpression(node)) {
+        return node.elements.every((element) => !ts.isSpreadElement(element) && isRegistryLeaf(element, depth + 1));
+      }
+      return false;
+    };
+
+    /**
+     * A hand-written registry module: `export const ids = { a: sid('...'), b:
+     * factory('...') }`. Its leaves are plain data or pure builders, so the
+     * binding carries test ID values and nothing else. A component-local const is
+     * not a registry, and one leaf that calls user code disqualifies the object.
+     */
+    const handwrittenRegistrySymbols = new Map<import('typescript').Symbol, boolean>();
+    const isHandwrittenRegistry = (symbol: import('typescript').Symbol | undefined): boolean => {
+      if (!symbol) return false;
+      const memo = handwrittenRegistrySymbols.get(symbol);
+      if (memo !== undefined) return memo;
+      handwrittenRegistrySymbols.set(symbol, false); // recursion guard
+      const declaration = symbol.valueDeclaration;
+      let verdict = false;
+      if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
+        const initializer = unwrapped(ts, declaration.initializer);
+        verdict =
+          ts.isSourceFile(declaration.parent.parent.parent) &&
+          (ts.isObjectLiteralExpression(initializer) || ts.isArrayLiteralExpression(initializer)) &&
+          isRegistryLeaf(initializer);
+      }
+      handwrittenRegistrySymbols.set(symbol, verdict);
+      return verdict;
+    };
+
+    /** `ids.hero.title`, `ids.row('k1')` — a chain whose root is a hand-written registry. */
+    const chainRootsAtHandwrittenRegistry = (expression: import('typescript').Expression, depth = 0): boolean => {
+      if (depth > 8) return false;
+      const node = unwrapped(ts, expression);
+      if (ts.isIdentifier(node)) return isHandwrittenRegistry(canonical(checker.getSymbolAtLocation(node)));
+      if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+        return chainRootsAtHandwrittenRegistry(node.expression, depth + 1);
+      }
+      if (ts.isCallExpression(node) && !node.questionDotToken) {
+        return chainRootsAtHandwrittenRegistry(node.expression, depth + 1);
+      }
+      return false;
+    };
+
     const locOf = (file: string, pos: number): string => {
       const source = sources.get(file);
       const rel = relative(root, file).split('\\').join('/');
@@ -676,16 +754,41 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             return;
           }
           const initializer = unwrapped(ts, node.initializer);
-          const registryDerived = ts.isCallExpression(initializer)
-            ? isGeneratedRegistryRoot(initializer.expression)
-            : isGeneratedRegistryRoot(initializer);
-          if (!registryDerived) {
+          // A binding can leave with its stamps only when its value IS a test ID
+          // and nothing else: a generated registry projection, a read from a
+          // hand-written registry, plain data, or a pure builder call. Anything
+          // else - a call to user code, a computed value - keeps its place,
+          // because deleting it could drop an effect the app depends on.
+          const fromRegistry =
+            isGeneratedRegistryRoot(initializer) ||
+            chainRootsAtHandwrittenRegistry(initializer) ||
+            isHandwrittenRegistry(symbol);
+          const deletable = fromRegistry || proveStampArgument(initializer).ok;
+          const helper = ts.isCallExpression(initializer) ? resolveHelper(initializer.expression) : undefined;
+          // A builder call produces a test ID value; a literal or a read does not.
+          const builderCall =
+            helper === 'sid' || helper === 'factory' || helper === 'bareFactory' || helper === 'unsafeId' || helper === 'ns';
+          const carriesTestId = fromRegistry || builderCall;
+          if (!deletable) {
             ts.forEachChild(node, visit);
             return;
           }
           const refs = findReferences(symbol, true).filter((ref) => ref.node !== node.name);
-          const stampOnly = refs.every((ref) => inRanges(consumedByFile.get(ref.file) ?? [], ref.node.getStart(ref.source)));
-          if (!stampOnly) {
+          const blocking = refs.filter((ref) => classifyReference(ref, node.name) === 'runtime');
+          if (blocking.length) {
+            // Only a binding that *carries* a test ID turns a surviving read into
+            // business code: plain data (`const label = 'Before'`) that happens to
+            // feed a stamp is the app's own value. The registry object itself
+            // stays quiet too - the declaration it feeds reports the usage.
+            if (carriesTestId && !isHandwrittenRegistry(symbol)) {
+              for (const ref of blocking) {
+                errors.push({
+                  file: ref.file,
+                  pos: ref.node.getStart(ref.source),
+                  message: `TESTID_IN_BUSINESS_CODE: "${ref.node.getText(ref.source)}" is used outside a test ID stamp; keep the use and restructure, or drop it`,
+                });
+              }
+            }
             ts.forEachChild(node, visit);
             return;
           }

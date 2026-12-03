@@ -1,8 +1,6 @@
 {
   "title": "a registry value rendered in the UI must not ship silently",
-  "status": "known-defect",
-  "defect": "the build succeeds and the test ID reaches the production artifact through business code",
-  "reason": "removal is only planned for defineTestId declarations; a stamp-only check must leave the const and report the live read",
+  "status": "fixed",
   "expect": {
     "prod": {
       "build": "error",

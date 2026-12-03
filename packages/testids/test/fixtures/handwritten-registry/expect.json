@@ -1,8 +1,6 @@
 {
   "title": "a hand-written sid/factory registry leaves the production graph when only stamps read it",
-  "status": "known-defect",
-  "defect": "strict build passes while the registry module and the package entry stay in the artifact",
-  "reason": "a stamp-only const is removed only when it derives from a generated registry, so ids, sid() and factory() survive",
+  "status": "fixed",
   "expect": {
     "prod": {
       "build": "ok"
