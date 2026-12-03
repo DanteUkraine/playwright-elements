@@ -94,6 +94,15 @@ module.exports = [
       'playwright/valid-test-tags': 'error',
       'playwright/no-element-handle': 'off',
       'playwright/prefer-get-by-role': 'off',
+      // A fixer in eslint-plugin-playwright 2.11.0 turns
+      // `await expect(await x.getAttribute(...)).toBe(...)` into
+      // `await await expect(x).toHaveAttribute(...)`. The code still parses, so
+      // only an explicit rule catches it - and it catches the shape whatever
+      // produced it.
+      'no-restricted-syntax': ['error', {
+        selector: 'AwaitExpression > AwaitExpression',
+        message: 'double await: a lint autofix probably rewrote this assertion - review the diff and fix it by hand',
+      }],
     },
   },
 

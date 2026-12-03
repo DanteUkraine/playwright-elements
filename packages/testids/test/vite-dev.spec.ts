@@ -93,6 +93,24 @@ const fetchModule = async (port: number, path: string): Promise<string> => {
   return response.text();
 };
 
+/**
+ * The module text after an edit has been picked up.
+ *
+ * The file is rewritten on disk, so Vite's watcher and our transform race: one
+ * request can still return the previous module. Poll a bounded number of times -
+ * a transform that never sees the edit still fails the caller's assertion, while
+ * a single request used to fail a different run in three.
+ */
+const waitForModuleText = async (port: number, path: string, expected: string): Promise<string> => {
+  const deadline = Date.now() + 10_000;
+  let text = await fetchModule(port, path);
+  while (!text.includes(expected) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    text = await fetchModule(port, path);
+  }
+  return text;
+};
+
 let app: FixtureApp | undefined;
 let server: DevServer | undefined;
 
@@ -118,7 +136,7 @@ test('PE_TESTIDS=off strips in dev and never serves a stale module after an edit
   expect(before).toContain('Ready');
 
   writeFileSync(file, readFileSync(file, 'utf8').replace('Ready', 'Updated'));
-  const afterText = await fetchModule(server.port, '/src/App.tsx');
+  const afterText = await waitForModuleText(server.port, '/src/App.tsx', 'Updated');
   expect(afterText).toContain('Updated');
   expect(afterText).not.toContain('Ready');
   expect(afterText).not.toContain('app-hero');
@@ -138,7 +156,7 @@ test('PE_TESTIDS=on leaves the stamp untouched in dev and reflects a changed id'
   expect(before).toContain('testIdProps');
 
   writeFileSync(file, readFileSync(file, 'utf8').replace("'app-hero'", "'app-hero-2'"));
-  const afterStamp = await fetchModule(server.port, '/src/App.tsx');
+  const afterStamp = await waitForModuleText(server.port, '/src/App.tsx', 'app-hero-2');
   expect(afterStamp).toContain('app-hero-2');
   expect(afterStamp).not.toMatch(/['"]app-hero['"]/);
 });
