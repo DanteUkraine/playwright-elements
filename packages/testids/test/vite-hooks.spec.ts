@@ -1,0 +1,216 @@
+/**
+ * Unit contract of the plugin's hooks.
+ *
+ * `UNANALYZED_MODULE` is the last line of defence: every module the bundler
+ * really emitted must have been analysed, otherwise its test metadata ships
+ * untouched. The check has to be narrow (the application's own modules only) and
+ * its message has to be actionable - a code plus coordinates is not enough when
+ * the answer is "your import shape is wrong".
+ *
+ * Measured against `lib/`, where the adapter ships.
+ */
+
+import { test, expect } from '@playwright/test';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { testIdsPlugin } from '../lib/vite/index';
+
+const dirs: string[] = [];
+
+const project = (files: Record<string, string> = {}): string => {
+  const dir = mkdtempSync(join(tmpdir(), 'pe-build-end-'));
+  dirs.push(dir);
+  for (const [file, content] of Object.entries(files)) {
+    const full = join(dir, file);
+    mkdirSync(join(full, '..'), { recursive: true });
+    writeFileSync(full, content);
+  }
+  return dir;
+};
+
+test.afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+/** Runs `buildEnd` with a stub bundler context, returning the reported message. */
+const runBuildEnd = (root: string, ids: readonly string[]): string | undefined => {
+  const plugin = testIdsPlugin({ strip: 'strict' });
+  plugin.configResolved({ root });
+  const reported: string[] = [];
+  const context = {
+    getModuleIds: () => ids,
+    error(message: string) {
+      reported.push(message);
+      throw new Error(message);
+    },
+  };
+  try {
+    plugin.buildEnd.call(context);
+  } catch {
+    // `error` throws, exactly like the bundler does.
+  }
+  return reported[0];
+};
+
+test.describe('buildEnd: UNANALYZED_MODULE', () => {
+  test('names the module and explains the two real causes', () => {
+    const root = project({ 'src/App.tsx': 'export const App = () => null;\n', 'src/widgets/Card.tsx': 'export {};\n' });
+    const message = runBuildEnd(root, [join(root, 'src/App.tsx'), join(root, 'src/widgets/Card.tsx')]);
+    expect(message).toBeDefined();
+    expect(message).toContain('UNANALYZED_MODULE');
+    expect(message).toContain('src/App.tsx');
+    expect(message).toContain('src/widgets/Card.tsx');
+    // The causes a reader can act on.
+    expect(message).toContain('?raw');
+    expect(message).toContain('import.meta.glob');
+    expect(message).toContain('Import the module normally');
+  });
+
+  test('reports a query id by its file, not by the query string', () => {
+    const root = project({ 'src/widgets/Card.tsx': 'export {};\n' });
+    const message = runBuildEnd(root, [`${join(root, 'src/widgets/Card.tsx')}?raw`]);
+    expect(message).toContain('src/widgets/Card.tsx.');
+  });
+
+  test('a dependency outside the Vite root is not this plugin business', () => {
+    const root = project({ 'src/App.tsx': 'export {};\n' });
+    const outside = join(root, '..', 'linked-package', 'src', 'index.ts');
+    expect(runBuildEnd(root, [outside])).toBeUndefined();
+  });
+
+  test('node_modules, declarations and non-source modules are ignored', () => {
+    const root = project({ 'src/App.tsx': 'export {};\n' });
+    expect(
+      runBuildEnd(root, [
+        join(root, 'node_modules/dep/index.js'),
+        join(root, 'src/types.d.ts'),
+        join(root, 'src/styles.css'),
+        join(root, 'src/missing.ts'),
+      ]),
+    ).toBeUndefined();
+  });
+
+  test('an unreadable module is reported by name instead of crashing the walk', async () => {
+    const root = project({ 'src/main.ts': 'export const value = 1;\n' });
+    // A directory named like a source file: reading it fails on every platform,
+    // so the walk has to survive and the check has to name it.
+    mkdirSync(join(root, 'src', 'broken.ts'));
+    const plugin = testIdsPlugin({ strip: 'strict' });
+    plugin.configResolved({ root });
+    await expect(plugin.buildStart()).resolves.toBeUndefined();
+    const reported: string[] = [];
+    const context = {
+      getModuleIds: () => [join(root, 'src', 'broken.ts')],
+      error(message: string) {
+        reported.push(message);
+        throw new Error(message);
+      },
+    };
+    try {
+      plugin.buildEnd.call(context);
+    } catch {
+      // expected
+    }
+    expect(reported[0]).toContain('src/broken.ts');
+  });
+
+  test('a plain (non-strict) plugin never checks the graph', () => {
+    const root = project({ 'src/App.tsx': 'export {};\n' });
+    const plugin = testIdsPlugin({});
+    plugin.configResolved({ root });
+    expect(() =>
+      plugin.buildEnd.call({
+        getModuleIds: () => [join(root, 'src/App.tsx')],
+        error: () => {
+          throw new Error('must not be called');
+        },
+      }),
+    ).not.toThrow();
+  });
+});
+
+test.describe('transform', () => {
+  const PKG_ROOT = resolve(__dirname, '..');
+
+  /** A project that can resolve the package, so helpers are recognised. */
+  const app = (files: Record<string, string>): string => {
+    const dir = project(files);
+    mkdirSync(join(dir, 'node_modules', '@playwright-elements'), { recursive: true });
+    symlinkSync(PKG_ROOT, join(dir, 'node_modules', '@playwright-elements', 'testids'), 'dir');
+    return dir;
+  };
+
+  test('strips a supported stamp and leaves the rest of the module intact', async () => {
+    const dir = app({
+      'src/App.tsx': [
+        "import { testIdProps } from '@playwright-elements/testids';",
+        'export default function App() {',
+        "  return <h1 {...testIdProps('app-hero')}>Ready</h1>;",
+        '}',
+        '',
+      ].join('\n'),
+    });
+    const plugin = testIdsPlugin({ strip: 'strict' });
+    plugin.configResolved({ root: dir });
+    await plugin.buildStart();
+    const file = join(dir, 'src/App.tsx');
+    const result = await plugin.transform(readFileSync(file, 'utf8'), file);
+    expect(result?.code).not.toContain('app-hero');
+    expect(result?.code).toContain('Ready');
+    // The spread is gone; the element itself is untouched.
+    expect(result?.code).not.toContain('{...');
+  });
+
+  test('ignores non-project modules', async () => {
+    const dir = app({ 'src/App.tsx': 'export const value = 1;\n' });
+    const plugin = testIdsPlugin({ strip: 'strict' });
+    plugin.configResolved({ root: dir });
+    await plugin.buildStart();
+    expect(await plugin.transform('a{color:red}', join(dir, 'src/styles.css'))).toBeNull();
+    expect(await plugin.transform('export {};', join(dir, 'node_modules/dep/index.js'))).toBeNull();
+    expect(await plugin.transform('export {};', join(dir, 'src/types.d.ts'))).toBeNull();
+  });
+});
+
+test.describe('source map sanitising', () => {
+  const map = {
+    version: 3,
+    sources: ['src/App.tsx'],
+    sourcesContent: ["const hero = 'app-hero';"],
+    names: ['app-hero', 'testIdProps'],
+    mappings: '',
+  };
+
+  test('generateBundle never ships removed text or names through a map', () => {
+    const dir = project({ 'src/App.tsx': 'export {};\n' });
+    const plugin = testIdsPlugin({ strip: 'strict' });
+    plugin.configResolved({ root: dir });
+    const bundle = {
+      'assets/app.js': { map: { ...map } },
+      'assets/no-map.js': {},
+    };
+    plugin.generateBundle.call({ error: () => { throw new Error('unused'); } }, {}, bundle as never);
+    const sanitized = bundle['assets/app.js'].map;
+    expect(sanitized.sourcesContent).toEqual([null]);
+    expect(sanitized.names).toEqual([]);
+  });
+
+  test('writeBundle sanitises the map files that were written to disk', () => {
+    const dir = project({ 'src/App.tsx': 'export {};\n' });
+    const out = join(dir, 'dist', 'assets');
+    mkdirSync(out, { recursive: true });
+    const mapFile = join(out, 'app.js.map');
+    writeFileSync(mapFile, JSON.stringify(map));
+    const plugin = testIdsPlugin({ strip: 'strict' });
+    plugin.configResolved({ root: dir });
+    plugin.writeBundle.call(
+      { error: () => { throw new Error('unused'); } },
+      { dir: join(dir, 'dist') },
+      { 'assets/app.js': { fileName: 'assets/app.js', map: {} } },
+    );
+    const written = JSON.parse(readFileSync(mapFile, 'utf8')) as { sourcesContent: unknown[]; names: string[] };
+    expect(written.sourcesContent).toEqual([null]);
+    expect(written.names).toEqual([]);
+  });
+});

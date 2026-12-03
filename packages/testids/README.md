@@ -357,8 +357,8 @@ is this package, a generated registry, or a package that declares
 The analysed set is the Vite module graph, not the tsconfig file list: files
 reached through `import.meta.glob(...)` or a template/concatenated `import()`
 with a static directory prefix are analysed and stripped like statically
-imported ones, and the build only refuses what it cannot read at all — a
-specifier computed at runtime, or a module imported as raw text (`?raw`).
+imported ones, and the build only refuses what it cannot read at all — a query
+import such as `?raw`/`?url`, whose source ships verbatim.
 
 Two consequences worth knowing before a release:
 

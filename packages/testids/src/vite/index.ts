@@ -180,7 +180,15 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (seen.has(file) || !SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
       if (!existsSync(file)) continue;
       seen.add(file);
-      const text = readFileSync(file, 'utf8');
+      let text: string;
+      try {
+        text = readFileSync(file, 'utf8');
+      } catch {
+        // Unreadable: drop it from the analysed set so buildEnd reports it by
+        // name instead of the walk failing with a bare fs error.
+        seen.delete(file);
+        continue;
+      }
       // Vite expands globs and static-prefix template imports into real modules
       // before bundling, so the walk has to include what they denote: those
       // files are in the bundle whether or not a specifier names them.
@@ -839,10 +847,10 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (orphans.size) {
         this.error(
           `[playwright-elements/testids] UNANALYZED_MODULE: strict build bundled modules the analysis could not read: ${[...orphans].sort().join(', ')}. ` +
-            'The walk follows static imports, import.meta.glob and template or concatenated import() ' +
-            'with a static directory prefix. A specifier computed at runtime, or a file imported as raw ' +
-            'text (`as: \'raw\'` / `?raw`), ships verbatim and cannot be stripped - make the path static, ' +
-            'or import the module normally.',
+            'The walk follows static imports, import.meta.glob and template or concatenated import() with a ' +
+            'static directory prefix. A file normally gets here through a query import (`?raw`, `?url`, ' +
+            '`?inline`), whose source ships verbatim and cannot be stripped, or through an import another ' +
+            'build step injected. Import the module normally, or drop the query.',
         );
       }
     },

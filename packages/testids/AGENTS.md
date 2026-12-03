@@ -231,10 +231,12 @@ export default defineConfig({
   through a glob is analysed and stripped like any statically imported one.
 - `UNANALYZED_MODULE` remains the hard stop for what genuinely cannot be read:
   the bundle contains an application module (`root` only — a linked dependency is
-  never rewritten) that the analysis never saw, e.g. a specifier computed at
-  runtime, or a module imported as raw text (`as: 'raw'` / `?raw`) which ships
-  verbatim. There is no `allow` list in 1.1.0: make the path static or drop the
-  raw import.
+  never rewritten) that the analysis never saw. In practice that is a query
+  import (`?raw`, `?url`, `?inline`) — the file's source ships verbatim, so
+  nothing can be stripped from it — or an import injected by another build step.
+  A specifier computed at runtime never gets here: Vite cannot bundle it either,
+  so nothing of it is emitted. There is no `allow` list in 1.1.0: import the
+  module normally, or drop the query.
 - A local `const` computed from the generated registry that only removed stamps
   read (`const key = keys.items.row('BTC', 42)`) is removed with them, so the
   registry module leaves the graph; a business read keeps it unchanged.
@@ -282,7 +284,7 @@ export default defineConfig({
 | `OUTPUT_LOCKED` (exit 3) | another run holds the lock | check the lock owner before removing a stale lock |
 | `TYPESCRIPT_MISSING` (exit 2) | compiler API unavailable | `npm i -D typescript` |
 | `RAW_ATTRIBUTE` / `UNSAFE_STAMP` / `SIDE_EFFECT` / `TESTID_IN_BUSINESS_CODE` / `DANGLING_REFERENCE` | strict build violations | use `testIdProps(defineTestId(...))`, keep IDs out of business logic, extract side-effecting calls |
-| `UNANALYZED_MODULE` | the bundle carries an application module the analysis could not read (runtime-computed specifier, raw-text import) | make the import path static, or stop importing the module as raw text |
+| `UNANALYZED_MODULE` | the bundle carries an application module the analysis could not read (a query import such as `?raw`/`?url`, or an import injected by another build step) | import the module normally, or drop the query |
 | `DECLARATION_PATH` / `DECLARATION_GRAMMAR` / `DECLARATION_TYPE` / `UNKNOWN_OPTION` / `DUPLICATE_OPTION` | declaration grammar violation | use literal options only |
 
 ## 7. CI integration (recommended)

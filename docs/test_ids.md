@@ -245,8 +245,8 @@ const locationId = defineTestId('weather.locationName');
   the DOM attribute — while `PE_TESTIDS=on` still keeps attributes for a
   production E2E lane. The analysed set is the Vite module graph: modules reached
   through `import.meta.glob` or a template import with a static prefix are
-  covered too; only a runtime-computed specifier or a raw-text import is refused
-  (`UNANALYZED_MODULE`), because nothing in it can be stripped. Unsafe leftovers (raw `data-testid`, test IDs in business
+  covered too; only what cannot be read is refused (`UNANALYZED_MODULE`) — in
+  practice a query import such as `?raw`, whose source ships verbatim. Unsafe leftovers (raw `data-testid`, test IDs in business
   logic, side-effect expressions) fail the strict build with coordinates. A
   stamp argument is removed with the stamp, so it must be a literal, a read, a
   plain value, or a call to the package's own pure builders; a getter read, an
