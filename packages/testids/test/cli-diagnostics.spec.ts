@@ -56,6 +56,30 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
     expect(result.diagnostics[0].location).toContain('nope.json');
   });
 
+  test('TSCONFIG: a project file that is not JSON reports the parser message, not a stack trace', () => {
+    const f = makeFixture({ 'tsconfig.json': '{ "compilerOptions": ', 'src/a.testids.ts': BASIC_TESTIDS }, { tsconfig: false });
+    fixtures.push(f);
+    const result = f.runJson('generate');
+    expect(result.status).toBe(2);
+    expect(codesOf(result.diagnostics)).toEqual(['TSCONFIG']);
+    expect(result.diagnostics[0].location).toContain('tsconfig.json');
+    expect(result.diagnostics[0].message).toBe('Expression expected.');
+    expect(f.exists('src/testIds/registry.generated.ts')).toBe(false);
+  });
+
+  test('TSCONFIG: every rejected option is reported, not just the first', () => {
+    const f = makeFixture(
+      { 'src/a.testids.ts': BASIC_TESTIDS },
+      { tsconfig: { compilerOptions: { target: 'nope', jsx: 'nope' }, include: ['src'] } },
+    );
+    const result = f.runJson('generate');
+    expect(result.status).toBe(2);
+    expect(codesOf(result.diagnostics)).toEqual(['TSCONFIG', 'TSCONFIG']);
+    expect(result.diagnostics.map((entry) => entry.message).join('\n')).toContain("'--jsx'");
+    expect(result.diagnostics.map((entry) => entry.message).join('\n')).toContain("'--target'");
+    expect(f.exists('src/testIds/registry.generated.ts')).toBe(false);
+  });
+
   test('NO_SOURCES: a project with nothing to scan says so instead of writing an empty registry', () => {
     // Only a test file: the fallback scan skips tests, so the project has no sources.
     const f = makeFixture({ 'src/a.test.ts': 'export const nothing = 1;\n' }, { tsconfig: false });
@@ -97,6 +121,70 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
 });
 
 test.describe('generate-registry: declaration diagnostics (exit 2)', () => {
+  // Every rule of the literal grammar is a diagnostic a consumer can hit by
+  // accident, and the code they get back names the option, not the file. One
+  // fixture per rule keeps the table cheap enough to be exhaustive.
+  const grammar: [string, string, string, string][] = [
+    ['a spread option', "defineTestId('app.hero', { ...shared })", 'DECLARATION_GRAMMAR', 'computed properties and spreads'],
+    ['a computed key', "defineTestId('app.hero', { [sharedKey]: 'x' })", 'DECLARATION_GRAMMAR', 'computed properties and spreads'],
+    ['a spread element in an array', "defineTestId('app.hero', { keySamples: [...samples] })", 'DECLARATION_GRAMMAR', 'spreads are not allowed'],
+    ['a computed value', "defineTestId('app.hero', { note: compute() })", 'DECLARATION_GRAMMAR', 'only string literals'],
+    ['a path that is not a literal', 'defineTestId(path)', 'DECLARATION_PATH', 'path must be a string literal'],
+    ['a reserved path segment', "defineTestId('__proto__.hero')", 'DECLARATION_PATH', 'invalid path segments'],
+    ['a non-identifier path segment', "defineTestId('app.1hero')", 'DECLARATION_PATH', 'invalid path segments'],
+    ['options that are not a literal object', "defineTestId('app.hero', shared)", 'DECLARATION_GRAMMAR', 'options must be a literal object'],
+    ['a third argument', "defineTestId('app.hero', { value: 'x' }, 1)", 'DECLARATION_GRAMMAR', 'at most two arguments'],
+    ['kind together with kindMode', "defineTestId('app.hero', { kind: 'id', kindMode: 'generic' })", 'DECLARATION_TYPE', 'mutually exclusive'],
+    ['an empty kind', "defineTestId('app.hero', { kind: '' })", 'DECLARATION_TYPE', 'must be a non-empty string'],
+    ['a kindMode outside the grammar', "defineTestId('app.hero', { kindMode: 'weird' })", 'DECLARATION_TYPE', "must be 'generic'"],
+    ['sharedKind that is not true', "defineTestId('app.hero', { sharedKind: false })", 'DECLARATION_TYPE', 'must be true when present'],
+    ['a factory prefix ending in a hyphen', "defineTestId('app.hero', { type: 'factory', prefix: 'app-' })", 'DECLARATION_TYPE', 'cannot end in a hyphen'],
+    ['an empty value', "defineTestId('app.hero', { value: '' })", 'DECLARATION_TYPE', 'must be a non-empty string'],
+    ['a blank note', "defineTestId('app.hero', { note: '   ' })", 'DECLARATION_TYPE', 'must be a non-empty string'],
+    ['an option a declaration does not have', "defineTestId('app.hero', { arbitrary: 1 })", 'UNKNOWN_OPTION', 'unknown option(s)'],
+    ['an option a static declaration does not have', "defineTestId('app.hero', { aliases: [] })", 'UNKNOWN_OPTION', 'unknown option(s) for a static declaration: aliases'],
+    ['aliases that are not an array', "defineTestId('app.hero', { type: 'factory', aliases: 'x' })", 'DECLARATION_TYPE', 'requires a factory and an array'],
+    ['an alias that is not an object', "defineTestId('app.hero', { type: 'factory', aliases: ['x'] })", 'DECLARATION_TYPE', 'each alias must be a literal'],
+    ['an alias without a reason', "defineTestId('app.hero', { type: 'factory', aliases: [{ target: 'app.other' }] })", 'DECLARATION_TYPE', 'needs a dot-path'],
+    ['keySamples that is not an array', "defineTestId('app.hero', { type: 'factory', keySamples: 'x' })", 'DECLARATION_TYPE', 'must be an array'],
+    ['a keySamples entry of the wrong type', "defineTestId('app.hero', { type: 'factory', keySamples: [{}] })", 'DECLARATION_TYPE', 'string, number, or a tuple'],
+    ['a tuple key sample without a codec', "defineTestId('app.hero', { type: 'factory', keySamples: [['a', 2]] })", 'DECLARATION_TYPE', 'needs option "keyCodec"'],
+    ['a tuple key sample of the wrong arity', "defineTestId('app.hero', { type: 'factory', keySamples: [['a']], keyCodec: ['string', 'number'] })", 'DECLARATION_TYPE', 'must have 2 part(s)'],
+    ['keyCodec on a static declaration', "defineTestId('app.hero', { keyCodec: ['string'] })", 'DECLARATION_TYPE', 'keyCodec'],
+    ['a scope that is not an object', 'defineTestIdScope(myScope)', 'DECLARATION_GRAMMAR', 'takes one literal object'],
+    ['a scope mode outside the grammar', "defineTestIdScope({ name: 'ns', parent: 'app.hero', target: 'app.hero', mode: 'nope' })", 'DECLARATION_SCOPE', 'modes in { exact, family }'],
+  ];
+
+  for (const [name, declaration, code, message] of grammar) {
+    test(`${code}: ${name}`, () => {
+      const f = fixture({
+        'src/a.testids.ts': `import { defineTestId } from '@playwright-elements/testids';
+import { defineTestIdScope } from '@playwright-elements/testids/registry';
+export const hero = ${declaration};
+`,
+      });
+      const result = f.runJson('generate');
+      expect(result.status).toBe(2);
+      expect(codesOf(result.diagnostics)).toContain(code);
+      expect(result.diagnostics[0].message).toContain(message);
+      expect(result.diagnostics[0].location).toMatch(/a\.testids\.ts:\d+:\d+/);
+      expect(f.exists('src/testIds/registry.generated.ts')).toBe(false);
+    });
+  }
+
+  test('a negative key sample is a literal, and a composite one is emitted', () => {
+    const f = fixture({
+      'src/a.testids.ts': `import { defineTestId } from '@playwright-elements/testids';
+export const hero = defineTestId('app.hero', { type: 'factory', keySamples: [-1, ['a', 2]], keyCodec: ['string', 'number'] });
+`,
+    });
+    const result = f.runJson('generate');
+    expect(result.status).toBe(0);
+    expect(result.diagnostics).toEqual([]);
+    // Samples are validated, not emitted: the factory is what reaches the artifact.
+    expect(f.read('src/testIds/registry.generated.ts')).toContain('factory<"app.hero">');
+  });
+
   test('DECLARATION_TYPE: an unknown option value is reported at the declaration', () => {
     const f = fixture({
       'src/a.testids.ts': `import { defineTestId } from '@playwright-elements/testids'

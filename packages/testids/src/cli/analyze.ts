@@ -247,6 +247,24 @@ export function analyzeProject(ts: Ts, program: import('typescript').Program, ro
       }
       keyCodec = options.keyCodec as KeyCodec;
     }
+    // A composite sample can only be serialized through a codec. Without one the
+    // check used to reach the encoder and surface an internal TypeError, so a
+    // typo in a declaration read as a library crash instead of a fix.
+    if (keySamples) {
+      const composite = keySamples.filter((sample): sample is readonly Key[] => Array.isArray(sample));
+      if (composite.length && !keyCodec) {
+        diagnostics.push({ code: 'DECLARATION_TYPE', location: loc, message: 'a tuple key sample needs option "keyCodec" to be serialized' });
+        return;
+      }
+      if (keyCodec && composite.some((sample) => sample.length !== keyCodec.length)) {
+        diagnostics.push({
+          code: 'DECLARATION_TYPE',
+          location: loc,
+          message: `each tuple key sample must have ${keyCodec.length} part(s) to match "keyCodec"`,
+        });
+        return;
+      }
+    }
     entries.push({
       path, type, location: loc,
       ...(kind !== undefined && { kind }),

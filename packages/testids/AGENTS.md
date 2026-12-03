@@ -85,6 +85,9 @@ Grammar (strictly validated by the CLI; violations get `file:line:col`):
   `v1` + segments `<s|n><UTF-16 length>:<value>` (`-0` ≠ `0`, number ≠ string,
   length guards against separator/Unicode collisions). Codec is versioned;
   a generator upgrade never changes an already-declared serialization.
+  A `keySamples` tuple is only serializable through a codec, so a tuple without
+  `keyCodec` — or one whose arity does not match it — is a `DECLARATION_TYPE`
+  at the declaration, not a failure inside the encoder.
 - `note`: free-form string carried into the generated registry.
 - Options accept ONLY literals: strings, finite numbers, arrays, literal
   objects, parens, `as const`/`satisfies`. Unknown fields, duplicate keys,
@@ -339,7 +342,7 @@ export default defineConfig({
 | `LEAF_AND_GROUP` | a path is both an ID and a group | restructure paths |
 | `PREFIX_COLLISION` | factory `prefix+'-'` matches another entry, including a declared `keySamples` value | rename, or add directed `aliases` with `reason` on both sides for equal prefixes |
 | `INVALID_ALIAS` | alias target missing/not overlapping/duplicate | point at a real overlapping entry |
-| `KEY_COLLISION` / `INVALID_KEY` | key sample serializes to a used value / bad type-arity | fix samples or use `keyCodec` |
+| `KEY_COLLISION` / `INVALID_KEY` | key sample serializes to a used value / a sample segment does not match its `keyCodec` type | fix samples or the codec (arity and the codec's presence are checked at the declaration, as `DECLARATION_TYPE`) |
 | `DUPLICATE_SCOPE` / `INVALID_SCOPE` / `SCOPE_CYCLE` | scope name/target/mode/cycle invalid | fix the scope declaration |
 | `OUT_OF_DATE` (exit 1) | check found drift/missing artifact | run `generate` and commit the result |
 | `UNOWNED_OUTPUT` / `UNSAFE_OUTPUT` / `PATH_OUTSIDE_ROOT` | unsafe output path | choose a fresh path inside the project |
