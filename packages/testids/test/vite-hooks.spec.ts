@@ -219,9 +219,10 @@ test.describe('source map sanitising', () => {
 
 test.describe('inline source maps on disk', () => {
   const encode = (map: unknown): string => Buffer.from(JSON.stringify(map), 'utf8').toString('base64');
-  const decode = (code: string): { sourcesContent: unknown[]; names: string[] } => {
+  type Decoded = { sourcesContent: unknown[]; names: string[]; mappings?: string };
+  const decode = (code: string): Decoded => {
     const payload = code.split('base64,')[1];
-    return JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as { sourcesContent: unknown[]; names: string[] };
+    return JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as Decoded;
   };
   const removable = {
     version: 3,
@@ -245,6 +246,23 @@ test.describe('inline source maps on disk', () => {
     const clean = { ...removable, sourcesContent: [null], names: [] };
     const code = `//# sourceMappingURL=data:application/json;base64,${encode(clean)}`;
     expect(sanitizeInlineMaps(code)).toBe(code);
+  });
+
+  test('the name table goes with the segments that index it', () => {
+    const mapped = { ...removable, mappings: 'AAAAA,CAACC;AACAA,EAAEA' };
+    const out = sanitizeInlineMaps(`//# sourceMappingURL=data:application/json;base64,${encode(mapped)}`);
+    const cleaned = decode(out);
+    expect(cleaned.names).toEqual([]);
+    // Every segment kept its source/line/column fields and lost the name index.
+    expect(cleaned.mappings).toBe('AAAA,CAAC;AACA,EAAE');
+  });
+
+  test('a mappings string that cannot be parsed is emptied, not published invalid', () => {
+    const broken = { ...removable, mappings: '!!!not-vlq!!!' };
+    const out = sanitizeInlineMaps(`//# sourceMappingURL=data:application/json;base64,${encode(broken)}`);
+    const cleaned = decode(out);
+    expect(cleaned.names).toEqual([]);
+    expect(cleaned.mappings).toBe('');
   });
 
   test('a payload that is not JSON is left alone', () => {
