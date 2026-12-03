@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.21.0] - 2026-12-03
+
+The framework package now ships the `@playwright-elements/testids` 1.1.0 API.
+`playwright-elements` declares `^1.1.0-rc2` in this release; the range moves to
+`^1.1.0` when the standalone package leaves the candidate stage.
+
+### Added
+
+- **`playwright-elements/testIds/registry`**: `defineTestIdScope`,
+  `isTestIdScope` and the scope types (`TestIdScope`, `TestIdScopeInput`,
+  `TestIdScopeMode`, `TestIdScopePath`), mirroring
+  `@playwright-elements/testids/registry`. The `generate-registry` CLI validates
+  the same declarations and emits `selectorScopes`.
+- **`defineTestId` and `testIdPathToValue`** on both framework entries
+  (`playwright-elements` and `playwright-elements/testids`), with the declaration
+  types `TestIdEntryType`, `TestIdKeySegmentType`, `TestIdKeySample`,
+  `TestIdAliasDeclaration`, `DefineTestIdCommonOptions`,
+  `DefineTestIdKindOptions`, `DefineTestIdStaticOptions`,
+  `DefineTestIdFactoryOptions` and `DefineTestIdBareOptions`.
+
+### Changed
+
+- **`@playwright-elements/testids`** moved from `^1.0.0` to `^1.1.0-rc2`. The
+  legacy builders (`sid`, `factory`, `bareFactory`, `ns`, `unsafeId`,
+  `testIdProps`, `testIdValue`) and their selectors are unchanged: the brand is
+  structural, so IDs built by either version interoperate.
+
+---
+
 ## [1.1.0-rc2] - 2026-12-03 — `@playwright-elements/testids` 1.1.0 second release candidate
 
 Second candidate. It closes defect classes that a green build did not catch, and
