@@ -68,10 +68,13 @@ npm run integration:test    # needs `npm run integration:server` running on :345
 - `test/eslint-suppressions.json` is a ratchet: it records the pre-existing
   violations in the legacy suites so the tests can be linted today. Counts may
   only go down — lower one when you fix a file, never raise one for new code.
-- `test/**/index.ts` barrels are generator output, not source:
-  `test/types/index.generator.types.spec.ts` calls `generateIndexFile('./test')`,
-  so the root suite rewrites them on every run. They are excluded from lint —
-  renormalizing their quotes produces a diff that returns after the next run.
+- Nothing under `test/` is generated output. `generateIndexFile` runs only
+  against temp directories (`test/index.generator.spec.playwright.ts`,
+  `test/index.generator.cli.spec.playwright.ts`), and the types spec asserts its
+  signature instead of calling it: the old `generateIndexFile('./test')` rewrote
+  every barrel in the tree, so each root run left seven modified files and the
+  bytes depended on which test wrote last. `npm run ci:check-tree-clean` fails if
+  a run writes into the checkout again.
 
 ## Test IDs package (v1.1.0) — where the full agent guide lives
 

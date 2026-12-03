@@ -69,6 +69,7 @@
     "ci:check-test-traceability": "bash test/ci/check-test-traceability.sh",
     "ci:check-no-skip": "bash test/ci/check-no-skip.sh",
     "ci:check-coverage": "bash test/ci/check-coverage.sh",
+    "ci:check-tree-clean": "bash test/ci/check-tree-clean.sh",
     "ci:check-all": "npm run ci:check-entry-points && npm run ci:check-subpath-purity && npm run ci:check-readme-fences && npm run ci:check-docs-coverage && npm run ci:check-test-traceability && npm run ci:check-no-skip",
     "test:types": "npx tsc --noEmit -p tsconfig.types.json",
     "test:regression": "npx playwright test test/regression --config=playwright.unit.config.ts",

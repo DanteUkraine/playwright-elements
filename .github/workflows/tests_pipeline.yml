@@ -68,6 +68,10 @@ jobs:
       - name: Run integration tests
         run: npm run integration:test
         timeout-minutes: 15
+      - name: The suites must leave the tree clean
+        if: matrix.platform == 'ubuntu-latest' && matrix.node == '22'
+        run: npm run ci:check-tree-clean
+        timeout-minutes: 2
       - run: echo "🍏 This job's status is ${{ job.status }}."
 
   test-bun:
