@@ -182,6 +182,16 @@ test.describe('dangling-reference net', () => {
     expect(findDanglingReferences(ts, removed, 'App.tsx', code)).toEqual([]);
   });
 
+  test('finds a shorthand property: `{ panel }` reads the binding', () => {
+    const code = 'const props = { panel };\n';
+    expect(findDanglingReferences(ts, removed, 'App.tsx', code)).toHaveLength(1);
+  });
+
+  test('finds a shorthand inside a JSX spread', () => {
+    const code = 'const App = () => <h1 {...{ panel }} />;\n';
+    expect(findDanglingReferences(ts, removed, 'App.tsx', code)).toHaveLength(1);
+  });
+
   test('is a no-op when nothing was removed', () => {
     expect(findDanglingReferences(ts, new Set<string>(), 'App.tsx', 'const value = panel;\n')).toEqual([]);
   });

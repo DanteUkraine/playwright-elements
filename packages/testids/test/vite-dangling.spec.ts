@@ -54,15 +54,21 @@ test.describe('findDanglingReferences', () => {
   test('member, key and attribute positions are not reads of the removed name', () => {
     const code = [
       `const box = { panel: 1 };`,
-      `const shorthand = { panel };`,
       `export const a = box.panel;`,
       `export const b = box['panel'];`,
       `export const c = <div panel="x" />;`,
-      `export const shorthandValue = shorthand;`,
     ].join('\n');
-    // `shorthand` is itself declared here, so only the object keys are left - and
-    // a key is a name, not a read.
-    expect(find(['panel', 'shorthand'], 'App.tsx', code)).toEqual([]);
+    // A property key, an index and a JSX attribute name are names, not reads.
+    expect(find(['panel'], 'App.tsx', code)).toEqual([]);
+  });
+
+  test('a shorthand property IS a read of the removed name', () => {
+    // `{ panel }` reads the binding: deleting its declaration leaves a live use,
+    // which is how a stripped page threw `panel is not defined`.
+    const code = [`const shorthand = { panel };`, `export const value = shorthand;`].join('\n');
+    const found = find(['panel'], 'App.tsx', code);
+    expect(found).toHaveLength(1);
+    expect(found[0].name).toBe('panel');
   });
 
   test('import specifiers are declarations, so a live import is not dangling', () => {

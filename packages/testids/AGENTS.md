@@ -237,7 +237,9 @@ export default defineConfig({
   application data and must not raise `TESTID_IN_BUSINESS_CODE`. Test:
   `fixtures/business-data-not-registry`.
 - Removal is driven by deleted stamps, never by "no references": a declaration
-  nothing reads stays, and in a Vite **library build** the exported declarations
+  nothing reads stays, a shorthand property (`{ panel }`) counts as a read of its
+  binding (the checker resolves the shorthand *name* to the property symbol, so
+  the index must ask for the value symbol), and in a Vite **library build** the exported declarations
   of the entry module (`export const version`, `export default defaults`) are the
   public surface and are never removed. Tests: `fixtures/library-mode-exports`,
   and the library entry case in `fixtures/registry-field-reads`.

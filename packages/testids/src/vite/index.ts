@@ -601,7 +601,17 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         if (!fileSet.has(file) || source.isDeclarationFile) continue;
         const visit = (node: import('typescript').Node): void => {
           if (ts.isIdentifier(node)) {
-            const found = checker.getSymbolAtLocation(node);
+            // `{ panel }` reads the binding, but the checker resolves the shorthand
+            // NAME to the property symbol of the literal. Asking for the value
+            // symbol is what makes the read visible; without it the index saw a
+            // binding whose only reader was the stamp we delete, removed it, and
+            // shipped `props = { panel }` into a ReferenceError.
+            const parent = node.parent;
+            const shorthand =
+              parent && ts.isShorthandPropertyAssignment(parent) && parent.name === node ? parent : undefined;
+            const found = shorthand
+              ? checker.getShorthandAssignmentValueSymbol(shorthand) ?? checker.getSymbolAtLocation(node)
+              : checker.getSymbolAtLocation(node);
             const matches = canonicalize ? Boolean(found) && canonical(found) === symbol : found === symbol;
             if (matches) refs.push({ node, file, source });
           }
@@ -629,6 +639,10 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (ts.isImportSpecifier(parent) && (parent.name === ref.node || parent.propertyName === ref.node)) return 'import';
       if (ts.isNamespaceImport(parent) && parent.name === ref.node) return 'import';
       if (ts.isExportSpecifier(parent) && (parent.name === ref.node || parent.propertyName === ref.node)) return 'export';
+      // `{ panel }` keeps the binding alive exactly like `{ panel: panel }`: it is
+      // a read of it. The removal index and the post-transform net must agree,
+      // or one deletes what the other still reports.
+      if (ts.isShorthandPropertyAssignment(parent) && parent.name === ref.node) return 'runtime';
       // Type positions are erased before runtime and cannot dangle.
       for (
         let node: import('typescript').Node | undefined = ref.node.parent;

@@ -61,7 +61,9 @@ export const findDanglingReferences = (
     if (ts.isPropertyAccessExpression(parent) && parent.name === node) return true;
     if (ts.isQualifiedName(parent) && parent.right === node) return true;
     if (ts.isPropertyAssignment(parent) && parent.name === node) return true;
-    if (ts.isShorthandPropertyAssignment(parent) && parent.name === node) return true;
+    // `{ panel }` is NOT a non-reference: it is a read (or, in `({ panel } = x)`,
+    // a write) of the binding. Deleting the declaration leaves a live use behind,
+    // which is how a stripped page ended up with `panel is not defined`.
     if (ts.isJsxAttribute(parent) && parent.name === node) return true;
     if (ts.isBindingElement(parent) && parent.propertyName === node) return true;
     if (
