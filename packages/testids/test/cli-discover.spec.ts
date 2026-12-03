@@ -7,6 +7,7 @@ function fixture(files: Record<string, string> = {}): Fixture {
   fixtures.push(f);
   return f;
 }
+
 test.afterEach(() => {
   for (const f of fixtures.splice(0)) f.cleanup();
 });

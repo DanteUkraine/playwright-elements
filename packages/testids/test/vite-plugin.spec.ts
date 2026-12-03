@@ -149,6 +149,7 @@ test.describe('testIdsPlugin({ strip: "strict" }) — real Vite build', () => {
     prepareApp();
     browser = await chromium.launch();
   });
+
   test.afterAll(async () => {
     await browser?.close();
     app?.cleanup();

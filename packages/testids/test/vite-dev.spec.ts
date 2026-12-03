@@ -50,6 +50,7 @@ const startDev = async (dir: string, pe: 'on' | 'off'): Promise<DevServer> => {
     const timer = setTimeout(() => reject(new Error(`vite dev did not start:\n${log.join('')}`)), 30_000);
     // Vite colours its banner, so the escape sequences sit between the word and
     // the colon; strip them before looking for the announced URL.
+    // eslint-disable-next-line no-control-regex -- ANSI colour codes start with ESC
     const plain = (): string => log.join('').replace(/\u001b\[[0-9;]*m/g, '');
     const onData = (chunk: Buffer): void => {
       log.push(chunk.toString());

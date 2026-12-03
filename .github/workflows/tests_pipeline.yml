@@ -11,6 +11,21 @@ concurrency:
   cancel-in-progress: true
 jobs:
 
+  lint:
+    name: Lint (source + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.x'
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint source
+        run: npm run lint
+      - name: Lint test suites
+        run: npm run lint:tests
+
   test:
     strategy:
       matrix:

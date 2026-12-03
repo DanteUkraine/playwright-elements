@@ -1,1 +1,1 @@
-export * from "./prefix.collisions.spec.playwright";
+export * from './prefix.collisions.spec.playwright';

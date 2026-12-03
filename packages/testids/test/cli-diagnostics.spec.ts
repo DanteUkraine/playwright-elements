@@ -21,6 +21,7 @@ function fixture(files: Record<string, string> = {}): Fixture {
   return f;
 }
 const doomed: string[] = [];
+
 test.afterEach(() => {
   for (const f of fixtures.splice(0)) f.cleanup();
   for (const dir of doomed.splice(0)) rmSync(dir, { recursive: true, force: true });

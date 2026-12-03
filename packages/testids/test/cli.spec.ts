@@ -10,6 +10,7 @@ function fixture(files: Record<string, string> = {}, opts?: Parameters<typeof ma
   fixtures.push(f);
   return f;
 }
+
 test.afterEach(() => {
   for (const f of fixtures.splice(0)) f.cleanup();
 });
