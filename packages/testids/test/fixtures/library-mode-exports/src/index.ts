@@ -8,3 +8,12 @@ export const defaults = { theme: 'dark', locale: 'en' };
 export function greet(name: string): string {
   return `hi ${name}`;
 }
+
+// Form 2: a value declared here and exported later.
+const subtitle = 'Ready too';
+export { subtitle };
+
+// Form 3: a value re-exported from another module.
+export { caption } from './config';
+
+export { Badge } from './badge';

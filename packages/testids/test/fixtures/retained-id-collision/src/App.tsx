@@ -2,8 +2,9 @@ import { sid, testIdProps } from '@playwright-elements/testids';
 
 const heroId = sid('app-hero');
 
-// The same literal lives on in the app's own data, so the removal of the stamp
-// does not remove it from the bundle.
+// The same literal is ordinary application data here, so a value scan cannot
+// tell it from a leaked test ID. The attribute scan still can - and it is the
+// attribute that would make this a test hook.
 const echo = ['app', 'hero'].join('-');
 
 export default function App() {

@@ -1,0 +1,11 @@
+{
+  "title": "a key expression computed inside a stamp literal: strict refuses, E2E keeps the write",
+  "status": "fixed",
+  "reason": "`{ [label += ' After']: ... }` evaluates the key when the literal is built; the deleted stamp dropped the write",
+  "expect": {
+    "prod": { "build": "error", "codes": ["SIDE_EFFECT"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Before After" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

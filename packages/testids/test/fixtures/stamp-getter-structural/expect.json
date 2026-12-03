@@ -1,0 +1,11 @@
+{
+  "title": "a getter behind a structural type: strict refuses, the E2E lane keeps the read",
+  "status": "fixed",
+  "reason": "the type says `{ id: string }`, the object has `get id()`; deleting the stamp deleted the getter call and production showed Before where E2E showed Read",
+  "expect": {
+    "prod": { "build": "error", "codes": ["SIDE_EFFECT"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Read" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

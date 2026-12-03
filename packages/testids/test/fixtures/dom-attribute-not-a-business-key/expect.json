@@ -1,0 +1,24 @@
+{
+  "title": "business logic keys by its own identifier, never by the stripped attribute",
+  "status": "fixed",
+  "reason": "a strict production build serves no test attributes, so a component that reads data-testid (an FLIP animation keyed by it) breaks in production while E2E passes; the product keys by its own id and the library documents the requirement",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "p": "keyed by card-1"
+    },
+    "attributes": {
+      ".card": "card-shell-card-1"
+    },
+    "parity": {
+      ".card": {
+        "data-card-id": "card-1"
+      }
+    }
+  }
+}

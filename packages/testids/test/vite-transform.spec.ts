@@ -83,13 +83,15 @@ interface Analysis {
   readonly failure: string | undefined;
   /** The code `transform` returns for a module: `null` when nothing is left of it. */
   readonly code: (file: string) => Promise<string | null>;
+  /** The artifact-scan verdict for a bundle, or `undefined` when it accepts it. */
+  readonly artifact: (bundle: Record<string, { code?: string; source?: string }>) => string | undefined;
 }
 
 /** Runs the strict analysis over a project and rewrites a module on demand. */
-const analyse = async (files: Record<string, string>): Promise<Analysis> => {
+const analyse = async (files: Record<string, string>, config: Record<string, unknown> = {}): Promise<Analysis> => {
   const dir = project({ 'tsconfig.json': TSCONFIG, 'index.html': HTML, 'src/main.tsx': MAIN, ...files });
   const plugin = testIdsPlugin({ strip: 'strict' });
-  plugin.configResolved({ root: dir, command: 'build' });
+  plugin.configResolved({ root: dir, command: 'build', ...config });
   let failure: string | undefined;
   try {
     await plugin.buildStart.call({
@@ -106,6 +108,20 @@ const analyse = async (files: Record<string, string>): Promise<Analysis> => {
       if (failure) return null;
       const result = await plugin.transform('', join(dir, file));
       return result === null ? null : result.code;
+    },
+    /** Runs the artifact scan over a bundle the bundler would have emitted. */
+    artifact: (bundle: Record<string, { code?: string; source?: string }>): string | undefined => {
+      const context = {
+        error(message: string): never {
+          throw new Error(message);
+        },
+      };
+      try {
+        plugin.generateBundle.call(context, {}, bundle);
+        return undefined;
+      } catch (error) {
+        return (error as Error).message;
+      }
     },
   };
 };
@@ -229,7 +245,7 @@ test('a write inside a hoisted builder chain is refused', async () => {
   });
 
   expect(diagnostics(lines)).toEqual([
-    'src/App.tsx:5:35 SIDE_EFFECT: "key" is initialised by an expression that writes, and the deleted stamps were its only readers, so the write would leave the bundle; move it before the element',
+    'src/App.tsx:5:35 SIDE_EFFECT: "key" is initialised by an expression that writes, and the deleted stamps were its only readers, so the write would leave the bundle; split the write from the read - run the assignment as its own statement, then read the value (label += \' After\'; const key = label) - so the write survives the removed stamp',
   ]);
 });
 
@@ -258,6 +274,64 @@ test('one dead import specifier goes and its live neighbour stays', async () => 
   assertParses(code);
 });
 
+test('a partially removed import keeps the list valid', async () => {
+  // Two dead specifiers in front of a live one: removing the names alone left
+  // `import { , factory }`, which is a parse error in the consumer's own file.
+  const code = await rewritten(
+    {
+      'src/App.tsx': "import { testIdProps , defineTestId, factory } from '@playwright-elements/testids';\n\nconst shell = defineTestId('app.shell', { type: 'factory' });\nconst Badge = () => <span {...testIdProps(shell('x'))} className={factory('cls')}>ready</span>;\nexport default Badge;\n",
+    },
+    'src/App.tsx',
+  );
+
+  expect(code).toContain("import {   factory } from '@playwright-elements/testids';");
+  expect(code).not.toContain('testIdProps');
+  expect(code).not.toContain('defineTestId');
+  assertParses(code);
+});
+
+test('a comment about a removed specifier leaves with it', async () => {
+  const code = await rewritten(
+    {
+      'src/App.tsx': "import { testIdProps /* the stamp */, testIdSelector } from '@playwright-elements/testids';\n\nexport const selector = testIdSelector('app-hero');\nexport const App = () => <h1 {...testIdProps('app-hero')}>ready</h1>;\n",
+    },
+    'src/App.tsx',
+  );
+
+  expect(code).not.toContain('the stamp');
+  expect(code).toContain('testIdSelector');
+  assertParses(code);
+});
+
+test('a statement whose declarators all leave goes with them', async () => {
+  // Both declarations are stamp-only: the list empties, so the statement has to
+  // go. Removing the declarators alone glued `const` to the next statement.
+  const code = await rewritten(
+    {
+      'src/App.tsx': "import { testIdProps, defineTestId } from '@playwright-elements/testids';\n\nconst first = defineTestId('app.first'), second = defineTestId('app.second');\nconst App = () => <><h1 {...testIdProps(first)} /><h2 {...testIdProps(second)} /></>;\nexport default App;\n",
+    },
+    'src/App.tsx',
+  );
+
+  expect(code).not.toContain('defineTestId');
+  expect(code).toContain('const App = () =>');
+  assertParses(code);
+});
+
+test('one surviving declarator keeps a valid list', async () => {
+  const code = await rewritten(
+    {
+      'src/App.tsx': "import { testIdProps, defineTestId } from '@playwright-elements/testids';\n\nconst meta = { title: 'board' }, shell = defineTestId('board.shell', { type: 'factory' }), other = 2;\nconst App = () => <h1 {...testIdProps(shell('w1'))}>{meta.title}{other}</h1>;\nexport default App;\n",
+    },
+    'src/App.tsx',
+  );
+
+  expect(code).toContain('const meta = { title: \'board\' }');
+  expect(code).toContain('other = 2');
+  expect(code).not.toContain('shell');
+  assertParses(code);
+});
+
 test('an entry module keeps the exports a library build publishes', async () => {
   const code = await rewritten(
     {
@@ -275,4 +349,182 @@ test('an entry module keeps the exports a library build publishes', async () => 
   expect(code).toContain("import { ids } from '@/testIds';");
   expect(code).toContain('<h1 >ready</h1>');
   assertParses(code);
+});
+
+/**
+ * A stamp is deleted, so everything it evaluates is deleted with it. These are
+ * the effects that hide behind a type: a getter on a structural type, the
+ * language's own string conversion, and a key expression computed inside a
+ * literal. A strict build has to keep the behaviour or refuse the shape.
+ */
+test.describe('effects the type cannot show', () => {
+  const RETRY = "import { defineTestId } from '@playwright-elements/testids';\nexport const retryId = defineTestId('app.retry', { type: 'factory' });\n";
+
+  test('a getter behind a structural type is refused', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\n\nlet label = 'Before';\nfunction mark() { label = 'Read'; }\nconst row: { id: string } = { get id() { mark(); return 'w1'; } };\n\nexport const App = () => <h1 {...testIdProps(retryId(row.id))}>{label}</h1>;\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('reads a getter');
+    expect(analysis.failure).toContain('src/App.tsx:8:');
+  });
+
+  test('a value with its own toString is refused inside a template', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\n\nlet label = 'Before';\nclass Key { toString() { label = 'Coerced'; return 'w1'; } }\nconst key = new Key();\n\nexport const App = () => <h1 {...testIdProps(retryId(`${key}`))}>{label}</h1>;\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('converted to a string');
+  });
+
+  test('a key expression computed inside a literal is refused', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\n\nlet label = 'Before';\n\nexport const App = () => <h1 {...testIdProps(retryId(({ [label += ' After']: 'ignored', key: 'w1' }).key))}>{label}</h1>;\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('computes a key');
+  });
+
+  test('the field reads the app really needs still pass', async () => {
+    // The positive side of the same rule: a prop read, a template of primitives.
+    const code = await rewritten(
+      {
+        'src/testIds/declarations.ts': RETRY,
+        'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\n\ntype Entry = { id: string };\ntype Point = { openTime: number };\n\nexport const App = ({ entry, symbol, point }: { entry: Entry; symbol: string; point: Point }) => (\n  <section {...testIdProps(retryId(entry.id))}>\n    <i {...testIdProps(retryId(`${symbol}-${point.openTime}`))} />\n  </section>\n);\n",
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain('<section >');
+    expect(code).toContain('<i  />');
+    expect(code).not.toContain('retryId');
+    expect(code).not.toContain('entry.id');
+    expect(code).not.toContain('point.openTime');
+  });
+});
+
+test.describe('the attribute cannot be computed at runtime', () => {
+  test('a spread whose key is computed at runtime is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx': "const key = ['data', 'testid'].join(document.documentElement.dataset.delimiter ?? '-');\n\nexport const App = () => <h1 {...{ [key]: 'runtime-marker' }}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('computed at runtime');
+  });
+
+  test('an emitted HTML asset may not carry the attribute', async () => {
+    const analysis = await analyse({
+      'src/App.tsx': "export const App = () => <h1 className=\"legacy\">Ready</h1>;\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+    const verdict = analysis.artifact({
+      'index.html': { source: '<!doctype html><div id="root"></div><h1 data-testid="legacy-html">legacy</h1>' },
+      'assets/app.js': { code: 'const a="ready";' },
+    });
+    expect(verdict).toContain('RETAINED_ATTRIBUTE');
+    expect(verdict).toContain('index.html');
+  });
+
+  test('prop forwarding, ARIA and a custom attribute stay legal', async () => {
+    const analysis = await analyse({
+      'src/App.tsx': "export const App = (props: Record<string, unknown>) => (\n  <>\n    <h1 {...props}>A</h1>\n    <h2 {...{ 'aria-label': 'x', className: 'c' }}>B</h2>\n    <h3 {...{ 'data-pw': 'y' }}>C</h3>\n  </>\n);\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+    expect(analysis.artifact({ 'assets/app.js': { code: 'const a="aria-label",b="className",c="data-pw";' } })).toBeUndefined();
+  });
+});
+
+test.describe('a library entry publishes what it exports', () => {
+  const LIB = { build: { lib: { entry: 'src/index.ts' } } };
+
+  for (const [name, files] of Object.entries({
+    'export const': {
+      'src/index.ts': "export { Badge } from './badge';\nexport const title = 'Ready';\n",
+      'src/badge.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { title } from './index';\n\nexport const Badge = () => <span {...testIdProps(title)} className=\"badge\" />;\n",
+    },
+    'a later export clause': {
+      'src/index.ts': "export { Badge } from './badge';\nconst title = 'Ready';\nexport { title };\n",
+      'src/badge.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { title } from './index';\n\nexport const Badge = () => <span {...testIdProps(title)} className=\"badge\" />;\n",
+    },
+    'a re-export from another module': {
+      'src/index.ts': "export { Badge } from './badge';\nexport { title } from './config';\n",
+      'src/config.ts': "export const title = 'Ready';\n",
+      'src/badge.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { title } from './config';\n\nexport const Badge = () => <span {...testIdProps(title)} className=\"badge\" />;\n",
+    },
+  })) {
+    test(`keeps the public value: ${name}`, async () => {
+      const analysis = await analyse(files, LIB);
+      expect(analysis.failure).toBeUndefined();
+      // The value is public, so it survives; the stamp around it does not.
+      expect(await analysis.code('src/index.ts')).toBeNull();
+      const badge = await analysis.code('src/badge.tsx');
+      expect(badge).not.toContain('testIdProps');
+      expect(badge).toContain('className="badge"');
+    });
+  }
+});
+
+test.describe('a module keeps its evaluation', () => {
+  const BARREL = "export { stamp } from './tick';\n";
+  const TICK = (effect: string) => `export { testIdProps as stamp } from '@playwright-elements/testids';\n${effect}\n`;
+  const APP = "import { stamp } from './barrel';\n\nexport default function App() { return <h1 {...stamp('app-hero')}>Ready</h1>; }\n";
+
+  for (const [name, effect] of Object.entries({
+    'an expression statement': "document.title = 'Initialized';",
+    'a top-level if': "if (typeof document !== 'undefined') { document.title = 'Initialized'; }",
+  })) {
+    test(`a barrel over ${name} keeps running`, async () => {
+      const code = await rewritten({ 'src/tick.ts': TICK(effect), 'src/barrel.ts': BARREL, 'src/App.tsx': APP }, 'src/App.tsx');
+      expect(code).toContain("import './barrel';");
+      expect(code).not.toContain('testIdProps');
+      expect(code).toContain('<h1 >Ready</h1>');
+    });
+  }
+
+  test('a pure barrel over the generated registry drops out', async () => {
+    const code = await rewritten(
+      {
+        'src/testIds/registry.generated.ts': "// Generated by generate-registry. Edit the defineTestId declarations to update this file.\nimport { factory } from '@playwright-elements/testids/builder';\n\nexport const ids = { app: { hero: factory('app-hero') } } as const;\n",
+        'src/testIds/index.ts': "export { ids } from './registry.generated';\n",
+        'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { ids } from './testIds';\n\nexport default function App() { return <h1 {...testIdProps(ids.app.hero)}>Ready</h1>; }\n",
+      },
+      'src/App.tsx',
+    );
+    expect(code).not.toContain('testIds');
+    expect(code).toContain('<h1 >Ready</h1>');
+  });
+});
+
+test.describe('the artifact scan and application data', () => {
+  const DECL = "import { defineTestId } from '@playwright-elements/testids';\nexport const root = defineTestId('app.root');\n";
+
+  test('a CSS class that spells the value is not a residue', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': DECL,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { root } from './testIds/declarations';\n\nexport const App = () => <main {...testIdProps(root)} className=\"app-root\">ready</main>;\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+    expect(analysis.artifact({ 'assets/app.js': { code: 'const c="app-root";const A=()=>jsx("main",{className:c});' } })).toBeUndefined();
+  });
+
+  test('a real residue is still refused, by name and by attribute', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': DECL,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { root } from './testIds/declarations';\n\nexport const App = () => <main {...testIdProps(root)}>ready</main>;\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+    const verdict = analysis.artifact({ 'assets/app.js': { code: 'const c="app-root";const A=()=>jsx("main",{"data-testid":c});' } });
+    expect(verdict).toContain('RETAINED_ATTRIBUTE');
+    expect(verdict).toContain('RETAINED_TEST_ID');
+  });
+});
+
+test('a hoisted assignment is refused with the split the reader needs', async () => {
+  const analysis = await analyse({
+    'src/App.tsx': "import { testIdProps, defineTestId } from '@playwright-elements/testids';\n\nlet label = 'Before';\nconst id = defineTestId('app.retry', { type: 'factory' });\nconst key = label += ' After';\nexport const App = () => <h1 {...testIdProps(id(key))}>{label}</h1>;\n",
+  });
+  expect(analysis.failure).toContain('SIDE_EFFECT');
+  expect(analysis.failure).toContain("label += ' After'; const key = label");
 });
