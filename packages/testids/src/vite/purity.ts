@@ -66,6 +66,87 @@ export const makePurityProver = (context: PurityContext) => {
   const reject = (node: Node, reason: string): PurityVerdict => ({ ok: false, node, reason });
 
   /**
+   * True when the value can only become a string through the language's own
+   * conversion: a primitive, or a union of primitives. An object - a class
+   * instance, a boxed value, an array - may define `toString`, which the stamp's
+   * template or key coercion would run and the removal would delete with it.
+   */
+  const convertsToStringOnly = (expression: Expression, depth = 0): boolean => {
+    if (depth > 4) return false;
+    const node = unwrapped(expression);
+    const primitive = (type: import('typescript').Type): boolean => {
+      const flags = type.flags;
+      if (
+        flags &
+        (ts.TypeFlags.StringLike |
+          ts.TypeFlags.NumberLike |
+          ts.TypeFlags.BooleanLike |
+          ts.TypeFlags.BigIntLike |
+          ts.TypeFlags.EnumLike |
+          ts.TypeFlags.Null |
+          ts.TypeFlags.Undefined |
+          ts.TypeFlags.Void |
+          ts.TypeFlags.Never |
+          ts.TypeFlags.Any |
+          ts.TypeFlags.Unknown)
+      ) {
+        return true;
+      }
+      if (type.isUnion()) return type.types.every(primitive);
+      if (type.isIntersection()) return type.types.every(primitive);
+      return false;
+    };
+    if (primitive(checker.getTypeAtLocation(node))) return true;
+    // Plain data converts with the language's own rules: no user `toString`.
+    return isPlainData(node, depth + 1);
+  };
+
+  /** The statically known name of a property, or undefined when it is computed. */
+  const memberName = (name: import('typescript').PropertyName): string | undefined => {
+    if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
+      return name.text;
+    }
+    return undefined;
+  };
+
+  /**
+   * True when reading `name` off `base` reaches a getter, a spread or a computed
+   * key **in this program**. A structural type hides the implementation: `const
+   * row: { id: string } = { get id() { mark() } }` reads like a plain field, so
+   * the type alone cannot clear the read - the concrete object has to be
+   * inspected. A value that arrives from elsewhere (a parameter, a prop, a call,
+   * an import) is not constructed here and stays a data read.
+   */
+  const hasHiddenAccessor = (base: Expression, name: import('typescript').PropertyName, depth = 0): boolean => {
+    if (depth > 6) return true;
+    const node = unwrapped(base);
+    const wanted = memberName(name);
+    let literal: import('typescript').ObjectLiteralExpression | undefined;
+    if (ts.isObjectLiteralExpression(node)) {
+      literal = node;
+    } else if (ts.isIdentifier(node)) {
+      const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+      if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) return false;
+      // Only a const can be assumed to still hold this object at stamp time.
+      if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0) return true;
+      return hasHiddenAccessor(declaration.initializer, name, depth + 1);
+    } else {
+      // A call result, an import, a nested read: not constructed here. A class
+      // instance still reports its declared accessors through the checker.
+      return false;
+    }
+    for (const property of literal.properties) {
+      // Anything can arrive through a spread, and a computed key can be anything.
+      if (ts.isSpreadAssignment(property) || ts.isComputedPropertyName(property.name)) return true;
+      if (wanted !== undefined && memberName(property.name) !== wanted) continue;
+      if (ts.isGetAccessorDeclaration(property)) return true;
+      if (ts.isPropertyAssignment(property)) return false;
+    }
+    return false;
+  };
+
+
+  /**
    * A value whose property reads cannot run user code: literals, arrays and
    * objects built only from property assignments of plain data, and consts bound
    * to such a value. A getter, method, computed key or spread makes it unknown.
@@ -145,6 +226,14 @@ export const makePurityProver = (context: PurityContext) => {
     if (ts.isNoSubstitutionTemplateLiteral(node)) return { ok: true };
     if (ts.isTemplateExpression(node)) {
       for (const span of node.templateSpans) {
+        // A substitution is a `ToString` of the value: an object's own
+        // `toString` runs inside the stamp and disappears with it.
+        if (!convertsToStringOnly(span.expression)) {
+          return reject(
+            span.expression,
+            `"${sourceText(span.expression)}" is converted to a string inside the stamp and may run its own toString(); compute it into a const before the element`,
+          );
+        }
         const verdict = prove(span.expression, depth + 1);
         if (!verdict.ok) return verdict;
       }
@@ -154,10 +243,14 @@ export const makePurityProver = (context: PurityContext) => {
       if (node.questionDotToken) {
         return reject(node, `"${sourceText(node)}" is an optional read that may be skipped; pass a plain value instead`);
       }
+      // The base is proven first: a computed key inside an object literal is its
+      // own finding, and saying "getter" about it would name the wrong cause.
+      const baseVerdict = prove(node.expression, depth + 1);
+      if (!baseVerdict.ok) return baseVerdict;
       // A data field read is not an effect; only a real accessor can run code.
       const property = checker.getSymbolAtLocation(node.name);
       const accessor = (property?.declarations ?? []).some((decl) => ts.isGetAccessorDeclaration(decl));
-      if (accessor) {
+      if (accessor || hasHiddenAccessor(node.expression, node.name)) {
         return reject(
           node,
           `"${sourceText(node)}" reads a getter that may run code; compute it into a const before the element`,
@@ -244,6 +337,14 @@ export const makePurityProver = (context: PurityContext) => {
       for (const property of node.properties) {
         if (!ts.isPropertyAssignment(property)) {
           return reject(property, `"${property.getText()}" cannot be proven (only plain property assignments are)`);
+        }
+        // The key expression is evaluated when the literal is built, so a write
+        // inside it (`{ [label += ' x']: 0 }`) would leave with the stamp.
+        if (ts.isComputedPropertyName(property.name)) {
+          return reject(
+            property.name,
+            `"${property.name.getText()}" computes a key inside the stamp and would disappear with it; compute it into a const before the element`,
+          );
         }
         const verdict = prove(property.initializer, depth + 1);
         if (!verdict.ok) return verdict;

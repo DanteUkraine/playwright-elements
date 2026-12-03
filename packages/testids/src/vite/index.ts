@@ -83,6 +83,7 @@ export interface TestIdsVitePlugin {
   readonly enforce: 'pre';
   apply(config: ViteConfigLike, env: { command: 'build' | 'serve' }): boolean;
   configResolved(config: ViteConfigLike): void;
+  transformIndexHtml(html: string): string;
   buildStart(this: HookContext): Promise<void>;
   transform(this: HookContext, code: string, id: string): Promise<TransformResult | null>;
   buildEnd(this: HookContext): void;
@@ -252,6 +253,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   let analyzedText = new Map<string, string>();
   /** Test IDs the analysis planned to remove: value/prefix -> declaration site. */
   let scanTokens = new Map<string, { kind: 'exact' | 'prefix'; at: string }>();
+  /**
+   * Tokens that are also ordinary application data, so a literal in the artifact
+   * proves nothing: `className="app-root"` beside a test ID `app.root` is a CSS
+   * class. The attribute-name scan still refuses a real residue.
+   */
+  let businessTokens = new Set<string>();
 
   /** Every entry path a build can start from. */
   const inputPaths = (input: unknown): string[] => {
@@ -394,6 +401,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     const errors: PluginError[] = [];
     const removedSymbols = new Set<import('typescript').Symbol>();
     const removedDeclRangesByFile = new Map<string, [number, number][]>();
+    /** Declarators that leave, grouped by statement: the edit needs the whole list. */
+    const declaratorsToRemove = new Map<string, Map<import('typescript').VariableStatement, Set<import('typescript').VariableDeclaration>>>();
     const edits = (file: string): Edit[] => {
       let list = editsByFile.get(file);
       if (!list) editsByFile.set(file, (list = []));
@@ -410,6 +419,36 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return list;
     };
     const inRanges = (ranges: readonly [number, number][], pos: number): boolean => ranges.some(([s, e]) => pos >= s && pos <= e);
+
+    /**
+     * The range that removes one element of a comma-separated list, taking
+     * exactly one separator with it: the comma that follows the element, or -
+     * for the last element - the comma that precedes it.
+     *
+     * Removing just the element leaves `import { , factory }` or an empty
+     * `const`, which is a syntax error the build reports as a parse failure of
+     * the project's own file. Comments and line breaks between the element and
+     * its comma travel with the element that leaves, so a comment about the
+     * removed name cannot end up describing its neighbour.
+     */
+    const listElementRange = (
+      source: import('typescript').SourceFile,
+      elements: readonly import('typescript').Node[],
+      index: number,
+    ): [number, number] => {
+      const element = elements[index];
+      const text = source.text;
+      const start = element.getStart(source);
+      const end = element.getEnd();
+      if (index < elements.length - 1) {
+        const next = elements[index + 1].getStart(source);
+        const comma = text.indexOf(',', end);
+        return [start, comma !== -1 && comma < next ? comma + 1 : next];
+      }
+      const previous = elements[index - 1].getEnd();
+      const comma = text.lastIndexOf(',', start);
+      return [comma >= previous ? comma : start, end];
+    };
 
     /**
      * True when an identifier ultimately resolves (alias hops + local const
@@ -753,45 +792,108 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
      * silently dropping a module whose evaluation the application depends on.
      */
     /**
-     * True when evaluating the module can only declare: every top-level statement
-     * is a declaration and no initializer calls, constructs, awaits or assigns. A
-     * bare expression statement (`document.title = ...`) or a side-effect
-     * `import './x.css'` is an effect, so such a module keeps its import.
+     * True when evaluating the module can only declare.
      *
-     * This is what lets a re-export barrel drop out of the graph once the stamps
-     * that read it are gone: the barrel has no effect of its own, while the
-     * registry module behind it is recognised by its generator header.
+     * Whitelist, not blacklist: only declarations, type-only statements and
+     * imports/re-exports whose own target is inert may appear. Anything that can
+     * run code at module evaluation - an expression statement, a top-level `if`,
+     * `for`, `try`, a static block - keeps the import alive, because a
+     * re-exporting barrel (`export { stamp } from './tick'`) evaluates its
+     * target, and dropping the barrel on the way out silently skipped the
+     * initialisation the application depends on.
      */
-    const hasNoTopLevelEffect = (text: string): boolean => {
-      const parsed = ts.createSourceFile('probe.ts', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-      const runsCode = (node: import('typescript').Node): boolean => {
-        if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isAwaitExpression(node)) return true;
-        if (
-          ts.isBinaryExpression(node) &&
-          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-        ) {
-          return true;
-        }
-        let found = false;
-        ts.forEachChild(node, (child) => {
-          if (!found && runsCode(child)) found = true;
-        });
-        return found;
-      };
-      for (const statement of parsed.statements) {
-        if (ts.isExpressionStatement(statement)) return false;
-        if (ts.isImportDeclaration(statement) && !statement.importClause) return false;
-        if (ts.isVariableStatement(statement)) {
-          for (const declaration of statement.declarationList.declarations) {
-            if (declaration.initializer && runsCode(declaration.initializer)) return false;
+    const hasNoTopLevelEffect = (file: string, text: string, visiting = new Set<string>()): boolean => {
+      if (visiting.has(file)) return false;
+      visiting.add(file);
+      try {
+        const parsed = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+        const runsCode = (node: import('typescript').Node): boolean => {
+          if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isAwaitExpression(node)) return true;
+          if (ts.isTaggedTemplateExpression(node) || ts.isYieldExpression(node)) return true;
+          if (
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+            node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+          ) {
+            return true;
           }
+          let found = false;
+          ts.forEachChild(node, (child) => {
+            if (!found && runsCode(child)) found = true;
+          });
+          return found;
+        };
+        // A class is definition-time code: the heritage expression is evaluated and
+        // static fields/blocks run, while instance fields wait for construction.
+        const classIsInert = (node: import('typescript').ClassDeclaration): boolean => {
+          for (const clause of node.heritageClauses ?? []) {
+            for (const type of clause.types) {
+              if (runsCode(type.expression)) return false;
+            }
+          }
+          return node.members.every((member) => {
+            if (ts.isSemicolonClassElement(member)) return true;
+            if (ts.isClassStaticBlockDeclaration(member)) return !runsCode(member);
+            const isStatic = (ts.canHaveModifiers(member) ? (ts.getModifiers(member) ?? []) : []).some(
+              (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
+            );
+            if (!isStatic) return true;
+            const initializer = (member as { initializer?: import('typescript').Expression }).initializer;
+            return !initializer || !runsCode(initializer);
+          });
+        };
+        for (const statement of parsed.statements) {
+          if (ts.isImportDeclaration(statement)) {
+            const clause = statement.importClause;
+            if (!clause) return false;
+            if (clause.isTypeOnly) continue;
+            const specifier = statement.moduleSpecifier;
+            if (!ts.isStringLiteralLike(specifier)) return false;
+            if (!isEffectFreeModule(specifier.text, file, visiting)) return false;
+            continue;
+          }
+          if (ts.isExportDeclaration(statement)) {
+            if (statement.isTypeOnly) continue;
+            const specifier = statement.moduleSpecifier;
+            if (!specifier) continue;
+            if (!ts.isStringLiteralLike(specifier)) return false;
+            if (!isEffectFreeModule(specifier.text, file, visiting)) return false;
+            continue;
+          }
+          if (ts.isExportAssignment(statement)) {
+            if (runsCode(statement.expression)) return false;
+            continue;
+          }
+          if (ts.isVariableStatement(statement)) {
+            for (const declaration of statement.declarationList.declarations) {
+              if (declaration.initializer && runsCode(declaration.initializer)) return false;
+            }
+            continue;
+          }
+          if (ts.isFunctionDeclaration(statement) || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) || ts.isEnumDeclaration(statement) || ts.isModuleDeclaration(statement)) {
+            continue;
+          }
+          if (ts.isClassDeclaration(statement)) {
+            if (!classIsInert(statement)) return false;
+            continue;
+          }
+          if (ts.isEmptyStatement(statement)) continue;
+          // An expression statement, a top-level `if`/`for`/`while`/`try`/`switch`,
+          // a labelled block: any of them can run code, and `if (cond) { document
+          // .title = 'x' }` is exactly the initialisation a consumer writes.
+          return false;
         }
+        return true;
+      } finally {
+        visiting.delete(file);
       }
-      return true;
     };
 
-    const isEffectFreeModule = (moduleName: string, fromFile: string): boolean => {
+    const isEffectFreeModule = (
+      moduleName: string,
+      fromFile: string,
+      visiting: Set<string> = new Set(),
+    ): boolean => {
       const key = `${dirname(fromFile)}|${moduleName}`;
       const cached = effectFreeModules.get(key);
       if (cached !== undefined) return cached;
@@ -802,7 +904,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         const text = source ? source.text : existsSync(resolved) ? readFileSync(resolved, 'utf8') : '';
         const inside = !relative(root, resolved).startsWith('..');
         if (text.startsWith(GENERATOR_HEADER)) verdict = true;
-        else if (inside) verdict = hasNoTopLevelEffect(text);
+        else if (inside) verdict = hasNoTopLevelEffect(resolved, text, visiting);
         else verdict = packageDeclaresNoSideEffects(resolved);
       }
       effectFreeModules.set(key, verdict);
@@ -824,6 +926,47 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           if (ts.isStringLiteralLike(initializer) || ts.isNoSubstitutionTemplateLiteral(initializer)) {
             return initializer.text;
           }
+        }
+      }
+      return undefined;
+    };
+
+    /**
+     * Keys of a spread value that the build cannot read.
+     *
+     * An object literal written at the element is fully inspectable, so a member
+     * whose name is computed at runtime (`{ [['data','testid'].join('-')]: x }`)
+     * is a key that *could* be the policed attribute and cannot be cleared. Prop
+     * forwarding (`{...props}`, `{...attrs}`) is a value from elsewhere and stays
+     * a data read - the artifact scan covers the literal name there.
+     */
+    const unreadableAttributeKey = (
+      expression: import('typescript').Expression,
+      depth = 0,
+    ): import('typescript').Node | undefined => {
+      if (depth > 6) return undefined;
+      const node = unwrapped(ts, expression);
+      if (ts.isObjectLiteralExpression(node)) {
+        for (const property of node.properties) {
+          if (ts.isSpreadAssignment(property)) {
+            const nested = unreadableAttributeKey(property.expression, depth + 1);
+            if (nested) return nested;
+            continue;
+          }
+          if (!ts.isPropertyAssignment(property)) continue;
+          if (staticKeyName(property.name) === undefined) return property.name;
+        }
+        return undefined;
+      }
+      if (ts.isIdentifier(node)) {
+        const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+        if (
+          declaration &&
+          ts.isVariableDeclaration(declaration) &&
+          declaration.initializer &&
+          (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+        ) {
+          return unreadableAttributeKey(declaration.initializer, depth + 1);
         }
       }
       return undefined;
@@ -864,6 +1007,55 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         }
       }
       return [];
+    };
+
+    /** `export const x` - a declaration with the export modifier. */
+    const isExportedDeclaration = (declaration: import('typescript').VariableDeclaration): boolean => {
+      const statement = declaration.parent.parent;
+      if (!ts.isVariableStatement(statement) || !ts.canHaveModifiers(statement)) return false;
+      return (ts.getModifiers(statement) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+    };
+
+    /**
+     * An entry module's exported declaration is the library's public surface. A
+     * Vite library build has no consumer code to keep it alive, so the analysis
+     * used to delete `export const version` / `export default defaults` and ship
+     * an empty package.
+     */
+    const isEntryExport = (file: string, declaration: import('typescript').VariableDeclaration): boolean =>
+      entryFiles.has(resolve(file)) && isExportedDeclaration(declaration);
+
+    /**
+     * What the package publishes, re-export chains followed.
+     *
+     * A library entry's public surface is whatever `import { x } from 'pkg'`
+     * resolves to, which is not the same set as "declarations carrying an export
+     * modifier": a value can be exported later (`const title = ...; export
+     * { title }`) or re-exported from another module (`export { title } from
+     * './config'`). Deleting either shape shipped a package without its API, so
+     * the entry's own export table decides, not the modifier.
+     */
+    const entryPublicSymbols: Set<import('typescript').Symbol> = (() => {
+      const symbols = new Set<import('typescript').Symbol>();
+      for (const entry of entryFiles) {
+        const source = sources.get(entry) ?? program.getSourceFile(entry);
+        const moduleSymbol = source ? checker.getSymbolAtLocation(source) : undefined;
+        if (!moduleSymbol) continue;
+        for (const exported of checker.getExportsOfModule(moduleSymbol)) {
+          symbols.add(exported);
+          symbols.add(canonical(exported) ?? exported);
+        }
+      }
+      return symbols;
+    })();
+
+    /** True when the declaration is part of what the package publishes. */
+    const isPublicDeclaration = (declaration: import('typescript').VariableDeclaration): boolean => {
+      if (isEntryExport(declaration.getSourceFile().fileName, declaration)) return true;
+      if (!ts.isIdentifier(declaration.name)) return false;
+      const symbol = checker.getSymbolAtLocation(declaration.name);
+      if (!symbol) return false;
+      return entryPublicSymbols.has(symbol) || entryPublicSymbols.has(canonical(symbol) ?? symbol);
     };
 
     // Pass A: JSX stamps (testIdProps spreads, testIdValue bindings, raw attrs).
@@ -924,6 +1116,18 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                   message: `RAW_ATTRIBUTE: ${attribute} inside a JSX spread is not allowed in a strict build; use {...testIdProps(id)}`,
                 });
               }
+              // An object literal with a key the build cannot read could carry the
+              // attribute past every static rule, and a name computed at runtime
+              // also escapes the artifact scan: refuse the shape, keep the property
+              // forwarding that has no literal to inspect.
+              const unreadable = rawAttributeSites(spread).length ? undefined : unreadableAttributeKey(spread);
+              if (unreadable) {
+                errors.push({
+                  file,
+                  pos: unreadable.getStart(source),
+                  message: `RAW_ATTRIBUTE: the key of "${unreadable.getText(source)}" is computed at runtime, so a strict build cannot exclude ${attribute} from this spread; pass a statically named object or {...testIdProps(id)}`,
+                });
+              }
               continue;
             }
             const [idArg, attrArg, ...extra] = spread.arguments;
@@ -952,6 +1156,9 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             // Deleting the stamp deletes its argument: prove that is safe.
             const verdict = proveStampArgument(idArg);
             if (!verdict.ok) {
+              // The attribute is still a stamp, so the declarations it reads are
+              // not business code: claiming both would bury the real diagnostic.
+              consumed(file).push([attr.getStart(source), attr.getEnd()]);
               errors.push({ file, pos: verdict.node.getStart(source), message: `SIDE_EFFECT: ${verdict.reason}` });
               continue;
             }
@@ -1020,25 +1227,21 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                   });
                   safe = false;
                 }
-                if (safe) {
+                if (safe && !isPublicDeclaration(node as import('typescript').VariableDeclaration)) {
                   removedSymbols.add(symbol);
                   recordRemovedName(file, node.name.text);
                   const statement = node.parent.parent;
-                  if (ts.isVariableStatement(statement) && statement.declarationList.declarations.length === 1) {
-                    removedRanges(file).push([statement.getStart(source), statement.getEnd()]);
-                    consumed(file).push([statement.getStart(source), statement.getEnd()]);
-                    edits(file).push({ start: statement.getStart(source), end: statement.getEnd() });
-                  } else if (ts.isVariableStatement(statement)) {
-                    // Declarators are a comma-separated list: drop the separator on
-                    // the side the removed entry actually has, or the statement is
-                    // left with a dangling comma and stops parsing.
-                    const declarations = [...statement.declarationList.declarations];
-                    const index = declarations.indexOf(node as import('typescript').VariableDeclaration);
-                    const start = index > 0 ? declarations[index - 1].getEnd() : node.getStart(source);
-                    const end = index > 0 ? node.getEnd() : declarations[index + 1].getStart(source);
-                    removedRanges(file).push([node.getStart(source), node.getEnd()]);
-                    consumed(file).push([node.getStart(source), node.getEnd()]);
-                    edits(file).push({ start, end });
+                  if (ts.isVariableStatement(statement)) {
+                    // Declarators are one comma-separated list, so the edit depends
+                    // on what else leaves: two stamp-only `defineTestId` calls in one
+                    // statement used to be removed one by one and left `const` glued
+                    // to the next statement. Decisions are collected per statement
+                    // and applied once the pass has seen all of them.
+                    let pending = declaratorsToRemove.get(file);
+                    if (!pending) declaratorsToRemove.set(file, (pending = new Map()));
+                    let set = pending.get(statement);
+                    if (!set) pending.set(statement, (set = new Set()));
+                    set.add(node as import('typescript').VariableDeclaration);
                   } else {
                     removedRanges(file).push([node.getStart(source), node.getEnd()]);
                     consumed(file).push([node.getStart(source), Math.min(node.getEnd() + 1, source.text.length)]);
@@ -1052,6 +1255,30 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         ts.forEachChild(node, visit);
       };
       visit(source);
+    }
+    // One statement, one decision: either every declarator leaves and the
+    // statement goes with them, or the survivors keep a valid list.
+    for (const [file, statements] of declaratorsToRemove) {
+      const source = sources.get(file);
+      if (!source) continue;
+      for (const [statement, removedDeclarators] of statements) {
+        const declarations = [...statement.declarationList.declarations];
+        if (removedDeclarators.size === declarations.length) {
+          const start = statement.getStart(source);
+          const end = statement.getEnd();
+          removedRanges(file).push([start, end]);
+          consumed(file).push([start, end]);
+          edits(file).push({ start, end });
+          continue;
+        }
+        for (const declaration of declarations) {
+          if (!removedDeclarators.has(declaration)) continue;
+          removedRanges(file).push([declaration.getStart(source), declaration.getEnd()]);
+          consumed(file).push([declaration.getStart(source), declaration.getEnd()]);
+          const [start, end] = listElementRange(source, declarations, declarations.indexOf(declaration));
+          edits(file).push({ start, end });
+        }
+      }
     }
 
     /** A write anywhere inside an expression: the effect that cannot survive. */
@@ -1073,22 +1300,6 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       });
       return found;
     };
-
-    /** `export const x` - a declaration with the export modifier. */
-    const isExportedDeclaration = (declaration: import('typescript').VariableDeclaration): boolean => {
-      const statement = declaration.parent.parent;
-      if (!ts.isVariableStatement(statement) || !ts.canHaveModifiers(statement)) return false;
-      return (ts.getModifiers(statement) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
-    };
-
-    /**
-     * An entry module's exported declaration is the library's public surface. A
-     * Vite library build has no consumer code to keep it alive, so the analysis
-     * used to delete `export const version` / `export default defaults` and ship
-     * an empty package.
-     */
-    const isEntryExport = (file: string, declaration: import('typescript').VariableDeclaration): boolean =>
-      entryFiles.has(resolve(file)) && isExportedDeclaration(declaration);
 
     // Pass B2: a local const that only deleted stamps read is stamp-only itself.
     // `const key = keys.items.row('BTC', 42)` otherwise keeps the generated
@@ -1137,11 +1348,18 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             // Only a write is guaranteed to disappear with the declaration: a
             // function member or an unprovable read has no effect to lose, and the
             // bundler keeps a call it cannot prove pure.
-            if (onlyStamps && writesInside(initializer)) {
+            // One actionable failure per file: when a stamp in this file already
+            // failed, the declaration it reads is not a second problem, and the
+            // extra diagnostic buries the coordinates of the real one.
+            const alreadyReported = errors.some((error) => error.file === file);
+            if (!alreadyReported && onlyStamps && writesInside(initializer)) {
               errors.push({
                 file,
                 pos: verdict.ok ? node.getStart(source) : verdict.node.getStart(source),
-                message: `SIDE_EFFECT: "${node.name.getText(source)}" is initialised by an expression that writes, and the deleted stamps were its only readers, so the write would leave the bundle; move it before the element`,
+                // The declaration is already at the top, so "move it before the
+                // element" is not the fix: the write and the read are one
+                // expression and have to be split.
+                message: `SIDE_EFFECT: "${node.name.getText(source)}" is initialised by an expression that writes, and the deleted stamps were its only readers, so the write would leave the bundle; split the write from the read - run the assignment as its own statement, then read the value (label += ' After'; const key = label) - so the write survives the removed stamp`,
               });
             }
             ts.forEachChild(node, visit);
@@ -1156,7 +1374,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             ts.forEachChild(node, visit);
             return;
           }
-          if (isEntryExport(file, node)) {
+          if (isPublicDeclaration(node)) {
             ts.forEachChild(node, visit);
             return;
           }
@@ -1187,11 +1405,9 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             edits(file).push({ start: statement.getStart(source), end: statement.getEnd() });
           } else if (ts.isVariableStatement(statement)) {
             const declarations = [...statement.declarationList.declarations];
-            const index = declarations.indexOf(node);
-            const start = index > 0 ? declarations[index - 1].getEnd() : node.getStart(source);
-            const end = index > 0 ? node.getEnd() : declarations[index + 1].getStart(source);
             removedRanges(file).push([node.getStart(source), node.getEnd()]);
             consumed(file).push([node.getStart(source), node.getEnd()]);
+            const [start, end] = listElementRange(source, declarations, declarations.indexOf(node));
             edits(file).push({ start, end });
           }
           changed = true;
@@ -1208,9 +1424,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     // declaration) or left without references, then empty clauses.
     for (const [file, source] of sources) {
       const visit = (node: import('typescript').Node): void => {
-        const removeSpecifier = (spec: import('typescript').ImportSpecifier | import('typescript').ExportSpecifier): void => {
-          const start = spec.getStart(source);
-          edits(file).push({ start, end: Math.min(spec.getEnd() + 1, source.text.length) });
+        const removeSpecifier = (
+          elements: readonly import('typescript').Node[],
+          spec: import('typescript').ImportSpecifier | import('typescript').ExportSpecifier,
+        ): void => {
+          const [start, end] = listElementRange(source, elements, elements.indexOf(spec));
+          edits(file).push({ start, end });
         };
         if (ts.isImportDeclaration(node) && node.importClause && !node.importClause.isTypeOnly) {
           const clause = node.importClause;
@@ -1251,7 +1470,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
               for (const spec of removed) recordRemovedName(file, spec.name.text);
             } else {
               for (const spec of removed) {
-                removeSpecifier(spec);
+                removeSpecifier(bindings.elements, spec);
                 recordRemovedName(file, spec.name.text);
               }
             }
@@ -1262,10 +1481,13 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           // A re-export of a removed declaration names something that no longer
           // exists, so it has to go with it - whether it is local or from a module.
           const removed: import('typescript').ExportSpecifier[] = [];
+          const publishesHere = entryFiles.has(resolve(file));
           for (const spec of clause.elements) {
             const sym = checker.getSymbolAtLocation(spec.name);
             if (!sym) continue;
-            if (removedSymbols.has(canonical(sym) ?? sym)) removed.push(spec);
+            const target = canonical(sym) ?? sym;
+            if (publishesHere && entryPublicSymbols.has(target)) continue;
+            if (removedSymbols.has(target)) removed.push(spec);
           }
           if (removed.length === clause.elements.length && removed.length > 0) {
             const specifier = node.moduleSpecifier;
@@ -1282,7 +1504,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             for (const spec of removed) recordRemovedName(file, spec.name.text);
           } else {
             for (const spec of removed) {
-              removeSpecifier(spec);
+              removeSpecifier(clause.elements, spec);
               recordRemovedName(file, spec.name.text);
             }
           }
@@ -1304,7 +1526,11 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         code = out;
         const rel = relative(root, file).split('\\').join('/');
         const removed = removedNamesByFile.get(file) ?? new Set<string>();
-        for (const dangling of findDanglingReferences(ts, removed, file, out)) {
+        // The net guards a build that would otherwise ship: once this file already
+        // fails its own rule, its half-rewritten text is expected to still name the
+        // declarations, and a `DANGLING_REFERENCE` on top buries the real diagnostic.
+        const failed = errors.some((error) => error.file === file);
+        for (const dangling of failed ? [] : findDanglingReferences(ts, removed, file, out)) {
           errors.push({
             file,
             pos: 0,
@@ -1320,6 +1546,23 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (existing) existing.errors.push(error);
       else results.set(error.file, { code: null, errors: [error] });
     }
+    businessTokens = new Set<string>();
+    for (const [file, source] of sources) {
+      const ranges = [
+        ...(removedDeclRangesByFile.get(file) ?? []),
+        ...(consumedByFile.get(file) ?? []),
+      ];
+      const visitLiterals = (node: import('typescript').Node): void => {
+        if (ts.isStringLiteralLike(node) && !inRanges(ranges, node.getStart(source))) {
+          for (const token of scanTokens.keys()) {
+            if (node.text === token || node.text.startsWith(`${token}-`)) businessTokens.add(token);
+          }
+        }
+        ts.forEachChild(node, visitLiterals);
+      };
+      visitLiterals(source);
+    }
+
     // Any file with errors fails the build as a whole.
     const allErrors = [...new Set(errors.map((e) => `${e.loc ?? locOf(e.file, e.pos)} ${e.message}`))];
     if (allErrors.length) {
@@ -1347,7 +1590,22 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     const hits: string[] = [];
     for (const [fileName, item] of Object.entries(bundle)) {
       if (fileName.endsWith('.map')) continue;
-      const chunk = item as { code?: unknown };
+      const chunk = item as { code?: unknown; source?: unknown };
+      // HTML is an asset, not a chunk: `data-testid="legacy"` written in the
+      // index.html entry ships verbatim unless emitted assets are checked too.
+      // Rollup hands text over as a string and binary as bytes: decode both.
+      const raw = chunk.source;
+      const asset =
+        typeof raw === 'string' ? raw : raw instanceof Uint8Array ? new TextDecoder().decode(raw) : undefined;
+      if (asset !== undefined && !/\.(?:js|mjs|cjs|css)$/.test(fileName)) {
+        const spelled = new RegExp(`(?:^|[\\s"'])${attribute}(?:[=\\s"'>])`);
+        if (spelled.test(asset)) {
+          hits.push(
+            `  RETAINED_ATTRIBUTE: "${attribute}" reaches ${fileName}; an HTML entry or an emitted asset carries the attribute name, and a strict build serves no test attributes`,
+          );
+        }
+        continue;
+      }
       const text = typeof chunk.code === 'string' ? chunk.code : undefined;
       if (!text) continue;
       const needles = [`'${attribute}'`, `"${attribute}"`, '`' + attribute + '`'];
@@ -1369,6 +1627,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       const text = typeof chunk.code === 'string' ? chunk.code : typeof chunk.source === 'string' ? chunk.source : undefined;
       if (!text) continue;
       for (const [token, meta] of scanTokens) {
+        // A value the application also uses as data is not evidence of residue.
+        if (businessTokens.has(token)) continue;
         const needles = [`'${token}'`, `"${token}"`, '`' + token + '`'];
         if (meta.kind === 'prefix') needles.push(`'${token}-`, `"${token}-`, '`' + token + '-');
         if (needles.some((needle) => text.includes(needle))) {
@@ -1392,6 +1652,27 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     configResolved(config) {
       root = config.root;
       resolvedConfig = config;
+    },
+    /**
+     * The HTML entry is not a module: nothing in it can be rewritten, so an
+     * attribute written there ships verbatim into the built page. Vite emits the
+     * HTML after `generateBundle` (so an asset scan never sees it), and this hook
+     * is the one place the source is available with coordinates.
+     */
+    transformIndexHtml(html: string) {
+      if (!strict || !verifyArtifacts) return html;
+      const spelled = new RegExp(`(?:^|[\\s\"'<])${attribute}(?=[\\s=/>])`);
+      const match = spelled.exec(html);
+      if (!match) return html;
+      const index = match.index + match[0].length - attribute.length;
+      const before = html.slice(0, index);
+      const line = before.split('\n').length;
+      const column = index - before.lastIndexOf('\n');
+      const error = new Error(
+        `[playwright-elements/testids] strict build failed:\n  index.html:${line}:${column} RETAINED_ATTRIBUTE: "${attribute}" is written in the HTML entry, and a strict build serves no test attributes; remove it there, or set it from a stamp that the build strips`,
+      );
+      (error as { __testidsStrict?: boolean }).__testidsStrict = true;
+      throw error;
     },
     async buildStart() {
       await analyzeAll(root);
