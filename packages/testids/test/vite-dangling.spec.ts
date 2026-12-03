@@ -88,3 +88,61 @@ test.describe('findDanglingReferences', () => {
     expect(message).toContain('production bundle');
   });
 });
+
+/**
+ * A member name is a declaration of a shape, not a read. The net is a build
+ * failure, so a false positive blocks a project that is correct: an interface
+ * `{ panel: string }` next to a removed `panel` declaration must not fail the
+ * build, while the initializer that really reads the binding still must.
+ */
+test.describe('declaration-name positions', () => {
+  const nonReads: Record<string, string> = {
+    'a class field': 'class C { panel = 1; }\nexport const c = new C();',
+    'a class method': 'class C { panel(): number { return 1; } }',
+    'an accessor pair': 'class C { get panel() { return 1; } set panel(value: number) {} }',
+    'an interface property': 'interface Shape { panel: string }',
+    'an interface method': 'interface Shape { panel(): void }',
+    'an enum member': 'enum Slot { panel }',
+    'an object-literal method': 'const api = { panel(): number { return 1; } };',
+    'a label and its break': 'panel: for (;;) { break panel; }',
+  };
+
+  for (const [name, code] of Object.entries(nonReads)) {
+    test(`is not reported: ${name}`, () => {
+      expect(find(['panel'], 'App.tsx', code)).toEqual([]);
+    });
+  }
+
+  test('the initializer beside a member name is still a read', () => {
+    const code = 'class C { other = panel; }\n';
+    expect(find(['panel'], 'App.tsx', code)).toEqual([{ name: 'panel', line: 1, character: 19 }]);
+  });
+
+  test('an enum member read through its owner is not the binding either', () => {
+    expect(find(['panel'], 'App.tsx', 'enum Slot { panel }\nexport const value = Slot.panel;\n')).toEqual([]);
+  });
+});
+
+test.describe('reads the net must still catch', () => {
+  const reads: Record<string, string> = {
+    'a typeof query': 'export const kind = typeof panel;',
+    'a call': 'export const value = panel();',
+    'a default parameter': 'export function render(value = panel) { return value; }',
+    'a JSX attribute value': 'export const view = <h1 title={panel} />;',
+    'a template interpolation': 'export const value = `${panel}`;',
+    'a destructuring write': 'let bag: Record<string, unknown> = {};\n({ panel } = bag);',
+    'a type reference': 'export type Alias = panel.Member;',
+  };
+
+  for (const [name, code] of Object.entries(reads)) {
+    test(`is reported: ${name}`, () => {
+      const found = find(['panel'], 'App.tsx', code);
+      expect(found.length).toBeGreaterThan(0);
+      expect(found[0].name).toBe('panel');
+    });
+  }
+
+  test('a catch clause binding is a declaration, so its body is not dangling', () => {
+    expect(find(['panel'], 'App.ts', 'try { run(); } catch (panel) { console.log(panel); }\n')).toEqual([]);
+  });
+});

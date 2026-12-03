@@ -262,6 +262,12 @@ export default defineConfig({
   (`SIDE_EFFECT`), a name that survives its own removal (`DANGLING_REFERENCE`, a
   post-transform net), and a test ID that still reaches an emitted chunk
   (`RETAINED_TEST_ID`, a bundle-level scan; `verify: 'off'` opts out).
+- The dangling net reads positions, not names: a member name that happens to
+  match a removed declaration declares a shape rather than reading the binding,
+  so an interface property, class field, method, accessor, enum member, object
+  key, JSX attribute name and label are not findings, while a shorthand
+  `{ panel }`, a destructuring write, a `typeof`, a call, a JSX attribute *value*
+  and a type reference are (`fixtures/dangling-member-name`).
 - The analysed set is the Vite module graph, not the tsconfig file list: the walk
   starts at the real entries (rollup input, library entry, `index.html` scripts)
   and additionally expands `import.meta.glob(...)` (string or array, `*`/`**`,

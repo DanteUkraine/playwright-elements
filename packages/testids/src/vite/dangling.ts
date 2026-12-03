@@ -61,6 +61,25 @@ export const findDanglingReferences = (
     if (ts.isPropertyAccessExpression(parent) && parent.name === node) return true;
     if (ts.isQualifiedName(parent) && parent.right === node) return true;
     if (ts.isPropertyAssignment(parent) && parent.name === node) return true;
+    // A member name declares a shape, it does not read the binding: an interface
+    // `{ panel: string }` or a class field `panel = 1` would otherwise be reported
+    // as a dangling read and fail a build that is correct.
+    if (
+      (ts.isPropertyDeclaration(parent) ||
+        ts.isMethodDeclaration(parent) ||
+        ts.isPropertySignature(parent) ||
+        ts.isMethodSignature(parent) ||
+        ts.isGetAccessorDeclaration(parent) ||
+        ts.isSetAccessorDeclaration(parent) ||
+        ts.isEnumMember(parent)) &&
+      parent.name === node
+    ) {
+      return true;
+    }
+    // A label is a name inside the statement, not a use of a binding.
+    if ((ts.isLabeledStatement(parent) && parent.label === node) || (ts.isBreakOrContinueStatement(parent) && parent.label === node)) {
+      return true;
+    }
     // `{ panel }` is NOT a non-reference: it is a read (or, in `({ panel } = x)`,
     // a write) of the binding. Deleting the declaration leaves a live use behind,
     // which is how a stripped page ended up with `panel is not defined`.

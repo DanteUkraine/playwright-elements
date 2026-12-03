@@ -1,0 +1,27 @@
+{
+  "title": "a removed declaration name reused as a member name is not a dangling read",
+  "status": "fixed",
+  "reason": "the net reads every surviving identifier named like a removed declaration; interface members, class fields and accessors declare a shape, they do not read the binding, so reporting them failed a correct build",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "panel-frame"
+    },
+    "parity": {
+      "h1": {
+        "title": "a-inner"
+      }
+    },
+    "forbiddenInProd": [
+      "panel-frame"
+    ]
+  }
+}
