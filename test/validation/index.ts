@@ -1,1 +1,1 @@
-export * from './input.validation.spec.playwright';
+export * from "./input.validation.spec.playwright";

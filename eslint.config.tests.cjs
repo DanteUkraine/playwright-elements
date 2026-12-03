@@ -25,6 +25,10 @@ module.exports = [
       // Fixture sources are deliberately broken examples: a raw data-testid, a
       // side-effecting stamp argument and a dangling reference are the point.
       '**/fixtures/**',
+      // Barrel files are generator output. `test/types/index.generator.types.spec.ts`
+      // runs `generateIndexFile('./test')`, so the bytes on disk are whatever the
+      // generator writes - linting them would fight the suite on every run.
+      'test/**/index.ts',
     ],
   },
 
