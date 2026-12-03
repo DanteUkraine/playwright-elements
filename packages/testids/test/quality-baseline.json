@@ -12,7 +12,7 @@
     {
       "name": "cli (generate-registry)",
       "prefix": "packages/testids/lib/cli/",
-      "min": 89,
+      "min": 90,
       "target": 95
     },
     {
