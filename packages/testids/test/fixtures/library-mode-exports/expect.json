@@ -3,9 +3,26 @@
   "status": "fixed",
   "expect": {
     "oracle": "build",
-    "prod": { "build": "ok" },
-    "e2e": { "build": "ok" },
-    "requiredInProd": ["version", "defaults", "greet", "Ready too", "Caption", "badge"],
-    "forbiddenInProd": ["data-testid", "testIdProps", "Caption-caption"]
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "requiredInProd": [
+      "version",
+      "defaults",
+      "greet",
+      "Ready too",
+      "Caption",
+      "title",
+      "heading",
+      "badge"
+    ],
+    "forbiddenInProd": [
+      "data-testid",
+      "testIdProps",
+      "Caption-caption"
+    ]
   }
 }

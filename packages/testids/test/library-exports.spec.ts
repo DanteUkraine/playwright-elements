@@ -22,7 +22,9 @@ interface Artifact {
   readonly greet: (name: string) => string;
   readonly subtitle: string;
   readonly caption: string;
+  readonly title: string;
   readonly Badge: () => { props: Record<string, unknown> };
+  readonly Heading: () => { props: Record<string, unknown> };
 }
 
 /** The one module a library build emits into `outDir`. */
@@ -60,6 +62,13 @@ test('a library build publishes every export shape, and strips the stamp', async
     // { caption } from './config'`) are the shapes that used to disappear.
     expect(strict.subtitle).toBe('Ready too');
     expect(strict.caption).toBe('Caption');
+    // Form 4: the same module imports `title` as a stamp key and re-exports it
+    // from `./config`. The import leaves with the stamp, the clause survives, and
+    // the value is published - a name-based dangling net used to refuse the build.
+    expect(strict.title).toBe('Ready');
+    const heading = strict.Heading();
+    expect(heading.props.className).toBe('heading');
+    expect(Object.keys(heading.props)).not.toContain('data-testid');
     // The stamp around the published value is gone; the component is not.
     const rendered = strict.Badge();
     expect(rendered.props.className).toBe('badge');
@@ -71,6 +80,9 @@ test('a library build publishes every export shape, and strips the stamp', async
     expect(kept.caption).toBe('Caption');
     const stamped = kept.Badge();
     expect(stamped.props['data-testid']).toBe('Caption');
+    // The E2E lane keeps the stamp, and the published value with it.
+    expect(kept.title).toBe('Ready');
+    expect(kept.Heading().props['data-testid']).toBe('Ready');
   } finally {
     app.cleanup();
   }

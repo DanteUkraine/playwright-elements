@@ -119,6 +119,14 @@ const readModuleGraph = (dir: string): string[] => {
   return JSON.parse(readFileSync(file, 'utf8')) as string[];
 };
 
+/**
+ * The artifact without its HTML comments. A comment may name the attribute on
+ * purpose (`<!-- For test IDs, data-testid is assigned by JSX. -->`): that is a
+ * sentence, not an attribute, and the build must accept it. Everything else in
+ * the artifact still has to be free of the name.
+ */
+const withoutComments = (text: string): string => text.replace(/<!--[\s\S]*?-->/g, '');
+
 const assertLane = (
   lane: string,
   result: { status: number; output: string },
@@ -165,7 +173,7 @@ for (const { name, manifest } of fixtures) {
       assertLane('production', prod, manifest.expect.prod);
       assertLane('e2e', e2e, manifest.expect.e2e ?? { build: 'ok' });
 
-      const prodArtifact = prod.status === 0 ? distText(app.dir, 'prod') : '';
+      const prodArtifact = prod.status === 0 ? withoutComments(distText(app.dir, 'prod')) : '';
       expect(prodArtifact, 'production artifact must carry no test attribute name').not.toContain('data-testid');
       for (const marker of manifest.expect.forbiddenInProd ?? []) {
         expect(prodArtifact, `production artifact must not contain "${marker}"`).not.toContain(marker);

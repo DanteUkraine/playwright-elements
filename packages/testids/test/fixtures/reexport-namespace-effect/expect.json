@@ -1,0 +1,20 @@
+{
+  "title": "a namespace initialiser in a re-exporting module keeps running in both lanes",
+  "status": "fixed",
+  "reason": "`namespace Init { export const marker = document.title = ... }` runs when the module is imported; the module counted as declaration-only, so production showed Original where E2E showed Initialized",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "title": "Initialized"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    }
+  }
+}

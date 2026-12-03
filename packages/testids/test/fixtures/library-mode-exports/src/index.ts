@@ -16,4 +16,8 @@ export { subtitle };
 // Form 3: a value re-exported from another module.
 export { caption } from './config';
 
+// Form 4: a module that both imports the value (as a stamp key) and re-exports
+// it. The import leaves with the stamp; the clause must survive.
+export { Heading, title } from './published';
+
 export { Badge } from './badge';

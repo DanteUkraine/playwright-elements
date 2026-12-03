@@ -1,0 +1,19 @@
+{
+  "title": "a let key reassigned to the attribute name is refused",
+  "status": "fixed",
+  "reason": "`let key = 'data-safe'` was read as the final value, so the analysis cleared a key that was reassigned to `data-testid` before the element rendered",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    }
+  }
+}
