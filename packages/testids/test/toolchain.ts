@@ -82,18 +82,28 @@ export function prepareToolchain(): string {
     // npm resolves the nearest package.json: without this, the repo root is
     // treated as the parent project and the install walks the whole workspace.
     writeFileSync(join(staging, 'package.json'), JSON.stringify({ name: 'pe-testids-toolchain', private: true }));
-    const install = spawnSync(
-      'npm',
-      ['install', '--no-audit', '--no-fund', '--loglevel=error', '--prefix', staging, ...TOOLCHAIN_SPEC],
-      { cwd: staging, encoding: 'utf8', timeout: 300_000 },
-    );
+    // No `--prefix`: `cwd` already points npm at the staging manifest, and
+    // keeping the arguments free of paths means the shell branch below cannot
+    // mangle a temp directory whose name contains a space.
+    const install = spawnSync('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error', ...TOOLCHAIN_SPEC], {
+      cwd: staging,
+      encoding: 'utf8',
+      timeout: 300_000,
+      // Windows ships `npm` as `npm.cmd`, and a spawn without a shell goes
+      // straight to CreateProcess, which resolves no PATHEXT: the install died
+      // with ENOENT and empty output in every worker.
+      shell: process.platform === 'win32',
+      windowsHide: true,
+    });
     if (install.status !== 0) {
       rmSync(staging, { recursive: true, force: true });
+      const spawnError = install.error ? `\n  spawn error: ${install.error.message}` : '';
       throw new Error(
-        `[testids] fixture toolchain install failed (exit ${install.status ?? 'null'}):\n` +
+        `[testids] fixture toolchain install failed (exit ${install.status ?? 'null'}` +
+          `${install.signal ? `, signal ${install.signal}` : ''}):\n` +
           `  npm install ${TOOLCHAIN_SPEC.join(' ')}\n` +
           `  cwd: ${staging}\n` +
-          `${(install.stderr ?? '') + (install.stdout ?? '')}`,
+          `${(install.stderr ?? '') + (install.stdout ?? '')}${spawnError}`,
       );
     }
     try {
