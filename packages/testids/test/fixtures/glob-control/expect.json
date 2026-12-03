@@ -1,0 +1,11 @@
+{
+  "title": "a glob-reached module is stripped like any other: the build succeeds with no residue",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "main div": "card" },
+    "attributes": { "main div": "app-card" },
+    "forbiddenInProd": ["app-card", "testIdProps"]
+  }
+}

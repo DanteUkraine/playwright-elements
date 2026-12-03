@@ -6,13 +6,13 @@
     {
       "name": "vite adapter (strict)",
       "prefix": "packages/testids/lib/vite/",
-      "min": 65,
+      "min": 67,
       "target": 95
     },
     {
       "name": "cli (generate-registry)",
       "prefix": "packages/testids/lib/cli/",
-      "min": 84,
+      "min": 86,
       "target": 95
     },
     {
@@ -22,7 +22,7 @@
         "packages/testids/src/cli/",
         "packages/testids/src/vite/"
       ],
-      "min": 85,
+      "min": 98,
       "target": 95
     }
   ]

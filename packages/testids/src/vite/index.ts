@@ -28,12 +28,13 @@
  */
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { makeHelperResolver, unwrapped } from '../cli/resolve';
 import { GENERATOR_HEADER } from '../cli/model';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
+import { expandBuildTimeImports } from './expand';
 import { makePurityProver } from './purity';
 import { makeCanonical } from './symbols';
 
@@ -169,6 +170,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     ts: Ts,
     entries: readonly string[],
     options: import('typescript').CompilerOptions,
+    viteRoot: string,
   ): string[] => {
     const seen = new Set<string>();
     const queue = [...entries];
@@ -178,7 +180,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (seen.has(file) || !SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
       if (!existsSync(file)) continue;
       seen.add(file);
-      const pre = ts.preProcessFile(readFileSync(file, 'utf8'), true, true);
+      const text = readFileSync(file, 'utf8');
+      // Vite expands globs and static-prefix template imports into real modules
+      // before bundling, so the walk has to include what they denote: those
+      // files are in the bundle whether or not a specifier names them.
+      for (const expanded of expandBuildTimeImports(ts, file, text, viteRoot)) queue.push(expanded);
+      const pre = ts.preProcessFile(text, true, true);
       for (const imported of [...pre.importedFiles, ...pre.referencedFiles, ...pre.libReferenceDirectives]) {
         const specifier = (imported as { fileName?: string }).fileName;
         if (!specifier) continue;
@@ -224,7 +231,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     }
 
     const entries = collectEntries(resolvedConfig, viteRoot);
-    let files = collectClosure(ts, entries, compilerOptions);
+    let files = collectClosure(ts, entries, compilerOptions, viteRoot);
     if (files.length === 0) {
       // No entry found: fall back to the project's own sources, never to test
       // files, so a co-located test cannot block a production build.
@@ -821,13 +828,21 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       for (const id of this.getModuleIds()) {
         const file = resolve(id.split('?')[0]);
         if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
+        // Only the application's own modules are this plugin's responsibility: a
+        // dependency resolved outside the Vite root (a workspace link, a hoisted
+        // package) is bundled by design and is never rewritten.
+        const rel = relative(root, file);
+        if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
         if (!existsSync(file) || analyzedFiles.has(file)) continue;
-        orphans.add(relative(root, file).split('\\').join('/'));
+        orphans.add(rel.split('\\').join('/'));
       }
       if (orphans.size) {
         this.error(
-          `[playwright-elements/testids] UNANALYZED_MODULE: strict build found modules outside the analysed graph: ${[...orphans].sort().join(', ')}. ` +
-            'The import walk cannot see them, so they would ship unstripped; import them statically.',
+          `[playwright-elements/testids] UNANALYZED_MODULE: strict build bundled modules the analysis could not read: ${[...orphans].sort().join(', ')}. ` +
+            'The walk follows static imports, import.meta.glob and template or concatenated import() ' +
+            'with a static directory prefix. A specifier computed at runtime, or a file imported as raw ' +
+            'text (`as: \'raw\'` / `?raw`), ships verbatim and cannot be stripped - make the path static, ' +
+            'or import the module normally.',
         );
       }
     },

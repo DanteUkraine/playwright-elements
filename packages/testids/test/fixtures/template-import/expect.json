@@ -1,0 +1,12 @@
+{
+  "title": "a module reached through a template import is stripped like any other",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "main div": "card" },
+    "attributes": { "main div": "app-card" },
+    "forbiddenInProd": ["app-card", "testIdProps"],
+    "actions": [{ "click": "#load" }]
+  }
+}

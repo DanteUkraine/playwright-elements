@@ -222,8 +222,19 @@ export default defineConfig({
   omitted while `attribute` is configured (`UNSAFE_STAMP`), test ID used in
   business logic (`TESTID_IN_BUSINESS_CODE`), unproven side-effecting argument
   (`SIDE_EFFECT`), and a name that survives its own removal
-  (`DANGLING_REFERENCE`, a post-transform net). A module in the bundle that the
-  analysis never saw fails with `UNANALYZED_MODULE` instead of shipping.
+  (`DANGLING_REFERENCE`, a post-transform net).
+- The analysed set is the Vite module graph, not the tsconfig file list: the walk
+  starts at the real entries (rollup input, library entry, `index.html` scripts)
+  and additionally expands `import.meta.glob(...)` (string or array, `*`/`**`,
+  negation) and template or concatenated `import()` with a static directory
+  prefix — exactly the constructs Vite itself turns into modules. A file reached
+  through a glob is analysed and stripped like any statically imported one.
+- `UNANALYZED_MODULE` remains the hard stop for what genuinely cannot be read:
+  the bundle contains an application module (`root` only — a linked dependency is
+  never rewritten) that the analysis never saw, e.g. a specifier computed at
+  runtime, or a module imported as raw text (`as: 'raw'` / `?raw`) which ships
+  verbatim. There is no `allow` list in 1.1.0: make the path static or drop the
+  raw import.
 - A local `const` computed from the generated registry that only removed stamps
   read (`const key = keys.items.row('BTC', 42)`) is removed with them, so the
   registry module leaves the graph; a business read keeps it unchanged.
@@ -271,6 +282,7 @@ export default defineConfig({
 | `OUTPUT_LOCKED` (exit 3) | another run holds the lock | check the lock owner before removing a stale lock |
 | `TYPESCRIPT_MISSING` (exit 2) | compiler API unavailable | `npm i -D typescript` |
 | `RAW_ATTRIBUTE` / `UNSAFE_STAMP` / `SIDE_EFFECT` / `TESTID_IN_BUSINESS_CODE` / `DANGLING_REFERENCE` | strict build violations | use `testIdProps(defineTestId(...))`, keep IDs out of business logic, extract side-effecting calls |
+| `UNANALYZED_MODULE` | the bundle carries an application module the analysis could not read (runtime-computed specifier, raw-text import) | make the import path static, or stop importing the module as raw text |
 | `DECLARATION_PATH` / `DECLARATION_GRAMMAR` / `DECLARATION_TYPE` / `UNKNOWN_OPTION` / `DUPLICATE_OPTION` | declaration grammar violation | use literal options only |
 
 ## 7. CI integration (recommended)

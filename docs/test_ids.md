@@ -243,7 +243,10 @@ const locationId = defineTestId('weather.locationName');
   `@playwright-elements/testids/vite` to your Vite config to remove the test-ID
   code itself (declarations, stamps, unused imports) from the bundle — not just
   the DOM attribute — while `PE_TESTIDS=on` still keeps attributes for a
-  production E2E lane. Unsafe leftovers (raw `data-testid`, test IDs in business
+  production E2E lane. The analysed set is the Vite module graph: modules reached
+  through `import.meta.glob` or a template import with a static prefix are
+  covered too; only a runtime-computed specifier or a raw-text import is refused
+  (`UNANALYZED_MODULE`), because nothing in it can be stripped. Unsafe leftovers (raw `data-testid`, test IDs in business
   logic, side-effect expressions) fail the strict build with coordinates. A
   stamp argument is removed with the stamp, so it must be a literal, a read, a
   plain value, or a call to the package's own pure builders; a getter read, an
