@@ -523,6 +523,14 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                     errors.push({ file, pos: attr.getStart(source), message: 'UNSAFE_STAMP: testIdValue takes exactly one argument' });
                     continue;
                   }
+                  // The binding deletes its argument exactly like the spread form,
+                  // so it owes the same proof: `data-testid={testIdValue(bump())}`
+                  // must not lose the call silently.
+                  const verdict = proveStampArgument(expr.arguments[0]);
+                  if (!verdict.ok) {
+                    errors.push({ file, pos: verdict.node.getStart(source), message: `SIDE_EFFECT: ${verdict.reason}` });
+                    continue;
+                  }
                   consumed(file).push([expr.arguments[0].getStart(source), expr.arguments[0].getEnd()]);
                   edits(file).push({ start: attr.getStart(source), end: attr.getEnd() });
                   continue;

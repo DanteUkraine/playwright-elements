@@ -1,8 +1,6 @@
 {
   "title": "a bound stamp proves its argument like the spread form does",
-  "status": "known-defect",
-  "defect": "data-testid={testIdValue(bump())} is deleted without a purity proof",
-  "reason": "the binding form marks the argument consumed but never calls the purity prover",
+  "status": "fixed",
   "expect": {
     "prod": {
       "build": "error",
