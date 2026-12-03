@@ -71,3 +71,67 @@ export const retryId = defineTestId('weather.retry', { type: 'factory' })
     expect(entries.filter((e: { status: string }) => e.status === 'unresolved').map((e: { reason: string }) => e.reason)).toContain('Registry path is not present in the generated registry');
   });
 });
+
+/**
+ * The reasons behind `unresolved` are the whole value of the command: a
+ * developer runs `discover` to learn why an element is not attributed, so each
+ * way a stamp can fail to resolve is pinned here with its message - and an
+ * inline declaration that *is* in the registry resolves like any other path.
+ */
+test.describe('generate-registry: discover - why an element is unresolved', () => {
+  test('every shape the resolver cannot attribute says which shape it was', () => {
+    const f = fixture({
+      'src/testIds/declarations.ts': `import { defineTestId } from '@playwright-elements/testids'
+export const heroId = defineTestId('weather.hero', { type: 'factory' })
+export const locationId = defineTestId('weather.locationName')
+`,
+      'src/testIds/barrel.ts': `export { heroId } from './declarations'
+`,
+      'src/App.tsx': `import { ids } from './testIds/registry.generated'
+import { heroId } from './testIds/barrel'
+import { testIdProps, defineTestId } from '@playwright-elements/testids'
+declare const dynamic: string
+export const A = () => <h1 {...testIdProps(heroId('w1'))} />
+export const B = () => <h2 data-testid={dynamic} />
+export const C = () => <h3 {...testIdProps()} />
+export const D = () => <h4 {...testIdProps(defineTestId('weather.city'))} />
+export const E = () => <h5 {...testIdProps(ids.weather.locationName('k'))} />
+`,
+    });
+    expect(f.run('generate').status).toBe(0);
+    const result = f.run('discover');
+    expect(result.status).toBe(0);
+    const { entries } = JSON.parse(result.stdout) as {
+      entries: { element: string; status: string; reason?: string; path?: string[]; key?: string }[];
+    };
+    const byElement = new Map(entries.map((entry) => [entry.element, entry]));
+
+    // A declaration reached through a barrel still resolves to its own path.
+    expect(byElement.get('h1')).toMatchObject({ status: 'registered', path: ['weather', 'hero'], key: "'w1'" });
+    expect(byElement.get('h2')?.reason).toBe('Computed raw test ID attribute');
+    expect(byElement.get('h3')?.reason).toBe('testIdProps without an ID argument');
+    // The plain inline declaration form is a resolved path, not an unreadable one.
+    expect(byElement.get('h4')).toMatchObject({ status: 'registered', path: ['weather', 'city'] });
+    expect(byElement.get('h5')?.reason).toBe('Builder call does not match the registry entry type');
+  });
+
+  test('a stamp written for another attribute is unresolved under the configured one', () => {
+    const f = fixture({
+      'src/testIds/declarations.ts': `import { defineTestId } from '@playwright-elements/testids'
+export const locationId = defineTestId('weather.locationName')
+`,
+      'src/App.tsx': `import { ids } from './testIds/registry.generated'
+import { testIdProps } from '@playwright-elements/testids'
+export const A = () => <h1 {...testIdProps(ids.weather.locationName, 'data-testid')} />
+export const B = () => <h2 {...testIdProps(ids.weather.locationName, 'data-pw')} />
+`,
+    });
+    expect(f.run('generate', '--attribute', 'data-pw').status).toBe(0);
+    const result = f.run('discover', '--attribute', 'data-pw');
+    expect(result.status).toBe(0);
+    const { entries } = JSON.parse(result.stdout) as { entries: { element: string; status: string; reason?: string }[] };
+    const byElement = new Map(entries.map((entry) => [entry.element, entry]));
+    expect(byElement.get('h1')?.reason).toBe('The stamp does not use the configured test ID attribute');
+    expect(byElement.get('h2')?.status).toBe('registered');
+  });
+});

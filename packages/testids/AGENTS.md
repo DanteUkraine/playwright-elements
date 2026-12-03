@@ -157,8 +157,14 @@ npx generate-registry --version           # prints package version
 - `discover`: JSX inventory with statuses `registered` (statically bound to a
   registry entry) | `candidate` (raw `data-testid` literal, literal `sid(...)`)
   | `missing` (interactive element/component without a recognized stamp) |
-  `unresolved` (computed/unknown). Depth-limited tracing; `.map()`/React `key`
-  never define an ID. No mass codemod in this version.
+  `unresolved` (computed/unknown). Both inline forms resolve to a path -
+  `defineTestId('a.b')` used as the ID and `defineTestId('a.b')(key)` - and so
+  does a declaration reached through a barrel re-export. `unresolved` always
+  carries the reason that names the shape: a computed raw attribute, a stamp for
+  another attribute, `testIdProps()` without an ID, a registry path that is not
+  in the generated module, or a builder call that does not match the entry type.
+  Depth-limited tracing; `.map()`/React `key` never define an ID. No mass codemod
+  in this version.
 - Safe write: output must stay inside the project root, never a symlink or
   hardlink to an input (`UNSAFE_OUTPUT`/`PATH_OUTSIDE_ROOT`), existing files
   need the generator ownership header (`UNOWNED_OUTPUT`), exclusive `.lock`

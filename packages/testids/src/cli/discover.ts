@@ -213,7 +213,14 @@ export function discover(
           // inline defineTestId('path', ...) optionally called with a key
           const inner = ts.isCallExpression(arg) ? arg : undefined;
           const rawCallee: Expression = inner ? inner.expression : arg;
-          const defineCall = ts.isCallExpression(rawCallee) ? rawCallee : undefined;
+          // `defineTestId('a.b')` used as the ID itself, or `defineTestId('a.b')(key)`:
+          // the first form is the plain static stamp, and reading only the second
+          // reported every inline static declaration as an unreadable path.
+          const defineCall = ts.isCallExpression(rawCallee)
+            ? rawCallee
+            : inner && resolveHelper(rawCallee) === 'defineTestId'
+              ? inner
+              : undefined;
           const callee = defineCall ? unwrapped(defineCall.expression) : rawCallee;
           if (resolveHelper(callee) === 'defineTestId') {
             const pathArg = defineCall?.arguments[0];
