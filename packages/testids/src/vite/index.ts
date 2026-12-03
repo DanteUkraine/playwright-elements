@@ -37,7 +37,7 @@ import { loadTypescript, type Ts } from '../cli/tsload';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
 import { testIdPathToValue } from '../builder';
-import { makePurityProver } from './purity';
+import { makePurityProver, returnedExpressions } from './purity';
 import { makeCanonical } from './symbols';
 
 /** Options for {@link testIdsPlugin}. */
@@ -237,6 +237,63 @@ export const sanitizeInlineMaps = (code: string): string =>
       return `sourceMappingURL=data:application/json;${charset ?? ''}base64,${encoded}`;
     },
   );
+
+/**
+ * The attribute written in HTML, with the offset of its name.
+ *
+ * HTML attribute names are ASCII case-insensitive, and a comment or element text
+ * can spell the name without carrying an attribute. A substring search gets both
+ * wrong: it misses `DATA-TESTID` in the entry (Chromium still reports
+ * `data-testid`) and it refuses `<!-- For test IDs, data-testid is assigned by
+ * JSX. -->`, a comment with no attribute in it. The scan walks tags, skips
+ * comments, declarations and text, and compares names case-insensitively.
+ */
+const findHtmlAttribute = (html: string, name: string): { index: number; spelling: string } | undefined => {
+  const wanted = name.toLowerCase();
+  let cursor = 0;
+  while (cursor < html.length) {
+    const open = html.indexOf('<', cursor);
+    if (open === -1) return undefined;
+    if (html.startsWith('<!--', open)) {
+      const end = html.indexOf('-->', open + 4);
+      if (end === -1) return undefined;
+      cursor = end + 3;
+      continue;
+    }
+    if (html.startsWith('<!', open) || html.startsWith('<?', open) || html.startsWith('</', open)) {
+      const end = html.indexOf('>', open);
+      if (end === -1) return undefined;
+      cursor = end + 1;
+      continue;
+    }
+    // Read the start tag, honouring quoted values so a `>` inside one does not
+    // truncate it.
+    let index = open + 1;
+    let quote: string | undefined;
+    while (index < html.length) {
+      const char = html[index];
+      if (quote) {
+        if (char === quote) quote = undefined;
+      } else if (char === '"' || char === "'") {
+        quote = char;
+      } else if (char === '>') {
+        break;
+      }
+      index++;
+    }
+    const tag = html.slice(open + 1, index);
+    for (const match of tag.matchAll(/([^\s"'=<>/]+)(?=\s*=|\s|\/?$|\/?>)/g)) {
+      // The first token is the tag name: `<data-testid>` is an element, not an
+      // attribute.
+      if (match.index === 0) continue;
+      if (match[1].toLowerCase() === wanted) {
+        return { index: open + 1 + match.index, spelling: match[1] };
+      }
+    }
+    cursor = index + 1;
+  }
+  return undefined;
+};
 
 export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePlugin => {
   const attribute = options.attribute ?? 'data-testid';
@@ -451,6 +508,56 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     };
 
     /**
+     * Book a declarator for removal. Both passes that can empty a statement -
+     * the `defineTestId` declarations and the stamp-only consts - write here,
+     * because the edit is a property of the comma-separated list, not of one
+     * declarator: `const first = retryId('first'), second = retryId('second')`
+     * lost both and shipped `const` glued to the next statement when each pass
+     * removed its own half and neither saw an empty list.
+     */
+    const pendingDeclarator = (
+      file: string,
+      statement: import('typescript').VariableStatement,
+      declaration: import('typescript').VariableDeclaration,
+    ): void => {
+      // The range is booked now, even though the edit waits for the list: a later
+      // sweep classifies the reads inside this declarator as consumed, and the
+      // registry it fed is only removed on the next sweep.
+      const source = declaration.getSourceFile();
+      removedRanges(file).push([declaration.getStart(source), declaration.getEnd()]);
+      consumed(file).push([declaration.getStart(source), declaration.getEnd()]);
+      let pending = declaratorsToRemove.get(file);
+      if (!pending) declaratorsToRemove.set(file, (pending = new Map()));
+      let set = pending.get(statement);
+      if (!set) pending.set(statement, (set = new Set()));
+      set.add(declaration);
+    };
+
+    /** One statement, one decision: the survivors keep a valid list, or the statement goes. */
+    const applyDeclaratorRemovals = (): void => {
+      for (const [file, statements] of declaratorsToRemove) {
+        const source = sources.get(file);
+        if (!source) continue;
+        for (const [statement, removedDeclarators] of statements) {
+          const declarations = [...statement.declarationList.declarations];
+          if (removedDeclarators.size === declarations.length) {
+            const start = statement.getStart(source);
+            const end = statement.getEnd();
+            removedRanges(file).push([start, end]);
+            consumed(file).push([start, end]);
+            edits(file).push({ start, end });
+            continue;
+          }
+          for (const declaration of declarations) {
+            if (!removedDeclarators.has(declaration)) continue;
+            const [start, end] = listElementRange(source, declarations, declarations.indexOf(declaration));
+            edits(file).push({ start, end });
+          }
+        }
+      }
+    };
+
+    /**
      * True when an identifier ultimately resolves (alias hops + local const
      * chains, depth-capped) to a declaration inside a generated registry module
      * (recognized by the generator ownership header) — e.g. `ids` imported from
@@ -507,7 +614,79 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       isGeneratedRegistryRoot,
       // Declared below: the thunk keeps the reference lazy instead of hitting TDZ.
       isRegistryChain: (expression) => chainRootsAtHandwrittenRegistry(expression),
+      propValues: (identifier, memberName) => propValues(identifier, memberName),
     });
+
+    /**
+     * What the program passes for a prop.
+     *
+     * `retryId(row.id)` in a child reads whatever the parent passed as `row`, so a
+     * getter on an object built in the parent reaches the child's stamp through
+     * props: the effect ran in the E2E lane and vanished from production. The
+     * analysis knows the call sites - a component is rendered by JSX somewhere in
+     * the graph - so the attribute named like the parameter (or a spread that may
+     * carry it) is the value the read really sees.
+     */
+    const propCache = new Map<import('typescript').Symbol, Map<string, import('typescript').Expression[]>>();
+    const propValues = (
+      identifier: import('typescript').Identifier,
+      memberName: string | undefined,
+    ): import('typescript').Expression[] => {
+      const symbol = canonical(checker.getSymbolAtLocation(identifier));
+      const declaration = symbol?.valueDeclaration;
+      if (!declaration) return [];
+      let parameter: import('typescript').ParameterDeclaration | undefined;
+      let propName: string | undefined;
+      if (ts.isParameter(declaration)) {
+        parameter = declaration;
+        // A plain `props` parameter reads `props.row`: the member names the prop.
+        propName = ts.isIdentifier(declaration.name) ? memberName ?? declaration.name.text : undefined;
+      } else if (ts.isBindingElement(declaration)) {
+        // `function Child({ row })` names the prop at the binding.
+        propName = declaration.propertyName?.getText() ?? declaration.name.getText();
+        const owner = declaration.parent.parent;
+        if (ts.isParameter(owner)) parameter = owner;
+      }
+      if (!parameter || !propName) return [];
+      const ownerFunction = parameter.parent;
+      const ownerName = (ownerFunction as { name?: import('typescript').Node }).name;
+      const ownerSymbol =
+        ownerName && ts.isIdentifier(ownerName) ? canonical(checker.getSymbolAtLocation(ownerName)) : undefined;
+      if (!ownerSymbol) return [];
+      // Every property read in the project asks this question, so the call-site
+      // scan is answered once per component and prop name.
+      let byProp = propCache.get(ownerSymbol);
+      if (!byProp) propCache.set(ownerSymbol, (byProp = new Map()));
+      const cached = byProp.get(propName);
+      if (cached) return cached;
+      const values: import('typescript').Expression[] = [];
+      for (const [, source] of sources) {
+        const visit = (node: import('typescript').Node): void => {
+          if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+            const tag = node.tagName;
+            if (ts.isIdentifier(tag) && canonical(checker.getSymbolAtLocation(tag)) === ownerSymbol) {
+              for (const attribute of node.attributes.properties) {
+                if (ts.isJsxSpreadAttribute(attribute)) {
+                  // A spread may carry the prop, and an unreadable one carries
+                  // anything: the object is inspected member by member.
+                  values.push(attribute.expression);
+                  continue;
+                }
+                if (!ts.isJsxAttribute(attribute) || attribute.name.getText(source) !== propName) continue;
+                const initializer = attribute.initializer;
+                if (initializer && ts.isJsxExpression(initializer) && initializer.expression) {
+                  values.push(initializer.expression);
+                }
+              }
+            }
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(source);
+      }
+      byProp.set(propName, values);
+      return values;
+    };
 
     /**
      * A registry leaf: plain data, or a pure value builder whose own arguments
@@ -823,9 +1002,22 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           });
           return found;
         };
-        // A class is definition-time code: the heritage expression is evaluated and
-        // static fields/blocks run, while instance fields wait for construction.
+        const modifiersOf = (node: import('typescript').Node): readonly import('typescript').ModifierLike[] =>
+          ts.canHaveModifiers(node) ? (ts.getModifiers(node) ?? []) : [];
+        const isAmbient = (node: import('typescript').Node): boolean =>
+          modifiersOf(node).some((modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword);
+        // A decorator is not a modifier in the modern API: `@seal class X` runs
+        // `seal` when the class is defined.
+        const isDecorated = (node: import('typescript').Node): boolean =>
+          ts.canHaveDecorators(node) && (ts.getDecorators(node)?.length ?? 0) > 0;
+        /**
+         * A class is definition-time code: the heritage expression is evaluated,
+         * a computed member name is computed for instance members too, static
+         * fields and blocks run, and a decorator runs when the class is defined.
+         * Only instance field values wait for construction.
+         */
         const classIsInert = (node: import('typescript').ClassDeclaration): boolean => {
+          if (isDecorated(node)) return false;
           for (const clause of node.heritageClauses ?? []) {
             for (const type of clause.types) {
               if (runsCode(type.expression)) return false;
@@ -833,57 +1025,87 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           }
           return node.members.every((member) => {
             if (ts.isSemicolonClassElement(member)) return true;
+            if (isDecorated(member)) return false;
+            // `class Init { [(document.title = 'x', 'key')]() {} }` initialises the
+            // page when the class is defined, not when an instance is built.
+            const name = (member as { name?: import('typescript').PropertyName }).name;
+            if (name && ts.isComputedPropertyName(name) && runsCode(name.expression)) return false;
             if (ts.isClassStaticBlockDeclaration(member)) return !runsCode(member);
-            const isStatic = (ts.canHaveModifiers(member) ? (ts.getModifiers(member) ?? []) : []).some(
-              (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
-            );
+            const isStatic = modifiersOf(member).some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword);
             if (!isStatic) return true;
             const initializer = (member as { initializer?: import('typescript').Expression }).initializer;
             return !initializer || !runsCode(initializer);
           });
         };
-        for (const statement of parsed.statements) {
-          if (ts.isImportDeclaration(statement)) {
-            const clause = statement.importClause;
-            if (!clause) return false;
-            if (clause.isTypeOnly) continue;
-            const specifier = statement.moduleSpecifier;
-            if (!ts.isStringLiteralLike(specifier)) return false;
-            if (!isEffectFreeModule(specifier.text, file, visiting)) return false;
-            continue;
-          }
-          if (ts.isExportDeclaration(statement)) {
-            if (statement.isTypeOnly) continue;
-            const specifier = statement.moduleSpecifier;
-            if (!specifier) continue;
-            if (!ts.isStringLiteralLike(specifier)) return false;
-            if (!isEffectFreeModule(specifier.text, file, visiting)) return false;
-            continue;
-          }
-          if (ts.isExportAssignment(statement)) {
-            if (runsCode(statement.expression)) return false;
-            continue;
-          }
-          if (ts.isVariableStatement(statement)) {
-            for (const declaration of statement.declarationList.declarations) {
-              if (declaration.initializer && runsCode(declaration.initializer)) return false;
+        /**
+         * The statements that run when the module (or a namespace body) evaluates.
+         * A namespace is an IIFE: its exported consts are assigned when it runs,
+         * so a `namespace Init { export const marker = document.title = 'x' }`
+         * initialises the page on import and is not a declaration only.
+         */
+        const statementsAreInert = (statements: readonly import('typescript').Node[]): boolean => {
+          for (const statement of statements) {
+            if (ts.isImportDeclaration(statement)) {
+              const clause = statement.importClause;
+              if (!clause) return false;
+              if (clause.isTypeOnly) continue;
+              const specifier = statement.moduleSpecifier;
+              if (!ts.isStringLiteralLike(specifier)) return false;
+              if (!isEffectFreeModule(specifier.text, file, visiting)) return false;
+              continue;
             }
-            continue;
+            if (ts.isImportEqualsDeclaration(statement)) {
+              if (statement.isTypeOnly) continue;
+              return false;
+            }
+            if (ts.isExportDeclaration(statement)) {
+              if (statement.isTypeOnly) continue;
+              const specifier = statement.moduleSpecifier;
+              if (!specifier) continue;
+              if (!ts.isStringLiteralLike(specifier)) return false;
+              if (!isEffectFreeModule(specifier.text, file, visiting)) return false;
+              continue;
+            }
+            if (ts.isExportAssignment(statement)) {
+              if (runsCode(statement.expression)) return false;
+              continue;
+            }
+            if (ts.isVariableStatement(statement)) {
+              for (const declaration of statement.declarationList.declarations) {
+                if (declaration.initializer && runsCode(declaration.initializer)) return false;
+              }
+              continue;
+            }
+            if (ts.isFunctionDeclaration(statement) || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) {
+              continue;
+            }
+            if (ts.isModuleDeclaration(statement)) {
+              if (isAmbient(statement)) continue;
+              if (!statement.body || !ts.isModuleBlock(statement.body)) return false;
+              if (!statementsAreInert(statement.body.statements)) return false;
+              continue;
+            }
+            // An enum object is built at evaluation: `enum E { A = init() }` runs
+            // `init` on import.
+            if (ts.isEnumDeclaration(statement)) {
+              for (const member of statement.members) {
+                if (member.initializer && runsCode(member.initializer)) return false;
+              }
+              continue;
+            }
+            if (ts.isClassDeclaration(statement)) {
+              if (!classIsInert(statement)) return false;
+              continue;
+            }
+            if (ts.isEmptyStatement(statement)) continue;
+            // An expression statement, a top-level `if`/`for`/`while`/`try`/`switch`,
+            // a labelled block: any of them can run code, and `if (cond) { document
+            // .title = 'x' }` is exactly the initialisation a consumer writes.
+            return false;
           }
-          if (ts.isFunctionDeclaration(statement) || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) || ts.isEnumDeclaration(statement) || ts.isModuleDeclaration(statement)) {
-            continue;
-          }
-          if (ts.isClassDeclaration(statement)) {
-            if (!classIsInert(statement)) return false;
-            continue;
-          }
-          if (ts.isEmptyStatement(statement)) continue;
-          // An expression statement, a top-level `if`/`for`/`while`/`try`/`switch`,
-          // a labelled block: any of them can run code, and `if (cond) { document
-          // .title = 'x' }` is exactly the initialisation a consumer writes.
-          return false;
-        }
-        return true;
+          return true;
+        };
+        return statementsAreInert(parsed.statements);
       } finally {
         visiting.delete(file);
       }
@@ -911,7 +1133,13 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return verdict;
     };
 
-    /** Statically known property name of an object member, if the code fixes it. */
+    /**
+     * The key of a member, when the code fixes it.
+     *
+     * Only a `const` decides: `let key = 'data-safe'` says what the value was, not
+     * what it is when the element renders, and a later assignment can make it the
+     * policed attribute. An unresolved key is treated as genuinely unknown.
+     */
     const staticKeyName = (name: import('typescript').PropertyName): string | undefined => {
       if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
         return name.text;
@@ -921,7 +1149,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value)) return value.text;
       if (ts.isIdentifier(value)) {
         const declaration = canonical(checker.getSymbolAtLocation(value))?.valueDeclaration;
-        if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
+        if (
+          declaration &&
+          ts.isVariableDeclaration(declaration) &&
+          declaration.initializer &&
+          (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+        ) {
           const initializer = unwrapped(ts, declaration.initializer);
           if (ts.isStringLiteralLike(initializer) || ts.isNoSubstitutionTemplateLiteral(initializer)) {
             return initializer.text;
@@ -929,6 +1162,73 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         }
       }
       return undefined;
+    };
+
+    /**
+     * The object literals a spread value can hold.
+     *
+     * `{...attrs}` names a local object, `{...attrs()}` returns one, and a nested
+     * spread carries another: all of them are literals in everything but name, so
+     * their members are read where they are written. A value the build cannot
+     * follow (a parameter, an import, a call into another module) yields nothing
+     * here and stays a data read - the artifact scan is what covers it.
+     */
+    const spreadLiterals = (
+      expression: import('typescript').Expression,
+      depth = 0,
+    ): import('typescript').ObjectLiteralExpression[] => {
+      if (depth > 6) return [];
+      const node = unwrapped(ts, expression);
+      if (ts.isObjectLiteralExpression(node)) return [node];
+      if (ts.isIdentifier(node)) {
+        const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+        // Only a const: a `let` may be reassigned before the element renders.
+        if (
+          declaration &&
+          ts.isVariableDeclaration(declaration) &&
+          declaration.initializer &&
+          (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+        ) {
+          return spreadLiterals(declaration.initializer, depth + 1);
+        }
+        return [];
+      }
+      if (ts.isCallExpression(node)) {
+        const declaration = canonical(checker.getSymbolAtLocation(node.expression))?.valueDeclaration;
+        const body = declaration && ts.isFunctionDeclaration(declaration)
+          ? declaration
+          : declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
+            ? unwrapped(ts, declaration.initializer)
+            : undefined;
+        if (body && ts.isFunctionLike(body)) {
+          return returnedExpressions(ts, body).flatMap((returned) => spreadLiterals(returned, depth + 1));
+        }
+      }
+      return [];
+    };
+
+    /**
+     * Members of a spread value that name the policed attribute. Resolves an object
+     * literal, a nested spread, a const-bound local object and a local helper that
+     * returns one; a value it cannot read (an import, a parameter) is left to the
+     * artifact scan.
+     */
+    const rawAttributeSites = (
+      expression: import('typescript').Expression,
+      depth = 0,
+    ): import('typescript').Node[] => {
+      if (depth > 6) return [];
+      const hits: import('typescript').Node[] = [];
+      for (const literal of spreadLiterals(expression, depth)) {
+        for (const property of literal.properties) {
+          if (ts.isSpreadAssignment(property)) {
+            hits.push(...rawAttributeSites(property.expression, depth + 1));
+            continue;
+          }
+          if (ts.isPropertyAssignment(property) && staticKeyName(property.name) === attribute) hits.push(property);
+        }
+      }
+      return hits;
     };
 
     /**
@@ -945,9 +1245,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       depth = 0,
     ): import('typescript').Node | undefined => {
       if (depth > 6) return undefined;
-      const node = unwrapped(ts, expression);
-      if (ts.isObjectLiteralExpression(node)) {
-        for (const property of node.properties) {
+      for (const literal of spreadLiterals(expression, depth)) {
+        for (const property of literal.properties) {
           if (ts.isSpreadAssignment(property)) {
             const nested = unreadableAttributeKey(property.expression, depth + 1);
             if (nested) return nested;
@@ -956,57 +1255,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           if (!ts.isPropertyAssignment(property)) continue;
           if (staticKeyName(property.name) === undefined) return property.name;
         }
-        return undefined;
-      }
-      if (ts.isIdentifier(node)) {
-        const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
-        if (
-          declaration &&
-          ts.isVariableDeclaration(declaration) &&
-          declaration.initializer &&
-          (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
-        ) {
-          return unreadableAttributeKey(declaration.initializer, depth + 1);
-        }
       }
       return undefined;
-    };
-
-    /**
-     * Members of a spread value that name the policed attribute. Resolves an object
-     * literal, a nested spread and a const-bound local object; a value it cannot
-     * read (an import, a parameter) is left to the artifact scan.
-     */
-    const rawAttributeSites = (
-      expression: import('typescript').Expression,
-      depth = 0,
-    ): import('typescript').Node[] => {
-      if (depth > 6) return [];
-      const node = unwrapped(ts, expression);
-      if (ts.isObjectLiteralExpression(node)) {
-        const hits: import('typescript').Node[] = [];
-        for (const property of node.properties) {
-          if (ts.isSpreadAssignment(property)) {
-            hits.push(...rawAttributeSites(property.expression, depth + 1));
-            continue;
-          }
-          if (ts.isPropertyAssignment(property) && staticKeyName(property.name) === attribute) hits.push(property);
-        }
-        return hits;
-      }
-      if (ts.isIdentifier(node)) {
-        const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
-        // Only a const: a `let` may be reassigned before the element renders.
-        if (
-          declaration &&
-          ts.isVariableDeclaration(declaration) &&
-          declaration.initializer &&
-          (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
-        ) {
-          return rawAttributeSites(declaration.initializer, depth + 1);
-        }
-      }
-      return [];
     };
 
     /** `export const x` - a declaration with the export modifier. */
@@ -1233,15 +1483,11 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                   const statement = node.parent.parent;
                   if (ts.isVariableStatement(statement)) {
                     // Declarators are one comma-separated list, so the edit depends
-                    // on what else leaves: two stamp-only `defineTestId` calls in one
+                    // on what else leaves: two stamp-only declarations in one
                     // statement used to be removed one by one and left `const` glued
                     // to the next statement. Decisions are collected per statement
-                    // and applied once the pass has seen all of them.
-                    let pending = declaratorsToRemove.get(file);
-                    if (!pending) declaratorsToRemove.set(file, (pending = new Map()));
-                    let set = pending.get(statement);
-                    if (!set) pending.set(statement, (set = new Set()));
-                    set.add(node as import('typescript').VariableDeclaration);
+                    // and applied once every pass has seen all of them.
+                    pendingDeclarator(file, statement, node as import('typescript').VariableDeclaration);
                   } else {
                     removedRanges(file).push([node.getStart(source), node.getEnd()]);
                     consumed(file).push([node.getStart(source), Math.min(node.getEnd() + 1, source.text.length)]);
@@ -1257,29 +1503,9 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       visit(source);
     }
     // One statement, one decision: either every declarator leaves and the
-    // statement goes with them, or the survivors keep a valid list.
-    for (const [file, statements] of declaratorsToRemove) {
-      const source = sources.get(file);
-      if (!source) continue;
-      for (const [statement, removedDeclarators] of statements) {
-        const declarations = [...statement.declarationList.declarations];
-        if (removedDeclarators.size === declarations.length) {
-          const start = statement.getStart(source);
-          const end = statement.getEnd();
-          removedRanges(file).push([start, end]);
-          consumed(file).push([start, end]);
-          edits(file).push({ start, end });
-          continue;
-        }
-        for (const declaration of declarations) {
-          if (!removedDeclarators.has(declaration)) continue;
-          removedRanges(file).push([declaration.getStart(source), declaration.getEnd()]);
-          consumed(file).push([declaration.getStart(source), declaration.getEnd()]);
-          const [start, end] = listElementRange(source, declarations, declarations.indexOf(declaration));
-          edits(file).push({ start, end });
-        }
-      }
-    }
+    // statement goes with them, or the survivors keep a valid list. Applied after
+    // both passes: a statement can lose one declarator to the `defineTestId` pass
+    // and another to the stamp-only pass.
 
     /** A write anywhere inside an expression: the effect that cannot survive. */
     const writesInside = (node: import('typescript').Node): boolean => {
@@ -1399,16 +1625,10 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           removedSymbols.add(symbol);
           recordRemovedName(file, node.name.text);
           const statement = node.parent.parent;
-          if (ts.isVariableStatement(statement) && statement.declarationList.declarations.length === 1) {
-            removedRanges(file).push([statement.getStart(source), statement.getEnd()]);
-            consumed(file).push([statement.getStart(source), statement.getEnd()]);
-            edits(file).push({ start: statement.getStart(source), end: statement.getEnd() });
-          } else if (ts.isVariableStatement(statement)) {
-            const declarations = [...statement.declarationList.declarations];
-            removedRanges(file).push([node.getStart(source), node.getEnd()]);
-            consumed(file).push([node.getStart(source), node.getEnd()]);
-            const [start, end] = listElementRange(source, declarations, declarations.indexOf(node));
-            edits(file).push({ start, end });
+          if (ts.isVariableStatement(statement)) {
+            // The list decides, not this declarator: it may be the last survivor
+            // of a statement another pass already emptied.
+            pendingDeclarator(file, statement, node);
           }
           changed = true;
         };
@@ -1419,6 +1639,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     while (removeStampOnlyConsts()) {
       // one removal per sweep keeps the recorded ranges valid
     }
+    applyDeclaratorRemovals();
 
     // Pass C: drop import/export specifiers that are dead (aliased to a removed
     // declaration) or left without references, then empty clauses.
@@ -1598,8 +1819,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       const asset =
         typeof raw === 'string' ? raw : raw instanceof Uint8Array ? new TextDecoder().decode(raw) : undefined;
       if (asset !== undefined && !/\.(?:js|mjs|cjs|css)$/.test(fileName)) {
-        const spelled = new RegExp(`(?:^|[\\s"'])${attribute}(?:[=\\s"'>])`);
-        if (spelled.test(asset)) {
+        // HTML is read as HTML - names are case-insensitive and a comment is not
+        // an attribute; any other text asset only has to spell the name.
+        const spelled = /\.html?$/i.test(fileName)
+          ? findHtmlAttribute(asset, attribute) !== undefined
+          : new RegExp(`(?:^|[\\s"'])${attribute}(?:[=\\s"'>])`, 'i').test(asset);
+        if (spelled) {
           hits.push(
             `  RETAINED_ATTRIBUTE: "${attribute}" reaches ${fileName}; an HTML entry or an emitted asset carries the attribute name, and a strict build serves no test attributes`,
           );
@@ -1661,15 +1886,13 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
      */
     transformIndexHtml(html: string) {
       if (!strict || !verifyArtifacts) return html;
-      const spelled = new RegExp(`(?:^|[\\s\"'<])${attribute}(?=[\\s=/>])`);
-      const match = spelled.exec(html);
-      if (!match) return html;
-      const index = match.index + match[0].length - attribute.length;
-      const before = html.slice(0, index);
+      const found = findHtmlAttribute(html, attribute);
+      if (!found) return html;
+      const before = html.slice(0, found.index);
       const line = before.split('\n').length;
-      const column = index - before.lastIndexOf('\n');
+      const column = found.index - before.lastIndexOf('\n');
       const error = new Error(
-        `[playwright-elements/testids] strict build failed:\n  index.html:${line}:${column} RETAINED_ATTRIBUTE: "${attribute}" is written in the HTML entry, and a strict build serves no test attributes; remove it there, or set it from a stamp that the build strips`,
+        `[playwright-elements/testids] strict build failed:\n  index.html:${line}:${column} RETAINED_ATTRIBUTE: "${found.spelling}" is written in the HTML entry, and a strict build serves no test attributes; remove it there, or set it from a stamp that the build strips`,
       );
       (error as { __testidsStrict?: boolean }).__testidsStrict = true;
       throw error;

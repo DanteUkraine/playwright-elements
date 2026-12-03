@@ -30,6 +30,16 @@ export interface PurityContext {
   readonly isGeneratedRegistryRoot: (expression: Expression) => boolean;
   /** A chain rooted at a hand-written `sid`/`factory` registry, if the caller can tell. */
   readonly isRegistryChain?: (expression: Expression) => boolean;
+  /**
+   * The values the program passes for a prop: every JSX call site the analysis
+   * can see, as the attribute with that name (or the spread that may carry it).
+   * A component reads whatever its parent passed, so a getter built in the parent
+   * reaches the child's stamp through props.
+   */
+  readonly propValues?: (
+    identifier: import('typescript').Identifier,
+    memberName: string | undefined,
+  ) => readonly Expression[];
 }
 
 export type PurityVerdict =
@@ -51,6 +61,31 @@ const PURE_HELPERS = new Set([
   'testIdPathToValue',
 ]);
 
+/**
+ * `return` expressions of a function, without descending into the functions it
+ * declares: the value a call can produce is what `getRow()` returns.
+ */
+export const returnedExpressions = (ts: Ts, node: Node): Expression[] => {
+  const found: Expression[] = [];
+  const walk = (current: Node): void => {
+    if (current !== node && (ts.isFunctionLike(current) || ts.isClassLike(current))) return;
+    if (ts.isReturnStatement(current) && current.expression) {
+      found.push(current.expression);
+      return;
+    }
+    ts.forEachChild(current, walk);
+  };
+  const body = (node as { body?: Node }).body;
+  if (!body) return found;
+  // An arrow's expression body is the value itself.
+  if (!ts.isBlock(body)) {
+    found.push(body as Expression);
+    return found;
+  }
+  walk(body);
+  return found;
+};
+
 const MAX_DEPTH = 12;
 const MAX_TEXT = 60;
 
@@ -68,8 +103,12 @@ export const makePurityProver = (context: PurityContext) => {
   /**
    * True when the value can only become a string through the language's own
    * conversion: a primitive, or a union of primitives. An object - a class
-   * instance, a boxed value, an array - may define `toString`, which the stamp's
-   * template or key coercion would run and the removal would delete with it.
+   * instance or an array - may define `toString`, which the stamp's template
+   * would run and the removal would delete with it.
+   *
+   * `any` and `unknown` are NOT primitives: they hide a value of any shape, and
+   * `retryId(\`${key}\`)` with `key: unknown` ran the object's own `toString` in
+   * the E2E lane only.
    */
   const convertsToStringOnly = (expression: Expression, depth = 0): boolean => {
     if (depth > 4) return false;
@@ -86,9 +125,7 @@ export const makePurityProver = (context: PurityContext) => {
           ts.TypeFlags.Null |
           ts.TypeFlags.Undefined |
           ts.TypeFlags.Void |
-          ts.TypeFlags.Never |
-          ts.TypeFlags.Any |
-          ts.TypeFlags.Unknown)
+          ts.TypeFlags.Never)
       ) {
         return true;
       }
@@ -109,38 +146,123 @@ export const makePurityProver = (context: PurityContext) => {
     return undefined;
   };
 
+  /** The object literals a value can hold, and whether the value can change under us. */
+  interface Reached {
+    readonly literals: readonly import('typescript').ObjectLiteralExpression[];
+    /** The binding may hold something else at stamp time, so no literal clears it. */
+    readonly reassignable: boolean;
+  }
+
+  const NONE: Reached = { literals: [], reassignable: false };
+  const propValues = context.propValues ?? (() => []);
+
+  /**
+   * The object literals that can flow into a read.
+   *
+   * A structural type describes the shape of a value, not how it is produced:
+   * `const row: { id: string } = { get id() { mark() } }`, the same object returned
+   * by a local `getRow()`, and the same object passed to a child as a prop all
+   * read like a plain field and all run `mark()`. So the analysis follows the
+   * value, not its type: const chains, returns of local functions, and the
+   * arguments of every JSX call site for a prop. A value it cannot follow (an
+   * import, an API result, a callback parameter) yields nothing here and stays a
+   * data read.
+   */
+  const objectValues = (expression: Expression, depth = 0): Reached => {
+    if (depth > 6) return NONE;
+    const node = unwrapped(expression);
+    if (ts.isObjectLiteralExpression(node)) return { literals: [node], reassignable: false };
+
+    const union = (values: readonly Reached[]): Reached => ({
+      literals: values.flatMap((value) => value.literals),
+      reassignable: values.some((value) => value.reassignable),
+    });
+
+    if (ts.isConditionalExpression(node)) {
+      return union([objectValues(node.whenTrue, depth + 1), objectValues(node.whenFalse, depth + 1)]);
+    }
+
+    if (ts.isIdentifier(node)) {
+      const symbol = canonical(checker.getSymbolAtLocation(node));
+      const declaration = symbol?.valueDeclaration;
+      if (!declaration) return NONE;
+      if (ts.isVariableDeclaration(declaration)) {
+        if (!declaration.initializer) return NONE;
+        // Only a const can be assumed to still hold this value at stamp time.
+        if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0) {
+          return { literals: [], reassignable: true };
+        }
+        return objectValues(declaration.initializer, depth + 1);
+      }
+      // A prop: the parent decides what the read sees.
+      if (ts.isParameter(declaration) || ts.isBindingElement(declaration)) {
+        return union(propValues(node, undefined).map((value) => objectValues(value, depth + 1)));
+      }
+      return NONE;
+    }
+
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+      const wanted = memberName(node.name);
+      const base = objectValues(node.expression, depth + 1);
+      if (base.reassignable) return base;
+      const fromLiterals: Reached[] = [];
+      for (const literal of base.literals) {
+        for (const property of literal.properties) {
+          if (!ts.isPropertyAssignment(property)) continue;
+          if (wanted === undefined || memberName(property.name) !== wanted) continue;
+          fromLiterals.push(objectValues(property.initializer, depth + 1));
+        }
+      }
+      if (fromLiterals.length) return union(fromLiterals);
+      // `props.row.id`: the parent passes `row` to the component.
+      const owner = unwrapped(node.expression);
+      if (ts.isIdentifier(owner)) {
+        const passed = propValues(owner, wanted);
+        if (passed.length) return union(passed.map((value) => objectValues(value, depth + 1)));
+      }
+      return NONE;
+    }
+
+    if (ts.isCallExpression(node) && !node.questionDotToken) {
+      // A local helper that builds the value: `getRow()` returns the literal.
+      const declaration = canonical(checker.getSymbolAtLocation(node.expression))?.valueDeclaration;
+      const body =
+        declaration && ts.isFunctionDeclaration(declaration)
+          ? declaration
+          : declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
+            ? unwrapped(declaration.initializer)
+            : undefined;
+      if (!body) return NONE;
+      const returned = returnedExpressions(ts, body);
+      if (!returned.length) return NONE;
+      return union(returned.map((value) => objectValues(value, depth + 1)));
+    }
+
+    return NONE;
+  };
+
   /**
    * True when reading `name` off `base` reaches a getter, a spread or a computed
    * key **in this program**. A structural type hides the implementation: `const
    * row: { id: string } = { get id() { mark() } }` reads like a plain field, so
    * the type alone cannot clear the read - the concrete object has to be
-   * inspected. A value that arrives from elsewhere (a parameter, a prop, a call,
-   * an import) is not constructed here and stays a data read.
+   * inspected, wherever it was built. A value that arrives from elsewhere (an
+   * import, an API result) is not constructed here and stays a data read.
    */
   const hasHiddenAccessor = (base: Expression, name: import('typescript').PropertyName, depth = 0): boolean => {
-    if (depth > 6) return true;
-    const node = unwrapped(base);
+    const reach = objectValues(base, depth);
+    // A binding that may have been reassigned cannot be cleared by the literal
+    // it was initialised with.
+    if (reach.reassignable) return true;
     const wanted = memberName(name);
-    let literal: import('typescript').ObjectLiteralExpression | undefined;
-    if (ts.isObjectLiteralExpression(node)) {
-      literal = node;
-    } else if (ts.isIdentifier(node)) {
-      const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
-      if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) return false;
-      // Only a const can be assumed to still hold this object at stamp time.
-      if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0) return true;
-      return hasHiddenAccessor(declaration.initializer, name, depth + 1);
-    } else {
-      // A call result, an import, a nested read: not constructed here. A class
-      // instance still reports its declared accessors through the checker.
-      return false;
-    }
-    for (const property of literal.properties) {
-      // Anything can arrive through a spread, and a computed key can be anything.
-      if (ts.isSpreadAssignment(property) || ts.isComputedPropertyName(property.name)) return true;
-      if (wanted !== undefined && memberName(property.name) !== wanted) continue;
-      if (ts.isGetAccessorDeclaration(property)) return true;
-      if (ts.isPropertyAssignment(property)) return false;
+    for (const literal of reach.literals) {
+      for (const property of literal.properties) {
+        // Anything can arrive through a spread, and a computed key can be anything.
+        if (ts.isSpreadAssignment(property) || ts.isComputedPropertyName(property.name)) return true;
+        if (wanted !== undefined && memberName(property.name) !== wanted) continue;
+        if (ts.isGetAccessorDeclaration(property)) return true;
+        if (ts.isPropertyAssignment(property)) break;
+      }
     }
     return false;
   };
@@ -231,7 +353,7 @@ export const makePurityProver = (context: PurityContext) => {
         if (!convertsToStringOnly(span.expression)) {
           return reject(
             span.expression,
-            `"${sourceText(span.expression)}" is converted to a string inside the stamp and may run its own toString(); compute it into a const before the element`,
+            `"${sourceText(span.expression)}" is converted to a string inside the stamp and may run its own toString(); pass a plain value instead`,
           );
         }
         const verdict = prove(span.expression, depth + 1);
@@ -253,7 +375,7 @@ export const makePurityProver = (context: PurityContext) => {
       if (accessor || hasHiddenAccessor(node.expression, node.name)) {
         return reject(
           node,
-          `"${sourceText(node)}" reads a getter that may run code; compute it into a const before the element`,
+          `"${sourceText(node)}" reads a getter that can run code; a strict build removes the stamp and the read with it - keep the value in code that survives (a rendered value, a prop, state) or pass a plain value`,
         );
       }
       return prove(node.expression, depth + 1);
@@ -302,6 +424,19 @@ export const makePurityProver = (context: PurityContext) => {
           node,
           `"${sourceText(node)}" assigns inside the stamp and would disappear with it; move it before the element`,
         );
+      }
+      // `obj + ''` is an implicit ToPrimitive: the value's own `toString` or
+      // `valueOf` runs inside the stamp and leaves with it. A primitive or plain
+      // data converts with the language's rules and nothing else to run.
+      if (node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        for (const side of [node.left, node.right]) {
+          if (!convertsToStringOnly(side)) {
+            return reject(
+              side,
+              `"${sourceText(node)}" converts "${sourceText(side)}" to a primitive inside the stamp and may run its own toString(); pass a plain value instead`,
+            );
+          }
+        }
       }
       const left = prove(node.left, depth + 1);
       if (!left.ok) return left;

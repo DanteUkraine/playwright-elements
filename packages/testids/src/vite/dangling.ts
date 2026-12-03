@@ -85,6 +85,17 @@ export const findDanglingReferences = (
     // which is how a stripped page ended up with `panel is not defined`.
     if (ts.isJsxAttribute(parent) && parent.name === node) return true;
     if (ts.isBindingElement(parent) && parent.propertyName === node) return true;
+    // A re-export with a module specifier binds from that module, so its name is
+    // not a read of the local binding that happens to spell the same: removing
+    // `import { title } from './config'` used to condemn
+    // `export { title } from './config'` and fail a correct library build. A
+    // clause without a specifier does export the local binding, so a surviving
+    // `export { title }` after the local declaration left is still a finding.
+    if (ts.isExportSpecifier(parent) && (parent.name === node || parent.propertyName === node)) {
+      const clause = parent.parent;
+      const declaration = clause?.parent;
+      return ts.isExportDeclaration(declaration) && declaration.moduleSpecifier !== undefined;
+    }
     if (
       (ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isFunctionDeclaration(parent)) &&
       parent.name === node
