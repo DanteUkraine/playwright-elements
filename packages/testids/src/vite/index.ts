@@ -246,7 +246,9 @@ export const sanitizeInlineMaps = (code: string): string =>
  * wrong: it misses `DATA-TESTID` in the entry (Chromium still reports
  * `data-testid`) and it refuses `<!-- For test IDs, data-testid is assigned by
  * JSX. -->`, a comment with no attribute in it. The scan walks tags, skips
- * comments, declarations and text, and compares names case-insensitively.
+ * comments, declarations and text, and compares names case-insensitively. It
+ * follows the parser's namespaces too: inside `<svg>`/`<math>` no element is
+ * raw text, and a raw-text element ends only at its own full end-tag name.
  */
 const findHtmlAttribute = (html: string, name: string): { index: number; spelling: string } | undefined => {
   const wanted = name.toLowerCase();
@@ -256,7 +258,17 @@ const findHtmlAttribute = (html: string, name: string): { index: number; spellin
    * string, so refusing it refused valid HTML.
    */
   const rawText = new Set(['script', 'style', 'textarea', 'title']);
+  /** Roots of foreign content, and the SVG elements where HTML parsing resumes. */
+  const foreignRoots = new Set(['svg', 'math']);
+  const integrationPoints = new Set(['foreignobject', 'desc', 'title']);
   const isSpace = (char: string): boolean => char === ' ' || char === '\t' || char === '\n' || char === '\r' || char === '\f';
+  /**
+   * Open elements that changed the parsing mode: `{ name, foreign }`. The top
+   * frame decides whether raw-text rules apply - an integration point inside
+   * SVG (`<svg><title>…`) parses its content with HTML rules again.
+   */
+  const modeStack: { name: string; foreign: boolean }[] = [];
+  const inForeign = (): boolean => modeStack.length > 0 && modeStack[modeStack.length - 1].foreign;
   let cursor = 0;
   while (cursor < html.length) {
     const open = html.indexOf('<', cursor);
@@ -267,7 +279,19 @@ const findHtmlAttribute = (html: string, name: string): { index: number; spellin
       cursor = end + 3;
       continue;
     }
-    if (html.startsWith('<!', open) || html.startsWith('<?', open) || html.startsWith('</', open)) {
+    if (html.startsWith('</', open)) {
+      // A closing tag ends the innermost open mode element with the same name.
+      let index = open + 2;
+      const nameStart = index;
+      while (index < html.length && !isSpace(html[index]) && html[index] !== '/' && html[index] !== '>') index++;
+      const closing = html.slice(nameStart, index).toLowerCase();
+      const end = html.indexOf('>', index);
+      if (end === -1) return undefined;
+      cursor = end + 1;
+      if (modeStack.length && modeStack[modeStack.length - 1].name === closing) modeStack.pop();
+      continue;
+    }
+    if (html.startsWith('<!', open) || html.startsWith('<?', open)) {
       const end = html.indexOf('>', open);
       if (end === -1) return undefined;
       cursor = end + 1;
@@ -280,9 +304,11 @@ const findHtmlAttribute = (html: string, name: string): { index: number; spellin
     const nameStart = index;
     while (index < html.length && !isSpace(html[index]) && html[index] !== '/' && html[index] !== '>') index++;
     const tagName = html.slice(nameStart, index).toLowerCase();
+    let selfClosing = false;
     while (index < html.length) {
       while (index < html.length && isSpace(html[index])) index++;
       if (html[index] === '>') {
+        selfClosing = html[index - 1] === '/';
         index++;
         break;
       }
@@ -310,10 +336,30 @@ const findHtmlAttribute = (html: string, name: string): { index: number; spellin
       }
     }
     cursor = index;
-    if (rawText.has(tagName)) {
-      const close = html.toLowerCase().indexOf(`</${tagName}`, cursor);
-      if (close === -1) return undefined;
-      cursor = close;
+    // The mode this tag appeared in decides its own rules: an SVG `<title>` is
+    // not the HTML raw-text element, but its content parses with HTML rules.
+    const wasForeign = inForeign();
+    if (!selfClosing) {
+      if (!wasForeign && foreignRoots.has(tagName)) modeStack.push({ name: tagName, foreign: true });
+      else if (wasForeign && integrationPoints.has(tagName)) modeStack.push({ name: tagName, foreign: false });
+    }
+    if (rawText.has(tagName) && !wasForeign) {
+      // The text ends at the matching end tag only: `</textarea` must be followed
+      // by whitespace, `/` or `>` - `</textarea-example>` is a different element
+      // and leaves the text mode open, exactly like the browser's parser.
+      const lower = html.toLowerCase();
+      let from = cursor;
+      for (;;) {
+        const close = lower.indexOf(`</${tagName}`, from);
+        if (close === -1) return undefined;
+        const after = close + 2 + tagName.length;
+        const next = html[after];
+        if (next === undefined || isSpace(next) || next === '/' || next === '>') {
+          cursor = close;
+          break;
+        }
+        from = close + 2;
+      }
     }
   }
   return undefined;

@@ -1,0 +1,22 @@
+{
+  "title": "a data-testid inside an SVG title is a real attribute, not text: strict refuses it",
+  "status": "fixed",
+  "reason": "in the SVG namespace <title> is an ordinary element, so the span inside it carries a real attribute; the scanner applied the HTML raw-text rule and missed it, and Chromium found svg-marker in production",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "svg span": "svg-marker"
+    }
+  }
+}
