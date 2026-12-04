@@ -250,6 +250,13 @@ export const sanitizeInlineMaps = (code: string): string =>
  */
 const findHtmlAttribute = (html: string, name: string): { index: number; spelling: string } | undefined => {
   const wanted = name.toLowerCase();
+  /**
+   * Elements whose content the HTML parser reads as text: markup inside them is a
+   * sample, not a tree. `<textarea><div data-testid="x"></textarea>` renders a
+   * string, so refusing it refused valid HTML.
+   */
+  const rawText = new Set(['script', 'style', 'textarea', 'title']);
+  const isSpace = (char: string): boolean => char === ' ' || char === '\t' || char === '\n' || char === '\r' || char === '\f';
   let cursor = 0;
   while (cursor < html.length) {
     const open = html.indexOf('<', cursor);
@@ -266,31 +273,48 @@ const findHtmlAttribute = (html: string, name: string): { index: number; spellin
       cursor = end + 1;
       continue;
     }
-    // Read the start tag, honouring quoted values so a `>` inside one does not
-    // truncate it.
+    // The tag name, then attributes: a name is only a name in the name position,
+    // and a quoted value is skipped whole - `title="data-testid is reserved"`
+    // spells the attribute without writing one.
     let index = open + 1;
-    let quote: string | undefined;
+    const nameStart = index;
+    while (index < html.length && !isSpace(html[index]) && html[index] !== '/' && html[index] !== '>') index++;
+    const tagName = html.slice(nameStart, index).toLowerCase();
     while (index < html.length) {
-      const char = html[index];
-      if (quote) {
-        if (char === quote) quote = undefined;
-      } else if (char === '"' || char === "'") {
-        quote = char;
-      } else if (char === '>') {
+      while (index < html.length && isSpace(html[index])) index++;
+      if (html[index] === '>') {
+        index++;
         break;
       }
+      if (html[index] === '/') {
+        index++;
+        continue;
+      }
+      const attributeStart = index;
+      while (index < html.length && !isSpace(html[index]) && html[index] !== '=' && html[index] !== '/' && html[index] !== '>') {
+        index++;
+      }
+      const spelling = html.slice(attributeStart, index);
+      if (spelling && spelling.toLowerCase() === wanted) return { index: attributeStart, spelling };
+      while (index < html.length && isSpace(html[index])) index++;
+      if (html[index] !== '=') continue;
       index++;
-    }
-    const tag = html.slice(open + 1, index);
-    for (const match of tag.matchAll(/([^\s"'=<>/]+)(?=\s*=|\s|\/?$|\/?>)/g)) {
-      // The first token is the tag name: `<data-testid>` is an element, not an
-      // attribute.
-      if (match.index === 0) continue;
-      if (match[1].toLowerCase() === wanted) {
-        return { index: open + 1 + match.index, spelling: match[1] };
+      while (index < html.length && isSpace(html[index])) index++;
+      const quote = html[index];
+      if (quote === '"' || quote === "'") {
+        index++;
+        while (index < html.length && html[index] !== quote) index++;
+        index++;
+      } else {
+        while (index < html.length && !isSpace(html[index]) && html[index] !== '>') index++;
       }
     }
-    cursor = index + 1;
+    cursor = index;
+    if (rawText.has(tagName)) {
+      const close = html.toLowerCase().indexOf(`</${tagName}`, cursor);
+      if (close === -1) return undefined;
+      cursor = close;
+    }
   }
   return undefined;
 };
@@ -1283,9 +1307,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
         return name.text;
       }
+      // A numeric key fixes its name too: `{ 0: x }` and `{ [0]: x }` both name "0".
+      if (ts.isNumericLiteral(name)) return name.text;
       if (!ts.isComputedPropertyName(name)) return undefined;
       const value = unwrapped(ts, name.expression);
       if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value)) return value.text;
+      if (ts.isNumericLiteral(value)) return value.text;
       if (ts.isIdentifier(value)) {
         const declaration = canonical(checker.getSymbolAtLocation(value))?.valueDeclaration;
         if (

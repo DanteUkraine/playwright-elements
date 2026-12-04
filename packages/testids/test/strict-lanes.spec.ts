@@ -127,6 +127,27 @@ const readModuleGraph = (dir: string): string[] => {
  */
 const withoutComments = (text: string): string => text.replace(/<!--[\s\S]*?-->/g, '');
 
+/**
+ * Text a browser never parses as markup.
+ *
+ * `<textarea>`, `<title>` and `<style>` hold text, so a documentation sample that
+ * spells the attribute inside one of them is not an attribute in the page. The
+ * scanner knows this; the artifact check has to know it too, or it refuses the
+ * very page the browser renders as text.
+ */
+const withoutTextContent = (text: string): string =>
+  text.replace(/<(textarea|title|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '<$1></$1>');
+
+/**
+ * The attribute used as an attribute, not mentioned as a word.
+ *
+ * A production artifact legitimately contains the name in copy, in an attribute
+ * value (`title="data-testid is reserved"`) or in a `<textarea>` sample. What it
+ * must never contain is an attribute use: `data-testid="x"` in HTML, a quoted key
+ * in JS, or a selector.
+ */
+const USES_ATTRIBUTE = /data-testid\s*[=:]|["'`]data-testid["'`]/;
+
 const assertLane = (
   lane: string,
   result: { status: number; output: string },
@@ -173,8 +194,8 @@ for (const { name, manifest } of fixtures) {
       assertLane('production', prod, manifest.expect.prod);
       assertLane('e2e', e2e, manifest.expect.e2e ?? { build: 'ok' });
 
-      const prodArtifact = prod.status === 0 ? withoutComments(distText(app.dir, 'prod')) : '';
-      expect(prodArtifact, 'production artifact must carry no test attribute name').not.toContain('data-testid');
+      const prodArtifact = prod.status === 0 ? withoutTextContent(withoutComments(distText(app.dir, 'prod'))) : '';
+      expect(USES_ATTRIBUTE.test(prodArtifact), 'production artifact must carry no test attribute use').toBe(false);
       for (const marker of manifest.expect.forbiddenInProd ?? []) {
         expect(prodArtifact, `production artifact must not contain "${marker}"`).not.toContain(marker);
       }

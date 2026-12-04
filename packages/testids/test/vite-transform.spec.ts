@@ -785,6 +785,36 @@ test.describe('the HTML entry and the spreads a helper builds', () => {
     expect(analysis.failure).toContain('computed at runtime');
   });
 
+  test('a value that names the attribute is not an attribute', async () => {
+    const analysis = await analyse({ 'src/App.tsx': "export const App = () => <h1>ready</h1>;\n" });
+    expect(analysis.failure).toBeUndefined();
+    const doc = '<p title="data-testid is reserved">note</p>';
+    expect(analysis.html(doc)).toBe(doc);
+  });
+
+  test('sample markup inside a textarea is text', async () => {
+    const analysis = await analyse({ 'src/App.tsx': "export const App = () => <h1>ready</h1>;\n" });
+    expect(analysis.failure).toBeUndefined();
+    const doc = '<textarea><div data-testid="sample">x</div></textarea>';
+    expect(analysis.html(doc)).toBe(doc);
+  });
+
+  test('an attribute after a textarea is still refused', async () => {
+    // The skip is bounded by the closing tag, not by the rest of the file.
+    const analysis = await analyse({ 'src/App.tsx': "export const App = () => <h1>ready</h1>;\n" });
+    expect(analysis.failure).toBeUndefined();
+    expect(() =>
+      analysis.html('<textarea><div data-testid="sample">x</div></textarea><div data-testid="real">y</div>'),
+    ).toThrow(/index\.html:1:60 RETAINED_ATTRIBUTE: "data-testid"/);
+  });
+
+  test('a numeric key is a static name', async () => {
+    const analysis = await analyse({
+      'src/App.tsx': "const attrs = { 0: 'Ready' };\n\nexport const App = () => <h1 {...attrs}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
   test('a const key keeps a statically named member legal', async () => {
     const analysis = await analyse({
       'src/App.tsx': "const key = 'data-safe';\n\nexport const App = () => <h1 {...{ [key]: 'fine' }}>ready</h1>;\n",
