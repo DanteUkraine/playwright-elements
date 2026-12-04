@@ -181,6 +181,28 @@ export const ids = { ...sid(prefix), computed: sid('a', 'b') } as const
     expect(JSON.parse(result.stdout).entries).toEqual([{ path: ['num'], type: 'static', value: '0-name' }]);
   });
 
+  test('whitespace-only values and prefixes are incomplete with exit 2, exactly like generate rejects them', () => {
+    const f = fixture({
+      'src/a.testids.ts': BASIC_TESTIDS,
+      'legacy.ts': `import { factory, unsafeId } from '@playwright-elements/testids'\nexport const ids = { blank: unsafeId('   '), spacer: factory('   ') } as const\n`,
+    });
+    const result = f.runJson('migrate', '--from', 'legacy.ts');
+    expect(result.status).toBe(2);
+    expect(JSON.parse(result.stdout).incomplete).toBe(true);
+    expect(result.diagnostics.filter((d) => d.code === 'MIGRATE_UNSUPPORTED')).toHaveLength(2);
+    for (const d of result.diagnostics) {
+      expect(d.location).toMatch(/^legacy\.ts:\d+:\d+$/);
+      expect(d.message).toContain('whitespace-only');
+    }
+    // The equivalent declarations fail generate the same way.
+    const g = fixture({
+      'src/a.testids.ts': `import { defineTestId } from '@playwright-elements/testids'\nexport const blank = defineTestId('app.blank', { value: '   ' })\nexport const spacer = defineTestId('app.spacer', { type: 'factory', prefix: '   ' })\n`,
+    });
+    const gen = g.runJson('generate');
+    expect(gen.status).toBe(2);
+    expect(gen.diagnostics.filter((d) => d.code === 'DECLARATION_TYPE')).toHaveLength(2);
+  });
+
   test('a legacy shape generate would reject is diagnosed, not shipped as a clean result', () => {
     const f = fixture({
       'src/a.testids.ts': BASIC_TESTIDS,
@@ -190,7 +212,7 @@ export const ids = { ...sid(prefix), computed: sid('a', 'b') } as const
     expect(result.status).toBe(2);
     expect(JSON.parse(result.stdout).incomplete).toBe(true);
     // Every rejected shape names its location and says generate would refuse it.
-    for (const fragment of ['factory prefix "card-"', 'factory prefix ""', 'empty static value']) {
+    for (const fragment of ['factory prefix "card-"', 'factory prefix ""', 'static value ""']) {
       expect(result.stderr).toContain(fragment);
     }
     expect(result.stderr).toContain('[MIGRATE_UNSUPPORTED]');

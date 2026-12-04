@@ -206,18 +206,21 @@ export function migrate(ts: Ts, root: string, file: string): MigrateOutcome {
       // prefix that is empty or ends in a hyphen and an empty static value, so a
       // legacy registry carrying one is diagnosed here (incomplete, exit 2)
       // instead of producing a module the next `generate` refuses.
-      if (entry.type === 'factory' && (entry.prefix === '' || entry.prefix?.endsWith('-'))) {
+      // generate's string options require a non-empty string AFTER trimming, so a
+      // whitespace-only prefix/value is rejected there too: the migration must
+      // not ship a clean exit 0 for a record the next generate refuses.
+      if (entry.type === 'factory' && (!entry.prefix || !entry.prefix.trim() || entry.prefix.endsWith('-'))) {
         issues.push({
           code: 'MIGRATE_UNSUPPORTED',
           location: loc,
-          message: `factory prefix "${entry.prefix}" would be rejected by generate (a factory prefix cannot be empty or end in a hyphen); fix the legacy registry first`,
+          message: `factory prefix ${JSON.stringify(entry.prefix)} would be rejected by generate (a factory prefix cannot be empty, whitespace-only, or end in a hyphen); fix the legacy registry first`,
         });
       }
-      if (entry.type === 'static' && !entry.value) {
+      if (entry.type === 'static' && (!entry.value || !entry.value.trim())) {
         issues.push({
           code: 'MIGRATE_UNSUPPORTED',
           location: loc,
-          message: 'an empty static value would be rejected by generate; fix the legacy registry first',
+          message: `static value ${JSON.stringify(entry.value)} would be rejected by generate (a static value cannot be empty or whitespace-only); fix the legacy registry first`,
         });
       }
       entries.push(entry);
