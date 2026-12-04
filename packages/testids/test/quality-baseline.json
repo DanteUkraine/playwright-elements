@@ -6,7 +6,7 @@
     {
       "name": "vite adapter (strict)",
       "prefix": "packages/testids/lib/vite/",
-      "min": 90,
+      "min": 91,
       "target": 95
     },
     {
