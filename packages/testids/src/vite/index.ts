@@ -28,7 +28,7 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { makeHelperResolver, unwrapped } from '../cli/resolve';
@@ -64,6 +64,7 @@ interface ViteConfigLike {
   publicDir?: string | false;
   build?: {
     sourcemap?: boolean | string;
+    copyPublicDir?: boolean;
     lib?: { entry?: unknown };
     rollupOptions?: { input?: unknown };
   };
@@ -258,7 +259,10 @@ const findHtmlAttribute = (html: string, name: string): { index: number; spellin
    * sample, not a tree. `<textarea><div data-testid="x"></textarea>` renders a
    * string, so refusing it refused valid HTML.
    */
-  const rawText = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext']);
+  // `<noscript>` is NOT raw text here: with scripting disabled the browser
+  // parses its content as markup and the attributes become real DOM, so a
+  // strict build scans it.
+  const rawText = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
   /** Roots of foreign content, and the SVG elements where HTML parsing resumes. */
   const foreignRoots = new Set(['svg', 'math']);
   const integrationPoints = new Set(['foreignobject', 'desc', 'title']);
@@ -345,22 +349,20 @@ const findHtmlAttribute = (html: string, name: string): { index: number; spellin
       else if (wasForeign && integrationPoints.has(tagName)) modeStack.push({ name: tagName, foreign: false });
     }
     if (rawText.has(tagName) && !wasForeign) {
+      // `<plaintext>` never closes: the rest of the document is text, exactly
+      // like the browser's parser treats it.
+      if (tagName === 'plaintext') return undefined;
       // The text ends at the matching end tag only: `</textarea` must be followed
       // by whitespace, `/` or `>` - `</textarea-example>` is a different element
-      // and leaves the text mode open, exactly like the browser's parser.
-      const lower = html.toLowerCase();
-      let from = cursor;
-      for (;;) {
-        const close = lower.indexOf(`</${tagName}`, from);
-        if (close === -1) return undefined;
-        const after = close + 2 + tagName.length;
-        const next = html[after];
-        if (next === undefined || isSpace(next) || next === '/' || next === '>') {
-          cursor = close;
-          break;
-        }
-        from = close + 2;
-      }
+      // and leaves the text mode open, exactly like the browser's parser. The
+      // search runs on the ORIGINAL text with a case-insensitive pattern:
+      // lowercasing the whole document shifts offsets (U+0130 İ lowercases to
+      // two code units) and misaligned every position after it.
+      const closeRe = new RegExp(`</${tagName}(?=$|[\\s/>])`, 'gi');
+      closeRe.lastIndex = cursor;
+      const close = closeRe.exec(html);
+      if (!close) return undefined;
+      cursor = close.index;
     }
   }
   return undefined;
@@ -397,22 +399,53 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   };
 
   /**
+   * The `src` of every module script in an HTML file: `<script type="module"
+   * src=...>` with the tag and attribute names in any case and the value quoted
+   * or not (`<SCRIPT SRC=/src/main.tsx>` is legal HTML). External URLs are
+   * skipped; absolute paths resolve against the Vite root.
+   */
+  const htmlScriptSrcs = (text: string): string[] => {
+    const srcs: string[] = [];
+    for (const tag of text.matchAll(/<script\b[^>]*>/gi)) {
+      const attrs = tag[0];
+      const src = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+      if (!src) continue;
+      const value = src[1] ?? src[2] ?? src[3] ?? '';
+      if (!value || /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(value)) continue;
+      const type = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+      const typeValue = (type?.[1] ?? type?.[2] ?? type?.[3] ?? '').toLowerCase();
+      // Only module scripts are bundled; a classic `text/javascript` script is
+      // not part of the module graph.
+      if (typeValue && typeValue !== 'module') continue;
+      srcs.push(value);
+    }
+    return srcs;
+  };
+
+  /**
    * Entries of the Vite module graph: explicit rollup input, a library entry, or
-   * the module scripts of index.html. These start the import walk; the tsconfig
-   * only contributes compiler options and path aliases.
+   * the module scripts of EVERY HTML input (multi-page builds name them all in
+   * `rollupOptions.input`; the default is index.html). These start the import
+   * walk; the tsconfig only contributes compiler options and path aliases, so a
+   * file no page imports is never analysed and a page module outside the
+   * tsconfig include is still reached.
    */
   const collectEntries = (config: ViteConfigLike | undefined, viteRoot: string): string[] => {
     const configured = [...inputPaths(config?.build?.rollupOptions?.input), ...inputPaths(config?.build?.lib?.entry)];
-    if (configured.length) return configured.map((entry) => resolve(viteRoot, entry));
-    const html = join(viteRoot, 'index.html');
-    if (existsSync(html)) {
-      const text = readFileSync(html, 'utf8');
-      const srcs = [...text.matchAll(/<script[^>]+src=["']([^"']+)["']/g)]
-        .map((match) => match[1])
-        .filter((src) => !/^(?:[a-z]+:)?\/\//.test(src));
-      if (srcs.length) return srcs.map((src) => resolve(viteRoot, src.replace(/^\//, '')));
+    const inputs = configured.length ? configured : ['index.html'];
+    const entries: string[] = [];
+    for (const input of inputs) {
+      if (/\.html?$/i.test(input)) {
+        const htmlPath = resolve(viteRoot, input);
+        if (!existsSync(htmlPath)) continue;
+        for (const src of htmlScriptSrcs(readFileSync(htmlPath, 'utf8'))) {
+          entries.push(resolve(viteRoot, src.replace(/^\//, '')));
+        }
+      } else {
+        entries.push(resolve(viteRoot, input));
+      }
     }
-    return [];
+    return entries;
   };
 
   /**
@@ -1234,6 +1267,10 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           if (ts.isClassDeclaration(declaration)) {
             // A base class can hold the accessor on the class's own prototype chain.
             if ((declaration.heritageClauses ?? []).length > 0) return true;
+            // Every member named `propName` counts, not only the first one: an
+            // instance field (`readonly boot = 0`) declared before
+            // `static get boot()` does not shadow the static accessor when the
+            // read is `Init.boot` - the class object holds the static one.
             for (const member of declaration.members) {
               const nameNode = (member as { name?: import('typescript').PropertyName }).name;
               // A semicolon member declares nothing.
@@ -1250,10 +1287,10 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                 ts.canHaveModifiers(member) &&
                 (ts.getModifiers(member) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword);
               // An instance member read off the class itself is undefined and runs nothing.
-              if (!isStatic) return false;
+              if (!isStatic) continue;
               if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) return true;
               const initializer = (member as { initializer?: import('typescript').Expression }).initializer;
-              return !!initializer && runsCode(initializer);
+              if (initializer && runsCode(initializer)) return true;
             }
             return false;
           }
@@ -1809,15 +1846,106 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       canonical,
       unwrapped: (expression) => unwrapped(ts, expression),
     });
+    /**
+     * The member chain of an expression from its root: `box.attrs` -> ['attrs'],
+     * `box.attrs[key]` -> ['attrs', undefined] (the runtime key). Used to tell a
+     * write that replaces the spread object outright (`box.attrs = …` where the
+     * spread is `{...box.attrs}`) from a write into one of its named members
+     * (`attrs.title = 'updated'`).
+     */
+    const memberChain = (expression: import('typescript').Expression, depth = 0): (string | undefined)[] => {
+      if (depth > 8) return [];
+      const node = unwrapped(ts, expression);
+      if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+        return [...memberChain(node.expression, depth + 1), node.name.text];
+      }
+      if (ts.isElementAccessExpression(node)) {
+        return [...memberChain(node.expression, depth + 1), staticAccessKey(node.argumentExpression)];
+      }
+      return [];
+    };
+
+    /** True when `a` is a prefix of `b` (element-wise, `a.length <= b.length`). */
+    const chainIsPrefix = (a: readonly (string | undefined)[], b: readonly (string | undefined)[]): boolean =>
+      a.length <= b.length && a.every((value, index) => value === b[index]);
+
     const writtenSpread = (expression: import('typescript').Expression): import('typescript').Node | undefined => {
-      for (const symbol of spreadRootSymbols(expression)) {
+      // The member chains of the spread value per root: `{...box.attrs}` records
+      // box -> [['attrs']]; a conditional spread records every branch's chain.
+      const chainsBySymbol = new Map<import('typescript').Symbol, (string | undefined)[][]>();
+      const collectChains = (expr: import('typescript').Expression, depth: number): void => {
+        if (depth > 6) return;
+        const node = unwrapped(ts, expr);
+        if (ts.isIdentifier(node)) {
+          const symbol = canonical(checker.getSymbolAtLocation(node));
+          if (symbol) {
+            const list = chainsBySymbol.get(symbol) ?? [];
+            list.push([]);
+            chainsBySymbol.set(symbol, list);
+          }
+          return;
+        }
+        if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+          let root: import('typescript').Expression = node;
+          while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
+            root = unwrapped(ts, root.expression);
+          }
+          if (ts.isIdentifier(root)) {
+            const symbol = canonical(checker.getSymbolAtLocation(root));
+            if (symbol) {
+              const list = chainsBySymbol.get(symbol) ?? [];
+              list.push(memberChain(node));
+              chainsBySymbol.set(symbol, list);
+            }
+          }
+          return;
+        }
+        if (ts.isConditionalExpression(node)) {
+          collectChains(node.whenTrue, depth + 1);
+          collectChains(node.whenFalse, depth + 1);
+          return;
+        }
+        if (ts.isBinaryExpression(node)) {
+          const kind = node.operatorToken.kind;
+          if (kind === ts.SyntaxKind.CommaToken) return collectChains(node.right, depth + 1);
+          if (
+            kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+            kind === ts.SyntaxKind.BarBarToken ||
+            kind === ts.SyntaxKind.QuestionQuestionToken
+          ) {
+            collectChains(node.left, depth + 1);
+            collectChains(node.right, depth + 1);
+          }
+        }
+      };
+      collectChains(expression, 0);
+      for (const [symbol, chains] of chainsBySymbol) {
         const declaration = symbol.valueDeclaration;
         if (declaration && ts.isVariableDeclaration(declaration)) {
-          // Only a write that can add the policed attribute matters here: a
-          // statically named key that is not the attribute (`attrs.title =
-          // 'updated'`) cannot, so the spread stays provable.
+          // Only a write that can add the policed attribute (or replace the
+          // spread object) matters: a statically named key that is not the
+          // attribute (`attrs.title = 'updated'`) cannot, so the spread stays
+          // provable.
           const found = mutationTracker.mutationOf(symbol, declaration, {
-            keyIsSafe: (key) => key !== undefined && !isPolicedName(key),
+            keyIsSafe: (key, write) => {
+              const chain = ts.isCallExpression(write) && write.arguments[1]
+                ? [...memberChain(write.arguments[0]), key]
+                : memberChain(write as import('typescript').Expression);
+              let related = false;
+              for (const spreadChain of chains) {
+                // The write replaces the spread value or a container of it.
+                if (chainIsPrefix(chain, spreadChain)) return false;
+                // The write goes into the spread object: only its first
+                // diverging member decides.
+                if (spreadChain.length < chain.length && chainIsPrefix(spreadChain, chain)) {
+                  related = true;
+                  const diverging = chain[spreadChain.length];
+                  if (diverging === undefined || isPolicedName(diverging)) return false;
+                }
+              }
+              if (related) return true;
+              return key !== undefined && !isPolicedName(key);
+            },
           });
           if (found) return found;
         }
@@ -2443,17 +2571,45 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    */
   const scanPublicHtml = (): void => {
     const configured = resolvedConfig?.publicDir;
+    // `copyPublicDir: false` means Vite copies nothing, so there is nothing to scan.
+    if (resolvedConfig?.build?.copyPublicDir === false) return;
     const dir = configured === false ? undefined : configured ?? join(root, 'public');
     if (!dir || !existsSync(dir)) return;
     const hits: string[] = [];
+    const seenReal = new Set<string>();
     const walk = (current: string): void => {
-      for (const entry of readdirSync(current, { withFileTypes: true })) {
+      let entries;
+      try {
+        entries = readdirSync(current, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
         const full = join(current, entry.name);
-        if (entry.isDirectory()) {
+        // statSync follows symlinks: Vite copies a symlinked directory or file
+        // into the output, while Dirent.isDirectory()/isFile() would skip both.
+        let stat;
+        try {
+          stat = statSync(full);
+        } catch {
+          continue;
+        }
+        if (stat.isDirectory()) {
+          let real;
+          try {
+            real = realpathSync(full);
+          } catch {
+            continue;
+          }
+          if (seenReal.has(real)) continue;
+          seenReal.add(real);
           walk(full);
           continue;
         }
-        if (!/\.html?$/i.test(entry.name)) continue;
+        if (!stat.isFile()) continue;
+        // SVG is copied verbatim too and served as image/svg+xml, so the same
+        // production contract applies to it.
+        if (!/\.(?:html?|svg)$/i.test(entry.name)) continue;
         const text = readFileSync(full, 'utf8');
         const found = findHtmlAttribute(text, attribute);
         if (!found) continue;
@@ -2462,7 +2618,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         const column = found.index - before.lastIndexOf('\n');
         const rel = relative(root, full).split('\\').join('/');
         hits.push(
-          `  ${rel}:${line}:${column} RETAINED_ATTRIBUTE: "${found.spelling}" is written in a public HTML file, and a strict build serves no test attributes; remove it there, or set it from a stamp that the build strips`,
+          `  ${rel}:${line}:${column} RETAINED_ATTRIBUTE: "${found.spelling}" is written in a public file Vite copies verbatim, and a strict build serves no test attributes; remove it there, or set it from a stamp that the build strips`,
         );
       }
     };
@@ -2593,11 +2749,33 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         );
       }
     },
-    writeBundle(options, bundle) {
+    writeBundle(this: HookContext, options, bundle) {
       // rolldown-vite may re-attach sourcesContent after generateBundle, so
       // sanitize what actually landed on disk as the reliable last step - in a
       // separate `.map` file and inside an inline `sourceMappingURL` alike.
       const dir = options.dir ?? join(root, 'dist');
+      // The final HTML on disk is the contract: a `transformIndexHtml` hook
+      // with `order: 'post'` (ours or another plugin's) can rewrite the page
+      // after every earlier hook ran, so the emitted file is scanned here too.
+      const htmlHits: string[] = [];
+      for (const item of Object.values(bundle)) {
+        const chunk = item as { fileName?: string };
+        if (!chunk.fileName || !/\.html?$/i.test(chunk.fileName)) continue;
+        const written = join(dir, chunk.fileName);
+        if (!existsSync(written)) continue;
+        const text = readFileSync(written, 'utf8');
+        const found = strict && verifyArtifacts ? findHtmlAttribute(text, attribute) : undefined;
+        if (!found) continue;
+        const before = text.slice(0, found.index);
+        const line = before.split('\n').length;
+        const column = found.index - before.lastIndexOf('\n');
+        htmlHits.push(
+          `  ${chunk.fileName}:${line}:${column} RETAINED_ATTRIBUTE: "${found.spelling}" reaches the emitted HTML, and a strict build serves no test attributes`,
+        );
+      }
+      if (htmlHits.length) {
+        this.error(`[playwright-elements/testids] strict build failed:\n${htmlHits.join('\n')}`);
+      }
       for (const item of Object.values(bundle)) {
         const chunk = item as { fileName?: string; map?: unknown };
         if (!chunk.fileName) continue;

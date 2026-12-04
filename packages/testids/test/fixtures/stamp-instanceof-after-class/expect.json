@@ -1,0 +1,22 @@
+{
+  "title": "Symbol.hasInstance written after the class declaration is refused inside a stamp",
+  "status": "fixed",
+  "reason": "the instanceof proof only inspected members declared in the class body; C[Symbol.hasInstance] = … after the declaration was invisible, and production dropped the hook",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "HasInstance"
+    },
+    "attributes": {
+      "h1": "app-retry-true"
+    }
+  }
+}

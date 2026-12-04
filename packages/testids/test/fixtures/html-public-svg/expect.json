@@ -1,0 +1,11 @@
+{
+  "title": "an SVG file in public/ is covered by the same no-test-attributes contract",
+  "status": "fixed",
+  "reason": "only *.html was scanned in publicDir; Vite copies icon.svg verbatim and serves it as image/svg+xml with the attribute intact",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RETAINED_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

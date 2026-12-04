@@ -1,0 +1,11 @@
+{
+  "title": "a U+0130 before a raw-text element does not shift the scan offsets and hide a later attribute",
+  "status": "fixed",
+  "reason": "the end-tag search lowercased the whole document; İ lowercases to two code units, shifting every later offset, so the attribute after </textarea> was missed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RETAINED_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

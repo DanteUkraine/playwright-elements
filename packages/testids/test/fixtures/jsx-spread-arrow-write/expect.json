@@ -1,0 +1,11 @@
+{
+  "title": "a write through an arrow function assigned to a const mutates the spread object",
+  "status": "fixed",
+  "reason": "mutatingParams only registered named functions, so `const setAttrs = (b) => { b.attrs = … }; setAttrs(box)` was invisible and the spread shipped the runtime key",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h2": "Stamped" },
+    "attributes": { "h2": "app-retry-w1" }
+  }
+}

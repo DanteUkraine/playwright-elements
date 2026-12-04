@@ -1,0 +1,11 @@
+{
+  "title": "a getter behind a shorthand intermediate (const holder = { row }) is still a getter",
+  "status": "fixed",
+  "reason": "the value walk skipped shorthand properties, so holder.row resolved to nothing and retryId(holder.row.id) looked like a data read; production showed Before where E2E showed Read",
+  "expect": {
+    "prod": { "build": "error", "codes": ["SIDE_EFFECT"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Read" },
+    "attributes": { "h1": "app-retry-w2" }
+  }
+}

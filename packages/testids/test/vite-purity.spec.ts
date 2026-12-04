@@ -151,6 +151,11 @@ test.describe('what may be deleted with a stamp', () => {
     'an element access with a string literal key': "const row = { id: 'w1' }; stamp(row['id']);",
     'an element access with a numeric key on a plain object': "const row = { 0: 'w1' }; stamp(row[0]);",
     'a template with a boolean substitution': 'const b = true; stamp(`x-${b}`);',
+    // A shorthand intermediate resolves to the value's own binding.
+    'a field behind a shorthand intermediate': 'const row = { id: \'w1\' }; const holder = { row }; stamp(holder.row.id);',
+    // A local class instance with plain fields reads as data; `readonly` changes nothing.
+    'a readonly field of a local class instance': 'class Cfg { readonly key = \'w1\'; } const cfg = new Cfg(); stamp(cfg.key);',
+    'instanceof a class with an unrelated post-declaration write': 'class C {} C.tag = 1 as never; const o = { a: 1 }; stamp(o instanceof C);',
   };
 
   for (const [name, body] of Object.entries(allowed)) {
@@ -217,6 +222,15 @@ test.describe('what may be deleted with a stamp', () => {
     ['a getter installed by a local function the object is passed to', 'const row = { id: "w1" }; function install(o: any) { Object.defineProperty(o, "id", { get() { return "w2"; } }); } install(row); stamp(row.id);', 'getter'],
     ['a getter installed by a local function through an alias', 'const row = { id: "w1" }; const alias = row; function install(o: any) { Object.defineProperty(o, "id", { get() { return "w2"; } }); } install(alias); stamp(row.id);', 'getter'],
     ['a relational operator on an object', 'declare const o: object; stamp(o < 1);', 'valueOf() or toString()'],
+    // A shorthand intermediate must resolve to the value's binding, or the
+    // accessor hiding behind it is invisible.
+    ['a getter behind a shorthand intermediate', 'const row = { get id() { return \'w2\'; } }; const holder = { row }; stamp(holder.row.id);', 'getter'],
+    // Proxy.revocable(...).proxy carries the same get trap as new Proxy(...).
+    ['a read through Proxy.revocable', 'const r = Proxy.revocable({ id: \'w1\' }, { get(t, k) { return \'w2\'; } }); stamp(r.proxy.id);', 'getter'],
+    // A write after the class declaration installs Symbol.hasInstance just as well.
+    ['`instanceof` a class rewritten with defineProperty after its declaration', 'class C {} Object.defineProperty(C, Symbol.hasInstance, { value: (v: unknown) => true }); stamp({} instanceof C);', 'Symbol.hasInstance'],
+    ['`instanceof` a class with hasInstance assigned after its declaration', 'class C {} C[Symbol.hasInstance] = ((v: unknown) => true) as never; stamp({} instanceof C);', 'Symbol.hasInstance'],
+    // An unrelated post-declaration write on the class does not block instanceof.
   ];
 
   for (const [name, body, reason] of rejected) {

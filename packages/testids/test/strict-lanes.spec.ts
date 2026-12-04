@@ -131,18 +131,22 @@ const withoutComments = (text: string): string => text.replace(/<!--[\s\S]*?-->/
  * Text a browser never parses as markup.
  *
  * The raw-text elements (`textarea`, `title`, `style`, `xmp`, `iframe`,
- * `noembed`, `noframes`, `noscript`, `plaintext`) hold text, so a documentation
- * sample that spells the attribute inside one of them is not an attribute in
- * the page. The scanner knows this; the artifact check has to know it too, or
- * it refuses the very page the browser renders as text. `script` is excluded on
- * purpose: JS chunks legitimately contain the literal `<script>` string, and
- * stripping from there would eat real bundle content.
+ * `noembed`, `noframes`, `noscript`) hold text, so a documentation sample that
+ * spells the attribute inside one of them is not an attribute in the page.
+ * `<plaintext>` has no end tag: everything after it is text, so it is cut at
+ * the next `</body>` (or the end of the artifact). The scanner knows this; the
+ * artifact check has to know it too, or it refuses the very page the browser
+ * renders as text. `script` is excluded on purpose: JS chunks legitimately
+ * contain the literal `<script>` string, and stripping from there would eat
+ * real bundle content.
  */
 const withoutTextContent = (text: string): string =>
-  text.replace(
-    /<(textarea|title|style|xmp|iframe|noembed|noframes|noscript|plaintext)\b[^>]*>[\s\S]*?<\/\1>/gi,
-    '<$1></$1>',
-  );
+  text
+    .replace(
+      /<(textarea|title|style|xmp|iframe|noembed|noframes|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi,
+      '<$1></$1>',
+    )
+    .replace(/<plaintext\b[^>]*>[\s\S]*?(?=<\/body\b|$)/gi, '<plaintext>');
 
 /**
  * The attribute used as an attribute, not mentioned as a word.

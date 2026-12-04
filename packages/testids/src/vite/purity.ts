@@ -139,22 +139,27 @@ export interface MutationFilter {
    * count as a mutation. The stamp proof passes no filter (any write can install
    * a getter); the JSX-spread check passes one that ignores writes to keys other
    * than the policed attribute (`attrs.title = 'updated'` cannot add it).
+   * `write` is the write itself - the assigned member expression, or the whole
+   * keyed-mutator call - so the filter can compare the write's member chain with
+   * the chain of the value being proven (`box.attrs = …` replaces the spread
+   * object outright and is never safe).
    */
-  readonly keyIsSafe?: (key: string | undefined) => boolean;
+  readonly keyIsSafe?: (key: string | undefined, write: Node) => boolean;
 }
 
 export interface MutationTracker {
   /**
-   * The write the program makes into the object bound to this const, if any:
+   * The write the program makes into the object bound to this symbol, if any:
    * a member assignment (`attrs[key] = v`), a `delete`, an `++`/`--`, or a
    * mutator call - through the binding itself, an alias of it at any depth
    * (`const a = row; const b = a; Object.defineProperty(b, 'id', …)`), or a
    * local function the object is passed to - so the node is what a diagnostic
-   * can point at.
+   * can point at. `declaration` is any declaration of the symbol (a variable,
+   * a class for a post-declaration `C[Symbol.hasInstance] = …`).
    */
   readonly mutationOf: (
     symbol: Symbol,
-    declaration: import('typescript').VariableDeclaration,
+    declaration: Node,
     filter?: MutationFilter,
   ) => Node | undefined;
 }
@@ -165,16 +170,30 @@ const KEYED_MUTATORS = new Set(['Object.defineProperty', 'Reflect.defineProperty
 /** Tracks writes into a const's object across the whole source file, aliases included. */
 export const createMutationTracker = (context: MutationTrackerContext): MutationTracker => {
   const { ts, checker, canonical, unwrapped } = context;
-  const mutated = new Map<Symbol, Node | undefined>();
-  const mutatedKeyed = new Map<Symbol, Node | undefined>();
+  // Cached per filter: the keyed filter decides which writes count, so two
+  // callers with different filters must not share a verdict.
+  const mutatedByFilter = new Map<MutationFilter | undefined, Map<Symbol, Node | undefined>>();
   const aliasSets = new Map<Symbol, Set<Symbol>>();
-  const mutatingParamsByFile = new Map<import('typescript').SourceFile, Map<Symbol, Set<number>>>();
+  const mutatingParamsByFilter = new Map<MutationFilter | undefined, Map<import('typescript').SourceFile, Map<Symbol, Set<number>>>>();
 
-  /** The statically known key of a key expression: a literal, or a const bound to one. */
+  const mutatedCache = (filter: MutationFilter | undefined): Map<Symbol, Node | undefined> => {
+    let cache = mutatedByFilter.get(filter);
+    if (!cache) mutatedByFilter.set(filter, (cache = new Map()));
+    return cache;
+  };
+
+  /** The statically known key of a key expression: a literal, a const bound to one, or a `Symbol` member read. */
   const staticKeyArg = (node: Expression): string | undefined => {
     const key = unwrapped(node);
     if (ts.isStringLiteralLike(key) || ts.isNoSubstitutionTemplateLiteral(key) || ts.isNumericLiteral(key)) {
       return key.text;
+    }
+    // `Symbol.hasInstance` and `Symbol['hasInstance']` name the same well-known key.
+    if (ts.isPropertyAccessExpression(key) && !key.questionDotToken && key.expression.getText() === 'Symbol') {
+      return key.name.text;
+    }
+    if (ts.isElementAccessExpression(key) && key.expression.getText() === 'Symbol' && key.argumentExpression) {
+      return staticKeyArg(key.argumentExpression);
     }
     if (ts.isIdentifier(key)) {
       const declaration = canonical(checker.getSymbolAtLocation(key))?.valueDeclaration;
@@ -206,7 +225,7 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
    * connected component, computed to a fixpoint because the declarations can
    * appear in any order.
    */
-  const aliasesOf = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): Set<Symbol> => {
+  const aliasesOf = (symbol: Symbol, declaration: Node): Set<Symbol> => {
     const cached = aliasSets.get(symbol);
     if (cached) return cached;
     const set = new Set<Symbol>([symbol]);
@@ -274,11 +293,11 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
     };
     const keyIsSafe = (node: Expression): boolean => {
       if (!filter?.keyIsSafe) return false;
-      return filter.keyIsSafe(staticMemberKey(node));
+      return filter.keyIsSafe(staticMemberKey(node), node);
     };
-    const argKeyIsSafe = (node: Expression): boolean => {
-      if (!filter?.keyIsSafe) return false;
-      return filter.keyIsSafe(staticKeyArg(node));
+    const argKeyIsSafe = (call: import('typescript').CallExpression): boolean => {
+      if (!filter?.keyIsSafe || !call.arguments[1]) return false;
+      return filter.keyIsSafe(staticKeyArg(call.arguments[1]), call);
     };
     const walk = (node: Node): void => {
       if (found) return;
@@ -288,7 +307,7 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
           // `Object.defineProperty(o, 'title', …)` names its key; a write to a
           // safe key cannot add the policed attribute. The other mutators can
           // carry it (a source object, a prototype) and always count.
-          if (KEYED_MUTATORS.has(callee) && node.arguments[1] && argKeyIsSafe(node.arguments[1])) {
+          if (KEYED_MUTATORS.has(callee) && argKeyIsSafe(node)) {
             // fall through to the children
           } else {
             found = node;
@@ -327,26 +346,55 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
     return found;
   };
 
+  /** Every identifier a parameter binds, destructuring included: `function f({ box })` binds `box`. */
+  const paramSymbols = (parameter: import('typescript').ParameterDeclaration): Symbol[] => {
+    const out: Symbol[] = [];
+    const walk = (name: import('typescript').BindingName): void => {
+      if (ts.isIdentifier(name)) {
+        const symbol = canonical(checker.getSymbolAtLocation(name));
+        if (symbol) out.push(symbol);
+        return;
+      }
+      for (const element of name.elements) {
+        if (ts.isBindingElement(element)) walk(element.name);
+      }
+    };
+    walk(parameter.name);
+    return out;
+  };
+
   /**
    * The parameters each local function writes into, so a call that passes the
    * stamped object to it counts as a write: `function install(o) {
-   * Object.defineProperty(o, 'id', { get }) } install(row)`. A parameter passed
-   * on to another mutating function mutates too, so this is a fixpoint.
+   * Object.defineProperty(o, 'id', { get }) } install(row)`. An arrow assigned to
+   * a const (`const install = (o) => { … }`) is the same function, a write
+   * through an alias of the parameter (`const c = b; c.x = …`) is the same
+   * write, and a destructured parameter (`function f({ box }) { box.attrs = … }`)
+   * writes into the object passed at that position. A parameter passed on to
+   * another mutating function mutates too, so this is a fixpoint. The filter
+   * decides which writes count, exactly as for direct writes.
    */
-  const mutatingParams = (file: import('typescript').SourceFile): Map<Symbol, Set<number>> => {
-    const cached = mutatingParamsByFile.get(file);
+  const mutatingParams = (
+    file: import('typescript').SourceFile,
+    filter: MutationFilter | undefined,
+  ): Map<Symbol, Set<number>> => {
+    let byFile = mutatingParamsByFilter.get(filter);
+    if (!byFile) mutatingParamsByFilter.set(filter, (byFile = new Map()));
+    const cached = byFile.get(file);
     if (cached) return cached;
-    const functions = new Map<Symbol, { params: Symbol[]; body: Node | undefined }>();
+    const functions = new Map<Symbol, { params: Symbol[]; paramDecls: Node[]; body: Node | undefined }>();
     const collect = (node: Node): void => {
       if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
-        const symbol = node.name && ts.isIdentifier(node.name) ? canonical(checker.getSymbolAtLocation(node.name)) : undefined;
+        // Named function, or a function expression / arrow assigned to a const.
+        const named = node.name && ts.isIdentifier(node.name) ? node.name : undefined;
+        const variable =
+          !named && ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name) ? node.parent.name : undefined;
+        const nameIdentifier = named ?? variable;
+        const symbol = nameIdentifier ? canonical(checker.getSymbolAtLocation(nameIdentifier)) : undefined;
         if (symbol) {
           functions.set(symbol, {
-            params: node.parameters
-              .map((parameter) =>
-                ts.isIdentifier(parameter.name) ? canonical(checker.getSymbolAtLocation(parameter.name)) : undefined,
-              )
-              .filter((param): param is Symbol => param !== undefined),
+            params: node.parameters.flatMap(paramSymbols),
+            paramDecls: [...node.parameters],
             body: node.body,
           });
         }
@@ -358,7 +406,9 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
     for (const [fn, info] of functions) {
       const indexes = new Set<number>();
       info.params.forEach((param, index) => {
-        if (info.body && writeInto(new Set([param]), info.body, undefined)) indexes.add(index);
+        const decl = info.paramDecls[index];
+        const targets = decl ? aliasesOf(param, decl) : new Set<Symbol>([param]);
+        if (info.body && writeInto(targets, info.body, filter)) indexes.add(index);
       });
       if (indexes.size) mutated.set(fn, indexes);
     }
@@ -391,21 +441,21 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
         if (indexes.size) mutated.set(fn, indexes);
       }
     }
-    mutatingParamsByFile.set(file, mutated);
+    byFile.set(file, mutated);
     return mutated;
   };
 
   const mutationOf = (
     symbol: Symbol,
-    declaration: import('typescript').VariableDeclaration,
+    declaration: Node,
     filter?: MutationFilter,
   ): Node | undefined => {
-    const cache = filter ? mutatedKeyed : mutated;
+    const cache = mutatedCache(filter);
     const cached = cache.get(symbol);
     if (cached !== undefined || cache.has(symbol)) return cached;
     const aliases = aliasesOf(symbol, declaration);
     const file = declaration.getSourceFile();
-    const functions = mutatingParams(file);
+    const functions = mutatingParams(file, filter);
     const rootsAt = (node: Expression): boolean => {
       const owner = symbolOf(node);
       return owner !== undefined && aliases.has(owner);
@@ -417,11 +467,11 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
     };
     const keyIsSafe = (node: Expression): boolean => {
       if (!filter?.keyIsSafe) return false;
-      return filter.keyIsSafe(staticMemberKey(node));
+      return filter.keyIsSafe(staticMemberKey(node), node);
     };
-    const argKeyIsSafe = (node: Expression): boolean => {
-      if (!filter?.keyIsSafe) return false;
-      return filter.keyIsSafe(staticKeyArg(node));
+    const argKeyIsSafe = (call: import('typescript').CallExpression): boolean => {
+      if (!filter?.keyIsSafe || !call.arguments[1]) return false;
+      return filter.keyIsSafe(staticKeyArg(call.arguments[1]), call);
     };
     let found: Node | undefined;
     const walk = (node: Node): void => {
@@ -431,7 +481,7 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
         if (MUTATORS.has(callee)) {
           // A keyed mutator naming a safe key cannot add the policed attribute;
           // the other mutators can carry it and always count.
-          if (!(KEYED_MUTATORS.has(callee) && node.arguments[1] && argKeyIsSafe(node.arguments[1]))) {
+          if (!(KEYED_MUTATORS.has(callee) && argKeyIsSafe(node))) {
             found = node;
             return;
           }
@@ -440,14 +490,31 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
         // A local function the object is passed to, at an index it writes into:
         // `install(row)` runs `Object.defineProperty(o, …)` on row's object.
+        // A destructured parameter is fed by an object literal (`install({ box })`),
+        // so the argument's properties are checked for the target too.
         const callee = canonical(checker.getSymbolAtLocation(node.expression));
         const indexes = callee ? functions.get(callee) : undefined;
         if (indexes) {
           for (const index of indexes) {
             const arg = node.arguments[index];
-            if (arg && rootsAt(arg)) {
+            if (!arg) continue;
+            if (rootsAt(arg)) {
               found = node;
               return;
+            }
+            const argNode = unwrapped(arg);
+            if (ts.isObjectLiteralExpression(argNode)) {
+              const carries = argNode.properties.some((property) => {
+                if (ts.isShorthandPropertyAssignment(property)) {
+                  const valueSymbol = checker.getShorthandAssignmentValueSymbol(property);
+                  return valueSymbol !== undefined && aliases.has(canonical(valueSymbol) ?? valueSymbol);
+                }
+                return ts.isPropertyAssignment(property) && rootsAt(property.initializer);
+              });
+              if (carries) {
+                found = node;
+                return;
+              }
             }
           }
         }
@@ -580,6 +647,8 @@ export const makePurityProver = (context: PurityContext) => {
   /** The object literals a value can hold, and whether the value can change under us. */
   interface Reached {
     readonly literals: readonly import('typescript').ObjectLiteralExpression[];
+    /** Local class declarations a `new` produced, so instance members can be inspected. */
+    readonly classes?: readonly import('typescript').ClassDeclaration[];
     /** The binding may hold something else at stamp time, so no literal clears it. */
     readonly reassignable: boolean;
   }
@@ -607,13 +676,24 @@ export const makePurityProver = (context: PurityContext) => {
     if (depth > 6) return NONE;
     const node = unwrapped(expression);
     if (ts.isObjectLiteralExpression(node)) return { literals: [node], reassignable: false };
-    // A constructed value can run code on every read: `new Proxy(target,
-    // handler)` runs the handler's `get` trap for `proxy.id`, and the checker
-    // sees only the target's type, so no literal can clear the read.
-    if (ts.isNewExpression(node)) return { literals: [], reassignable: true };
+    if (ts.isNewExpression(node)) {
+      // A constructed value can run code on every read: `new Proxy(target,
+      // handler)` runs the handler's `get` trap for `proxy.id`, and the checker
+      // sees only the target's type, so no literal can clear the read. A LOCAL
+      // class is different: its instance members are right there, and a plain
+      // field (`readonly key = 'w1'`) reads as data - only an accessor runs.
+      const callee = unwrapped(node.expression);
+      const calleeSymbol = ts.isIdentifier(callee) ? canonical(checker.getSymbolAtLocation(callee)) : undefined;
+      const classDecl = calleeSymbol?.valueDeclaration;
+      if (classDecl && ts.isClassDeclaration(classDecl)) {
+        return { literals: [], classes: [classDecl], reassignable: false };
+      }
+      return { literals: [], reassignable: true };
+    }
 
     const union = (values: readonly Reached[]): Reached => ({
       literals: values.flatMap((value) => value.literals),
+      classes: values.flatMap((value) => value.classes ?? []),
       reassignable: values.some((value) => value.reassignable),
     });
 
@@ -649,6 +729,17 @@ export const makePurityProver = (context: PurityContext) => {
       const fromLiterals: Reached[] = [];
       for (const literal of base.literals) {
         for (const property of literal.properties) {
+          // `const holder = { row }`: the shorthand's value is the binding `row`
+          // names, so `holder.row` reaches row's object and its accessors.
+          if (ts.isShorthandPropertyAssignment(property)) {
+            if (wanted === undefined || property.name.text !== wanted) continue;
+            const valueSymbol = checker.getShorthandAssignmentValueSymbol(property);
+            const valueDecl = valueSymbol?.valueDeclaration;
+            if (valueDecl && ts.isVariableDeclaration(valueDecl) && valueDecl.initializer) {
+              fromLiterals.push(objectValues(valueDecl.initializer, depth + 1));
+            }
+            continue;
+          }
           if (!ts.isPropertyAssignment(property)) continue;
           if (wanted === undefined || memberName(property.name) !== wanted) continue;
           fromLiterals.push(objectValues(property.initializer, depth + 1));
@@ -665,6 +756,9 @@ export const makePurityProver = (context: PurityContext) => {
     }
 
     if (ts.isCallExpression(node) && !node.questionDotToken) {
+      // `Proxy.revocable(target, handler).proxy` reads through the handler's
+      // get trap on every member read; the checker sees only the target's type.
+      if (node.expression.getText().startsWith('Proxy.')) return { literals: [], reassignable: true };
       // A local helper that builds the value: `getRow()` returns the literal.
       const declaration = canonical(checker.getSymbolAtLocation(node.expression))?.valueDeclaration;
       const body =
@@ -728,6 +822,24 @@ export const makePurityProver = (context: PurityContext) => {
         if (wanted !== undefined && memberName(property.name) !== wanted) continue;
         if (ts.isGetAccessorDeclaration(property)) return true;
         if (ts.isPropertyAssignment(property)) break;
+      }
+    }
+    // Instance members of a local class a `new` produced: a plain field reads
+    // as data, an accessor runs - a base class may hide one, and a computed
+    // member name could be the accessor under any name.
+    for (const cls of reach.classes ?? []) {
+      if ((cls.heritageClauses ?? []).length > 0) return true;
+      for (const member of cls.members) {
+        const nameNode = (member as { name?: import('typescript').PropertyName }).name;
+        if (!nameNode) continue;
+        const memberKey = memberName(nameNode);
+        if (memberKey === undefined) return true;
+        if (wanted !== undefined && memberKey !== wanted) continue;
+        const isStatic =
+          ts.canHaveModifiers(member) &&
+          (ts.getModifiers(member) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword);
+        if (isStatic) continue;
+        if (ts.isGetAccessorDeclaration(member)) return true;
       }
     }
     return false;
@@ -954,7 +1066,16 @@ export const makePurityProver = (context: PurityContext) => {
             return key === 'unknown' || key === 'hasInstance';
           }) ?? false;
         const hasHeritage = (localClass?.heritageClauses ?? []).length > 0;
-        if (!localClass || customHasInstance || hasHeritage) {
+        // A write after the class declaration (`C[Symbol.hasInstance] = fn`,
+        // `Object.defineProperty(C, Symbol.hasInstance, …)`) installs the hook
+        // just as well; only a statically named, non-hasInstance key is safe.
+        const classRewritten =
+          localClass && rightSymbol
+            ? mutationTracker.mutationOf(rightSymbol, localClass, {
+                keyIsSafe: (key) => key !== undefined && key !== 'hasInstance',
+              }) !== undefined
+            : false;
+        if (!localClass || customHasInstance || hasHeritage || classRewritten) {
           return reject(
             node.right,
             `"${sourceText(node)}" applies \`instanceof\` to a right operand whose Symbol.hasInstance may be user code; move it before the element`,

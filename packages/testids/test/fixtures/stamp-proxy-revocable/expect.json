@@ -1,0 +1,11 @@
+{
+  "title": "a read through Proxy.revocable(…).proxy runs the get trap and is refused",
+  "status": "fixed",
+  "reason": "only `new Proxy(…)` was treated as trap-carrying; Proxy.revocable(…).proxy resolved to no literal and the read passed, so production dropped the trap the E2E lane ran",
+  "expect": {
+    "prod": { "build": "error", "codes": ["SIDE_EFFECT"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "ProxyGet" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

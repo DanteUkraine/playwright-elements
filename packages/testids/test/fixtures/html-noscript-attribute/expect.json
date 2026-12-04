@@ -1,0 +1,11 @@
+{
+  "title": "an attribute inside <noscript> fails the strict build (it is DOM with scripting disabled)",
+  "status": "fixed",
+  "reason": "noscript was in the raw-text set, but a browser with JavaScript disabled parses its content as markup, so Chromium found noscript-marker in the production DOM",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RETAINED_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}
