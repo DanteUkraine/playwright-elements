@@ -143,6 +143,8 @@ test.describe('what may be deleted with a stamp', () => {
     // A local class without Symbol.hasInstance and without a base class uses
     // OrdinaryHasInstance; a plain-data left operand has no trap in its chain.
     'instanceof a local class without a custom hasInstance': 'class Plain {} const o = { a: 1 }; stamp(o instanceof Plain);',
+    // A computed member naming a different well-known symbol is not hasInstance.
+    'instanceof a class with an unrelated computed symbol member': 'class Iter { [Symbol.iterator](): any { return null; } } const o = { a: 1 }; stamp(o instanceof Iter);',
     // An element access whose key is a const bound to a literal reads the same
     // member as the spelled-out form.
     'an element access with a const key': "const row = { id: 'w1' }; const key = 'id'; stamp(row[key]);",

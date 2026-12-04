@@ -607,6 +607,10 @@ export const makePurityProver = (context: PurityContext) => {
     if (depth > 6) return NONE;
     const node = unwrapped(expression);
     if (ts.isObjectLiteralExpression(node)) return { literals: [node], reassignable: false };
+    // A constructed value can run code on every read: `new Proxy(target,
+    // handler)` runs the handler's `get` trap for `proxy.id`, and the checker
+    // sees only the target's type, so no literal can clear the read.
+    if (ts.isNewExpression(node)) return { literals: [], reassignable: true };
 
     const union = (values: readonly Reached[]): Reached => ({
       literals: values.flatMap((value) => value.literals),
@@ -928,16 +932,26 @@ export const makePurityProver = (context: PurityContext) => {
         const rightSymbol = ts.isIdentifier(right) ? canonical(checker.getSymbolAtLocation(right)) : undefined;
         const rightClass = rightSymbol?.valueDeclaration;
         const localClass = rightClass && ts.isClassDeclaration(rightClass) ? rightClass : undefined;
+        /**
+         * The key a computed member name evaluates to when it is a `Symbol` read:
+         * `[Symbol.hasInstance]` and `[Symbol['hasInstance']]` are the same key.
+         * A computed name that cannot be resolved could still be that key, so it
+         * counts too - only a resolvable key that is NOT hasInstance is cleared.
+         */
+        const symbolKeyOf = (expr: Expression): string | undefined | 'unknown' => {
+          const key = unwrapped(expr);
+          if (ts.isPropertyAccessExpression(key) && key.expression.getText() === 'Symbol') return key.name.text;
+          if (ts.isElementAccessExpression(key) && key.expression.getText() === 'Symbol') {
+            return staticAccessKey(key.argumentExpression) ?? 'unknown';
+          }
+          return 'unknown';
+        };
         const customHasInstance =
           localClass?.members.some((member) => {
             const name = (member as { name?: import('typescript').PropertyName }).name;
             if (!name || !ts.isComputedPropertyName(name)) return false;
-            const expr = unwrapped(name.expression);
-            return (
-              ts.isPropertyAccessExpression(expr) &&
-              expr.expression.getText() === 'Symbol' &&
-              expr.name.text === 'hasInstance'
-            );
+            const key = symbolKeyOf(name.expression);
+            return key === 'unknown' || key === 'hasInstance';
           }) ?? false;
         const hasHeritage = (localClass?.heritageClauses ?? []).length > 0;
         if (!localClass || customHasInstance || hasHeritage) {
