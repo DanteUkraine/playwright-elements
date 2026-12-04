@@ -29,11 +29,20 @@ test.afterEach(() => {
 
 const codesOf = (diagnostics: readonly { code: string }[]): string[] => diagnostics.map((d) => d.code);
 
+/**
+ * Asserts the exit code and, on a mismatch, shows what the run printed. An exit
+ * code outside the documented table is only diagnosable through the CLI's own
+ * output, which the parsed diagnostics do not carry.
+ */
+const expectStatus = (result: { status: number; stderr: string }, expected: number): void => {
+  expect(result.status, `generate-registry exited ${result.status}; stderr:\n${result.stderr.trim()}`).toBe(expected);
+};
+
 test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', () => {
   test('ARGUMENTS: a non data-* attribute name is rejected before any work', () => {
     const f = fixture({ 'src/a.testids.ts': BASIC_TESTIDS });
     const result = f.runJson('generate', '--attribute', 'Test-Id');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toEqual(['ARGUMENTS']);
     expect(result.diagnostics[0].message).toContain('data-*');
     expect(f.exists('src/testIds/registry.generated.ts')).toBe(false);
@@ -42,7 +51,7 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
   test('ARGUMENTS: migrate without --from names the required flag', () => {
     const f = fixture({ 'src/a.testids.ts': BASIC_TESTIDS });
     const result = f.runJson('migrate');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toEqual(['ARGUMENTS']);
     expect(result.diagnostics[0].message).toContain('--from');
   });
@@ -50,7 +59,7 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
   test('TSCONFIG: a missing project file is reported with the path it looked for', () => {
     const f = fixture({ 'src/a.testids.ts': BASIC_TESTIDS });
     const result = f.runJson('generate', '--project', 'nope.json');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toEqual(['TSCONFIG']);
     expect(result.diagnostics[0].message).toContain('tsconfig not found');
     expect(result.diagnostics[0].location).toContain('nope.json');
@@ -60,7 +69,7 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
     const f = makeFixture({ 'tsconfig.json': '{ "compilerOptions": ', 'src/a.testids.ts': BASIC_TESTIDS }, { tsconfig: false });
     fixtures.push(f);
     const result = f.runJson('generate');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toEqual(['TSCONFIG']);
     expect(result.diagnostics[0].location).toContain('tsconfig.json');
     expect(result.diagnostics[0].message).toBe('Expression expected.');
@@ -73,7 +82,7 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
       { tsconfig: { compilerOptions: { target: 'nope', jsx: 'nope' }, include: ['src'] } },
     );
     const result = f.runJson('generate');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toEqual(['TSCONFIG', 'TSCONFIG']);
     expect(result.diagnostics.map((entry) => entry.message).join('\n')).toContain("'--jsx'");
     expect(result.diagnostics.map((entry) => entry.message).join('\n')).toContain("'--target'");
@@ -85,7 +94,7 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
     const f = makeFixture({ 'src/a.test.ts': 'export const nothing = 1;\n' }, { tsconfig: false });
     fixtures.push(f);
     const result = f.runJson('generate');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toEqual(['NO_SOURCES']);
     expect(f.exists('src/testIds/registry.generated.ts')).toBe(false);
   });
@@ -93,7 +102,7 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
   test('SYNTAX: a parse error stops the run with file:line:col of the broken source', () => {
     const f = fixture({ 'src/a.testids.ts': 'export const hero = defineTestId(\n' });
     const result = f.runJson('generate');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toContain('SYNTAX');
     expect(result.diagnostics[0].location).toMatch(/a\.testids\.ts:\d+:\d+/);
     expect(f.exists('src/testIds/registry.generated.ts')).toBe(false);
@@ -113,7 +122,7 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
       encoding: 'utf8',
       timeout: 60_000,
     });
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     const diagnostics = JSON.parse(result.stderr) as { code: string; message: string }[];
     expect(diagnostics.map((d) => d.code)).toEqual(['TYPESCRIPT_MISSING']);
     expect(diagnostics[0].message).toContain('npm install -D typescript');
@@ -164,7 +173,7 @@ export const hero = ${declaration};
 `,
       });
       const result = f.runJson('generate');
-      expect(result.status).toBe(2);
+      expectStatus(result, 2);
       expect(codesOf(result.diagnostics)).toContain(code);
       expect(result.diagnostics[0].message).toContain(message);
       expect(result.diagnostics[0].location).toMatch(/a\.testids\.ts:\d+:\d+/);
@@ -179,7 +188,7 @@ export const hero = defineTestId('app.hero', { type: 'factory', keySamples: [-1,
 `,
     });
     const result = f.runJson('generate');
-    expect(result.status).toBe(0);
+    expectStatus(result, 0);
     expect(result.diagnostics).toEqual([]);
     // Samples are validated, not emitted: the factory is what reaches the artifact.
     expect(f.read('src/testIds/registry.generated.ts')).toContain('factory<"app.hero">');
@@ -192,7 +201,7 @@ export const hero = defineTestId('app.hero', { type: 'nope' })
 `,
     });
     const result = f.runJson('generate');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toContain('DECLARATION_TYPE');
     expect(result.diagnostics[0].location).toMatch(/a\.testids\.ts:\d+:\d+/);
     expect(result.diagnostics[0].message).toContain('factory');
@@ -207,7 +216,7 @@ export const heroLocation = defineTestIdScope({ name: 'not a name', parent: 'app
 `,
     });
     const result = f.runJson('generate');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toContain('DECLARATION_SCOPE');
     expect(result.diagnostics[0].message).toContain('exact');
   });
@@ -219,7 +228,7 @@ export const hero = defineTestId('app.hero', { type: 'factory', type: 'bare' })
 `,
     });
     const result = f.runJson('generate');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toContain('DUPLICATE_OPTION');
     expect(result.diagnostics[0].related, 'the first occurrence is the related location').toBeDefined();
   });
@@ -232,7 +241,7 @@ export const two = defineTestId('app.two', { value: 'shared-marker' })
 `,
     });
     const result = f.runJson('generate');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toContain('DUPLICATE_VALUE');
     expect(result.diagnostics[0].message).toContain('shared-marker');
     expect(result.diagnostics[0].related).toBeDefined();
@@ -246,7 +255,7 @@ export const other = defineTestId('shop.other', { value: 'unrelated-value' })
 `,
     });
     const result = f.runJson('generate');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toContain('INVALID_ALIAS');
     expect(result.diagnostics[0].message).toContain('shop.other');
   });
@@ -262,7 +271,7 @@ export const ids = {
 `,
     });
     const result = f.runJson('migrate', '--from', 'legacy.ts');
-    expect(result.status).toBe(2);
+    expectStatus(result, 2);
     expect(codesOf(result.diagnostics)).toContain('MIGRATE_ALIAS');
     expect(result.diagnostics[0].message).toContain('never-declared');
   });

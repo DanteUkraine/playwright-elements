@@ -14,6 +14,13 @@ export const BIN = resolve(__dirname, '../lib/cli/generate-registry.js');
 const PKG_ROOT = resolve(__dirname, '..');
 const REPO_TYPESCRIPT = resolve(__dirname, '../../../node_modules/typescript');
 
+export interface JsonResult {
+  readonly status: number;
+  readonly diagnostics: { code: string; message: string; location?: string; related?: string }[];
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
 export interface Fixture {
   readonly cwd: string;
   write(file: string, content: string): void;
@@ -21,7 +28,7 @@ export interface Fixture {
   exists(file: string): boolean;
   mtime(file: string): number;
   run(...args: string[]): { status: number; stdout: string; stderr: string };
-  runJson(...args: string[]): { status: number; diagnostics: { code: string; message: string; location?: string; related?: string }[] };
+  runJson(...args: string[]): JsonResult;
   cleanup(): void;
 }
 
@@ -51,7 +58,7 @@ export function makeFixture(files: Record<string, string> = {}, opts: { tsconfig
     if (result.error) throw result.error;
     return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
   };
-  const runJson = (...args: string[]) => {
+  const runJson = (...args: string[]): JsonResult => {
     const result = run(...args, '--format', 'json');
     let diagnostics: { code: string; message: string; location?: string; related?: string }[] = [];
     try {
@@ -59,7 +66,9 @@ export function makeFixture(files: Record<string, string> = {}, opts: { tsconfig
     } catch {
       // leave empty
     }
-    return { status: result.status, diagnostics };
+    // The raw streams travel with the parsed diagnostics: an exit code the
+    // contract does not explain can only be read from what the CLI printed.
+    return { status: result.status, diagnostics, stdout: result.stdout, stderr: result.stderr };
   };
   return {
     cwd,
