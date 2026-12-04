@@ -1,0 +1,20 @@
+{
+  "title": "a static getter behind a computed member name keeps the re-exporting module running in both lanes",
+  "status": "fixed",
+  "reason": "`static get [name]()` with `const name = 'boot'` runs when `Init.boot` is read at module evaluation; the read counted as inert, so production showed Original where E2E showed Initialized",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "title": "Initialized"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    }
+  }
+}

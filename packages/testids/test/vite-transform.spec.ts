@@ -722,6 +722,9 @@ test.describe('import-time code beyond an expression statement', () => {
     // A property read runs an accessor: `Init.boot` executes the static getter
     // when the module evaluates, so the module is not declaration-only.
     'a static getter read at evaluation': "export class Init {\n  static get boot(): number {\n    document.title = 'Initialized';\n    return 1;\n  }\n}\nexport const boot = Init.boot;",
+    'a static getter behind a computed member name': "const name = 'boot';\nexport class Init {\n  static get [name](): number {\n    document.title = 'Initialized';\n    return 1;\n  }\n}\nexport const boot = Init.boot;",
+    'a computed member name that cannot be resolved': "declare const name: string;\nexport class Init {\n  static get [name](): number {\n    document.title = 'Initialized';\n    return 1;\n  }\n}\nexport const boot = Init.boot;",
+    'a literal accessor behind a computed key': "const name = 'boot';\nexport const Init = {\n  get [name](): number {\n    document.title = 'Initialized';\n    return 1;\n  },\n};\nexport const boot = Init.boot;",
     'a literal getter read at evaluation': "export const Init = {\n  get boot(): number {\n    document.title = 'Initialized';\n    return 1;\n  },\n};\nexport const boot = Init.boot;",
     'a getter reached through a heritage chain': "class Base {\n  static get boot(): number {\n    document.title = 'Initialized';\n    return 1;\n  }\n}\nexport class Init extends Base {}\nexport const boot = Init.boot;",
     'an element read with a computed key': "export const bag: Record<string, number> = {};\nexport const boot = bag[document.title = 'Initialized'];",
@@ -771,6 +774,7 @@ test.describe('import-time code beyond an expression statement', () => {
     'declarations and an empty statement': "export function helper(): number { return 1; }\nexport interface Tag { a: string }\nexport type Alias = string;\n;\nexport const marker = 1;",
     'an ambient namespace': "declare namespace Amb { const x: number; }\nexport const marker = 1;",
     'a namespace with only declarations': "namespace N {\n  export const x = 1;\n}\nexport const marker = 2;",
+    'a computed member that names a different key than the read': "const name = 'other';\nexport class Init {\n  static get [name](): number {\n    return 1;\n  }\n}\nexport const value = Init.boot;",
   })) {
     test(`inert: ${name} still leaves the graph`, async () => {
       const code = await rewritten({ 'src/tick.ts': TICK(effect), 'src/barrel.ts': BARREL, 'src/App.tsx': APP }, 'src/App.tsx');

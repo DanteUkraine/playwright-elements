@@ -1174,6 +1174,37 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name))
             ? name.text
             : undefined;
+        /**
+         * The key a computed member name evaluates to when it is statically
+         * knowable: `[name]` with `const name = 'boot'` names `boot`. A computed
+         * name that cannot be resolved could be any key - including the one
+         * being read - and counts as that key.
+         */
+        const computedMemberKey = (expression: import('typescript').Expression): string | undefined => {
+          const value = unwrapped(ts, expression);
+          if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value) || ts.isNumericLiteral(value)) {
+            return value.text;
+          }
+          if (ts.isIdentifier(value) && canResolve) {
+            const declaration = canonical(checker.getSymbolAtLocation(value))?.valueDeclaration;
+            if (
+              declaration &&
+              ts.isVariableDeclaration(declaration) &&
+              declaration.initializer &&
+              (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+            ) {
+              return computedMemberKey(declaration.initializer);
+            }
+          }
+          return undefined;
+        };
+        /** The name a member/property declares, computed names included when resolvable. */
+        const declaredName = (name: import('typescript').PropertyName | undefined): string | undefined => {
+          const direct = propertyNameText(name);
+          if (direct !== undefined) return direct;
+          if (name && ts.isComputedPropertyName(name)) return computedMemberKey(name.expression);
+          return undefined;
+        };
         const isPrimitiveLiteral = (node: import('typescript').Expression): boolean =>
           ts.isStringLiteralLike(node) || ts.isNumericLiteral(node) ||
           node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword ||
@@ -1184,10 +1215,13 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           propName: string,
         ): boolean => {
           for (const property of literal.properties) {
-            const name = propertyNameText(property.name);
+            const name = declaredName(property.name);
+            // A computed key that cannot be resolved could be `propName` and
+            // could hold an accessor under it.
+            if (name === undefined) return true;
             if (name !== propName) continue;
             if (ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property)) return true;
-            // A spread or a computed key can carry an accessor under any name.
+            // A spread can carry an accessor under any name.
             if (ts.isSpreadAssignment(property)) return true;
             if (property.name && ts.isComputedPropertyName(property.name)) return true;
             return false;
@@ -1200,7 +1234,15 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             // A base class can hold the accessor on the class's own prototype chain.
             if ((declaration.heritageClauses ?? []).length > 0) return true;
             for (const member of declaration.members) {
-              if (propertyNameText((member as { name?: import('typescript').PropertyName }).name) !== propName) {
+              const nameNode = (member as { name?: import('typescript').PropertyName }).name;
+              // A semicolon member declares nothing.
+              if (!nameNode) continue;
+              const name = declaredName(nameNode);
+              // A computed name that cannot be resolved could be `propName`
+              // (`static get [name]()` with `const name = 'boot'` reads as
+              // `Init.boot` and runs the accessor at module evaluation).
+              if (name === undefined) return true;
+              if (name !== propName) {
                 continue;
               }
               const isStatic =
