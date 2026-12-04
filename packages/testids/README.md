@@ -244,6 +244,9 @@ shebang; works on Node ≥ 22 and Bun, from npm scripts or `npx`):
 npx generate-registry            # scans the nearest tsconfig project (fallback: src/)
 npx generate-registry check      # CI: read-only, exit 1 when out of date or missing
 npx generate-registry --project packages/app/tsconfig.json --out packages/app/src/registry.generated.ts
+# a solution-style root tsconfig (files: [] + references) is followed
+# automatically: each referenced project is analyzed with its own path/alias
+# resolution, so reference order never changes the generated registry
 npx generate-registry --attribute data-pw --no-selectors
 npx generate-registry migrate --from src/testIds/index.ts   # legacy ids registry -> declarations
 npx generate-registry discover   # JSX inventory: registered | candidate | missing | unresolved
@@ -462,14 +465,19 @@ Two consequences worth knowing before a release:
   `<noscript>` is NOT raw text here: with scripting disabled the browser parses
   its content as markup, so its attributes become real DOM and are scanned. A
   `DATA-TESTID` written in `index.html` still fails with `index.html:line:col` -
-  and the emitted HTML file is scanned on disk too, so an attribute injected by
-  a `transformIndexHtml` hook with `order: 'post'` is caught as well. The same
+  and the final HTML asset is scanned in memory in `generateBundle` (`order:
+  'post'`, after every `transformIndexHtml` hook ran — so a post-order injection
+  is caught even with `build.write: false`; the on-disk file in `writeBundle`
+  stays as a backstop). The same
   holds for HTML and SVG files under `public/` (symlinked directories included),
   which Vite copies to the output after `generateBundle` and which are scanned
   as sources (`public/…:line:col`); `build.copyPublicDir: false` disables the
   scan because nothing is copied. In a multi-page build the analysis starts at
   the module scripts of every HTML input, so `<SCRIPT SRC=/src/x.tsx>` (any case,
-  quoted or not) is covered and a file no page imports is never analysed.
+  quoted or not) is covered, a page-relative `src="./main.tsx"` in
+  `admin/index.html` resolves to `admin/main.tsx` while `/src/x.tsx` resolves
+  against the Vite root, `data-src` is not a `src`, and a file no page imports is
+  never analysed.
 - One statement is decided once. Two declarators in one `const` can leave through
   different passes (a `defineTestId` declaration and a stamp-only key): either
   every declarator goes and the statement goes with them, or the survivors keep a
@@ -891,9 +899,12 @@ The resolved strip flag, exposed so consumers can assert on it.
 
 #### `quote(value: string): string`
 
-Quotes a value for a CSS attribute selector, escaping backslashes and
-double-quotes, then wrapping in double quotes. Useful when building custom
-selectors.
+Quotes a value for a CSS attribute selector, escaping backslashes, double-quotes
+and control characters (U+0001–U+001F, U+007F as `\XX ` hex escapes), then
+wrapping in double quotes. Useful when building custom selectors. Throws on
+U+0000: it has no CSS spelling (`\00` decodes to U+FFFD), so no selector can
+express it and the value is rejected explicitly instead of matching the wrong
+element.
 
 ### Selectors
 

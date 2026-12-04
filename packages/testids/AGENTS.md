@@ -140,6 +140,12 @@ npx generate-registry --version           # prints package version
   tsconfig (`"files": []` + `references`) is followed automatically — no
   explicit `--project` needed — and the flags may precede the command:
   `generate-registry --project tsconfig.json --out registry.ts` runs generate.
+  Each referenced project is analyzed with its OWN resolution context (one
+  ts.Program per project, references given as `./app` or `./app/tsconfig.json`
+  both work, nested references are followed), so two subprojects may map the
+  same alias (`@kit`) to different modules without the reference order changing
+  the result; a declarations file shared by several projects is counted once,
+  and two independent declarations of one ID still fail with `DUPLICATE_PATH`.
 - generate/check keep stdout EMPTY on success; diagnostics go to stderr.
   Exit codes: `0` success · `1` check drift/missing (`OUT_OF_DATE`) · `2`
   arguments/declarations/incomplete migration, and any project file the
@@ -159,7 +165,9 @@ npx generate-registry --version           # prints package version
   `note` and never costs it its `aliasPrefixes`; pending aliases are resolved
   by dot path, so a moved or annotated declaration keeps its directed alias. Unsupported expressions →
   `MIGRATE_UNSUPPORTED`, result marked `incomplete: true`, exit 2, source file
-  untouched. Syntax errors → `MIGRATE_SYNTAX`, exit 2.
+  untouched. Values and prefixes that are empty, whitespace-only, or (factory)
+  end in a hyphen are diagnosed the same way — exactly the records `generate`
+  refuses — with coordinates. Syntax errors → `MIGRATE_SYNTAX`, exit 2.
 - `discover`: JSX inventory with statuses `registered` (statically bound to a
   registry entry) | `candidate` (raw `data-testid` literal, literal `sid(...)`)
   | `missing` (interactive element/component without a recognized stamp) |
@@ -249,7 +257,16 @@ export default defineConfig({
   `Object.defineProperties`, `Object.assign`, `Object.setPrototypeOf`,
   `Reflect.defineProperty`/`set`/`deleteProperty`, `delete x.y`, `x.y = …` — a
   `const` keeps its binding, not its contents), and what a component receives as a
-  prop. A component is whatever its JSX tag resolves to, so `function View(…)` and
+  prop. Proxies and effectful constructors are refused too: `new Proxy(…)`,
+  `Proxy.revocable(…).proxy` and `Proxy['revocable'](…).proxy` run a get trap on
+  every read, and a local class whose constructor `return`s anything but `this`
+  or calls a mutator on `this` (`Object.defineProperty(this, 'id', { get })`)
+  changes what `new` produced — a plain `readonly` field in the class body does
+  not clear that. Writes reach the stamped object through alias chains AND through
+  shorthand members (`const holder = { row }; Object.defineProperty(holder.row,
+  'id', …)` writes into row's object; `holder.attrs[key] = v` writes into the
+  object `attrs` names, while `box.attrs = …` only replaces box's property).
+  A component is whatever its JSX tag resolves to, so `function View(…)` and
   `const View = (…) => …` are the same call sites, and the prop is followed by
   name through an explicit attribute, a forwarded props object
   (`<View {...props} />`, delegating to the intermediate component's own prop) and
@@ -273,7 +290,8 @@ export default defineConfig({
   adapter), `fixtures/registry-field-reads` (the accepted shapes) and
   `fixtures/stamp-getter-structural`, `fixtures/stamp-key-coercion`,
   `fixtures/stamp-computed-key`, `fixtures/stamp-getter-call`,
-  `fixtures/stamp-getter-prop`, `fixtures/stamp-implicit-conversion` (the refused
+  `fixtures/stamp-getter-prop`, `fixtures/stamp-implicit-conversion`,
+  `fixtures/stamp-read-proxy-forms` (the refused
   ones, with the E2E lane proving the behaviour the removal would have dropped).
 - A hand-written registry needs positive evidence: at least one leaf built by a
   package builder (`sid`/`factory`/`bareFactory`/`unsafeId`/`ns`/`defineTestId`)
@@ -333,7 +351,14 @@ export default defineConfig({
   chosen by a conditional or a `&&`/`||`/`??` chain), a spread **object literal**
   whose key is computed at runtime (it could be the policed attribute and no
   static rule can exclude it; only a `const` fixes a key, so a reassigned `let` is
-  a computed key, and a numeric literal is the static name `"0"`), a local
+  a computed key, and a numeric literal is the static name `"0"`), a write into an
+  object a spread reads after its declaration — through a local function's
+  parameter at its real position (`decorate({ x, y }, attrs)`, `decorate({}, attrs)`,
+  a named function expression called through its variable), through a shorthand
+  holder member (`holder.attrs[key] = v`), or through a SETTER for the written key
+  whose body can add the attribute (`attrs.title = 'updated'` is safe only when no
+  `title` setter can write `data-testid`) — refused with `RAW_ATTRIBUTE` naming the
+  write (`fixtures/spread-write-forms`; the safe shapes in `fixtures/spread-safe-writes`), a local
   `let`/`var` spread object (its initialiser is not what the element renders), a
   member of any kind whose name is computed — `{ get [key]() {} }` ships the
   attribute exactly like a written key — the attribute written in the HTML entry
@@ -348,9 +373,14 @@ export default defineConfig({
   SVG files in `public/` - through symlinks too - are copied to the output
   verbatim after `generateBundle`, so they are scanned as sources and fail with
   `RETAINED_ATTRIBUTE` at `public/…:line:col` (skipped when
-  `build.copyPublicDir: false`), and the emitted HTML file is scanned on disk in
-  `writeBundle`, so a `transformIndexHtml` hook with `order: 'post'` cannot add
-  the attribute after the source hook ran), the
+  `build.copyPublicDir: false`), and the FINAL HTML asset is scanned in memory
+  in `generateBundle` with `order: 'post'` — after vite:build-html applied every
+  `transformIndexHtml` hook, so an `order: 'post'` injection cannot add the
+  attribute, and `build.write: false` is covered too because nothing needs to
+  reach the disk (the on-disk file in `writeBundle` stays as a backstop). Each
+  HTML input's module scripts resolve relative to that page (`admin/index.html`
+  with `src="./main.tsx"` loads `admin/main.tsx`; root-relative `/…` against the
+  Vite root; `data-src` is not a `src` and its file never enters the graph), the
   attribute name reaching a chunk through a
   spread the analysis could not read (`RETAINED_ATTRIBUTE`), stamp with
   mismatched attribute or with the attribute name
@@ -499,9 +529,11 @@ full index snapshot or rely on CI at the commit.
   generated `ids.weather.retry('w1')` is byte-identical.
 - Selectors work without Playwright: `testIdSelector(ids.weather.hero('w1'))`.
   Selector strings escape CSS-special bytes (`\`, `"`) and control characters
-  (U+0000–U+001F, U+007F as `\XX ` hex escapes), so an ID containing a newline
+  (U+0001–U+001F, U+007F as `\XX ` hex escapes), so an ID containing a newline
   still produces a selector every engine parses; the ID value itself is never
-  changed.
+  changed. U+0000 is the exception: it has no CSS spelling (`\00` decodes to
+  U+FFFD), so every selector builder THROWS on a value containing NUL instead of
+  emitting a selector that matches the wrong element.
 - DOM: `page.getByTestId(...)` (or `use.testIdAttribute`) in e2e; production
   strict build → attribute absent; `PE_TESTIDS=on` production → present.
 - Type safety: `TestId<'weather.hero'>` rejects `TestId<'weather.retry'>` and

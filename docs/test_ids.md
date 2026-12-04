@@ -202,7 +202,10 @@ myIds.value(sid('submit'));     // 'submit' or undefined
 ```
 
 The `quote(value)` helper (exported from `/strippable`) escapes a value for use
-inside a CSS attribute selector literal.
+inside a CSS attribute selector literal: backslashes, double-quotes and control
+characters (U+0001–U+001F, U+007F as `\XX ` hex escapes, so an ID with a newline
+still produces a selector every engine parses). A value containing U+0000 throws:
+`\00` decodes to U+FFFD in CSS, so no selector can express NUL.
 
 ## Declarative IDs, the generated registry, and strict builds (v1.1.0)
 
@@ -280,9 +283,12 @@ const locationId = defineTestId('weather.locationName');
   `index.html:line:col`, as does one in an HTML or SVG file under `public/`
   (symlinks included), which Vite copies to the output verbatim after
   `generateBundle` and which is therefore scanned as a source
-  (`public/…:line:col`); the emitted HTML file is scanned on disk too, so a
-  post-order `transformIndexHtml` hook cannot smuggle one in. Multi-page builds
-  start the analysis at the module scripts of every HTML input. The artifact scan is
+  (`public/…:line:col`); the final HTML asset is also scanned in memory in
+  `generateBundle` (`order: 'post'`, after every `transformIndexHtml` hook ran),
+  so a post-order hook cannot smuggle one in even with `build.write: false`.
+  Multi-page builds start the analysis at the module scripts of every HTML
+  input — page-relative `src` resolves against the page, root-relative against
+  the Vite root, and `data-src` is not a `src`. The artifact scan is
   collision-aware: a value the application also uses as ordinary data (a CSS
   class that spells the same string) is not reported as residue, while the
   attribute name is refused unconditionally. Because production carries no
