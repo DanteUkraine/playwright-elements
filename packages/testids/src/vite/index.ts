@@ -1304,6 +1304,16 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     };
 
     /**
+     * The policed name, compared the way the DOM compares it.
+     *
+     * `setAttribute` and the HTML parser both fold ASCII case, so `DATA-TESTID` in
+     * JSX and `'DATA-TESTID'` in a spread key ship the very attribute this build
+     * removes. Comparing the spelling let both through.
+     */
+    const isPolicedName = (name: string | undefined): boolean =>
+      name !== undefined && name.toLowerCase() === attribute.toLowerCase();
+
+    /**
      * The object literals a spread value can hold.
      *
      * `{...attrs}` names a local object, `{...attrs()}` returns one, and a nested
@@ -1319,6 +1329,22 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (depth > 6) return [];
       const node = unwrapped(ts, expression);
       if (ts.isObjectLiteralExpression(node)) return [node];
+      if (ts.isConditionalExpression(node)) {
+        return [...spreadLiterals(node.whenTrue, depth + 1), ...spreadLiterals(node.whenFalse, depth + 1)];
+      }
+      // `{...(ready && attrs)}`, `{...(attrs ?? {})}`, `{...(first, attrs)}`: every
+      // branch can be the object the element receives.
+      if (ts.isBinaryExpression(node)) {
+        const kind = node.operatorToken.kind;
+        if (kind === ts.SyntaxKind.CommaToken) return spreadLiterals(node.right, depth + 1);
+        if (
+          kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          kind === ts.SyntaxKind.BarBarToken ||
+          kind === ts.SyntaxKind.QuestionQuestionToken
+        ) {
+          return [...spreadLiterals(node.left, depth + 1), ...spreadLiterals(node.right, depth + 1)];
+        }
+      }
       if (ts.isIdentifier(node)) {
         const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
         // Only a const: a `let` may be reassigned before the element renders.
@@ -1347,55 +1373,85 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     };
 
     /**
-     * Members of a spread value that name the policed attribute. Resolves an object
-     * literal, a nested spread, a const-bound local object and a local helper that
-     * returns one; a value it cannot read (an import, a parameter) is left to the
-     * artifact scan.
+     * What a spread value says about the policed attribute.
+     *
+     * Every kind of member is read, because `loaders` writes attributes the same
+     * way whatever built them: an object literal, a nested spread, a `const`
+     * object, a helper that returns one. A key the build cannot read is reported
+     * as unknown - `{ get [key]() {} }` ships the attribute exactly like
+     * `{ 'data-testid': … }` does, and nothing else notices a computed accessor.
+     * A value the build cannot follow (a parameter, an import) yields nothing
+     * here and stays data forwarding.
      */
-    const rawAttributeSites = (
-      expression: import('typescript').Expression,
-      depth = 0,
-    ): import('typescript').Node[] => {
-      if (depth > 6) return [];
-      const hits: import('typescript').Node[] = [];
+    interface SpreadScan {
+      readonly raw: import('typescript').Node[];
+      readonly unknown?: import('typescript').Node;
+    }
+
+    const scanSpread = (expression: import('typescript').Expression, depth = 0): SpreadScan => {
+      const raw: import('typescript').Node[] = [];
+      let unknown: import('typescript').Node | undefined;
+      if (depth > 6) return { raw, unknown };
       for (const literal of spreadLiterals(expression, depth)) {
         for (const property of literal.properties) {
           if (ts.isSpreadAssignment(property)) {
-            hits.push(...rawAttributeSites(property.expression, depth + 1));
+            const nested = scanSpread(property.expression, depth + 1);
+            raw.push(...nested.raw);
+            if (!unknown) unknown = nested.unknown;
             continue;
           }
-          if (ts.isPropertyAssignment(property) && staticKeyName(property.name) === attribute) hits.push(property);
+          if (ts.isShorthandPropertyAssignment(property)) {
+            // `{ 'data-testid': value }` and `{ value }` name the same key space.
+            if (isPolicedName(property.name.text)) raw.push(property);
+            continue;
+          }
+          const holder = property as unknown as { name?: import('typescript').PropertyName };
+          const name = holder.name ? staticKeyName(holder.name) : undefined;
+          if (name === undefined) {
+            if (!unknown && holder.name) unknown = holder.name;
+            continue;
+          }
+          if (isPolicedName(name)) raw.push(property);
         }
       }
-      return hits;
+      return { raw, unknown };
     };
 
     /**
-     * Keys of a spread value that the build cannot read.
+     * A spread value the program itself can change.
      *
-     * An object literal written at the element is fully inspectable, so a member
-     * whose name is computed at runtime (`{ [['data','testid'].join('-')]: x }`)
-     * is a key that *could* be the policed attribute and cannot be cleared. Prop
-     * forwarding (`{...props}`, `{...attrs}`) is a value from elsewhere and stays
-     * a data read - the artifact scan covers the literal name there.
+     * A `let` or `var` binding is written somewhere by definition, so the literal
+     * it was initialised with is not what the element renders and no static rule
+     * can exclude the attribute. A parameter or an import is data forwarding - the
+     * value comes from outside this program - and stays a data read.
      */
-    const unreadableAttributeKey = (
+    const reassignableSpread = (
       expression: import('typescript').Expression,
       depth = 0,
     ): import('typescript').Node | undefined => {
       if (depth > 6) return undefined;
-      for (const literal of spreadLiterals(expression, depth)) {
-        for (const property of literal.properties) {
-          if (ts.isSpreadAssignment(property)) {
-            const nested = unreadableAttributeKey(property.expression, depth + 1);
-            if (nested) return nested;
-            continue;
-          }
-          if (!ts.isPropertyAssignment(property)) continue;
-          if (staticKeyName(property.name) === undefined) return property.name;
+      const node = unwrapped(ts, expression);
+      if (ts.isConditionalExpression(node)) {
+        return (
+          reassignableSpread(node.whenTrue, depth + 1) ?? reassignableSpread(node.whenFalse, depth + 1)
+        );
+      }
+      if (ts.isBinaryExpression(node)) {
+        const kind = node.operatorToken.kind;
+        if (kind === ts.SyntaxKind.CommaToken) return reassignableSpread(node.right, depth + 1);
+        if (
+          kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          kind === ts.SyntaxKind.BarBarToken ||
+          kind === ts.SyntaxKind.QuestionQuestionToken
+        ) {
+          return reassignableSpread(node.left, depth + 1) ?? reassignableSpread(node.right, depth + 1);
         }
       }
-      return undefined;
+      if (!ts.isIdentifier(node)) return undefined;
+      const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+      if (!declaration || !ts.isVariableDeclaration(declaration)) return undefined;
+      if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0) return undefined;
+      return node;
     };
 
     /** `export const x` - a declaration with the export modifier. */
@@ -1460,7 +1516,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
               if (init && ts.isJsxExpression(init) && init.expression) {
                 const expr = unwrapped(ts, init.expression);
                 if (ts.isCallExpression(expr) && resolveHelper(expr.expression) === 'testIdValue') {
-                  if (attr.name.getText(source) !== attribute) {
+                  if (!isPolicedName(attr.name.getText(source))) {
                     errors.push({ file, pos: attr.getStart(source), message: `UNSAFE_STAMP: testIdValue must be bound to "${attribute}"` });
                     continue;
                   }
@@ -1484,7 +1540,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                   continue;
                 }
               }
-              if (attr.name.getText(source) === attribute) {
+              if (isPolicedName(attr.name.getText(source))) {
                 errors.push({ file, pos: attr.getStart(source), message: `RAW_ATTRIBUTE: raw ${attribute} attribute is not allowed in a strict build; use {...testIdProps(id)}` });
                 continue;
               }
@@ -1498,7 +1554,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             // spread, or a const-bound local object (`{...attrs}`). What cannot be
             // read statically is caught by the artifact scan (`RETAINED_ATTRIBUTE`).
             if (!isStamp) {
-              for (const site of rawAttributeSites(spread)) {
+              const scan = scanSpread(spread);
+              for (const site of scan.raw) {
                 errors.push({
                   file,
                   pos: site.getStart(source),
@@ -1509,13 +1566,25 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
               // attribute past every static rule, and a name computed at runtime
               // also escapes the artifact scan: refuse the shape, keep the property
               // forwarding that has no literal to inspect.
-              const unreadable = rawAttributeSites(spread).length ? undefined : unreadableAttributeKey(spread);
-              if (unreadable) {
-                errors.push({
-                  file,
-                  pos: unreadable.getStart(source),
-                  message: `RAW_ATTRIBUTE: the key of "${unreadable.getText(source)}" is computed at runtime, so a strict build cannot exclude ${attribute} from this spread; pass a statically named object or {...testIdProps(id)}`,
-                });
+              if (!scan.raw.length) {
+                if (scan.unknown) {
+                  errors.push({
+                    file,
+                    pos: scan.unknown.getStart(source),
+                    message: `RAW_ATTRIBUTE: the key of "${scan.unknown.getText(source)}" is computed at runtime, so a strict build cannot exclude ${attribute} from this spread; pass a statically named object or {...testIdProps(id)}`,
+                  });
+                } else {
+                  // A local binding the program can write: its initialiser is not
+                  // evidence of what the element renders.
+                  const mutable = reassignableSpread(spread);
+                  if (mutable) {
+                    errors.push({
+                      file,
+                      pos: mutable.getStart(source),
+                      message: `RAW_ATTRIBUTE: "${mutable.getText(source)}" can be reassigned before the element renders, so a strict build cannot exclude ${attribute} from this spread; use a const object or {...testIdProps(id)}`,
+                    });
+                  }
+                }
               }
               continue;
             }

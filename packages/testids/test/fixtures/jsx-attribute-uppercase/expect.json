@@ -1,0 +1,22 @@
+{
+  "title": "an upper-case spelling of the policed attribute in JSX",
+  "status": "fixed",
+  "reason": "the name was compared as a string, so `DATA-TESTID` never matched `data-testid`; the build passed and Chromium reported the attribute",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "uppercase-jsx"
+    }
+  }
+}

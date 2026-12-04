@@ -1,0 +1,22 @@
+{
+  "title": "a spread of an object with a computed getter",
+  "status": "fixed",
+  "reason": "only plain property assignments were inspected, so `{ get [key]() {} }` had no member to compare and shipped the attribute",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "getter-marker"
+    }
+  }
+}

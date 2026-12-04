@@ -751,6 +751,40 @@ test.describe('the HTML entry and the spreads a helper builds', () => {
     expect(analysis.failure).toContain('computed at runtime');
   });
 
+  test('an upper-case JSX attribute is refused', async () => {
+    // The DOM folds ASCII case, so `DATA-TESTID` ships `data-testid`.
+    const analysis = await analyse({
+      'src/App.tsx': "export const App = () => <h1 DATA-TESTID=\"uppercase-jsx\">ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+  });
+
+  test('a conditional spread is followed into both branches', async () => {
+    const analysis = await analyse({
+      'src/App.tsx': "const key = ['data', 'testid'].join('-');\nfunction attrs() {\n  return { [key]: 'runtime-marker' };\n}\n\nexport const App = () => <h1 {...(true ? attrs() : {})}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('computed at runtime');
+  });
+
+  test('a spread of a reassigned binding is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx': "export const App = () => {\n  let attrs = { 'data-safe': 'x' };\n  attrs = { 'data-testid': 'object-marker' };\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('can be reassigned');
+  });
+
+  test('a computed getter in a spread is refused', async () => {
+    // Only plain property assignments were inspected before, so the accessor form
+    // had no member to compare and shipped the attribute.
+    const analysis = await analyse({
+      'src/App.tsx': "const key = ['data', 'testid'].join('-');\nconst attrs = {\n  get [key]() {\n    return 'getter-marker';\n  },\n};\n\nexport const App = () => <h1 {...attrs}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('computed at runtime');
+  });
+
   test('a const key keeps a statically named member legal', async () => {
     const analysis = await analyse({
       'src/App.tsx': "const key = 'data-safe';\n\nexport const App = () => <h1 {...{ [key]: 'fine' }}>ready</h1>;\n",
