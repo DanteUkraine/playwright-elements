@@ -37,7 +37,7 @@ import { loadTypescript, type Ts } from '../cli/tsload';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
 import { testIdPathToValue } from '../builder';
-import { makePurityProver, returnedExpressions } from './purity';
+import { makePurityProver, readSymbol, returnedExpressions } from './purity';
 import { makeCanonical } from './symbols';
 
 /** Options for {@link testIdsPlugin}. */
@@ -628,11 +628,39 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
      * carry it) is the value the read really sees.
      */
     const propCache = new Map<import('typescript').Symbol, Map<string, import('typescript').Expression[]>>();
+    /** Components whose props are being resolved right now, so a cycle terminates. */
+    const propInFlight = new Map<import('typescript').Symbol, Set<string>>();
+
+    /**
+     * The symbol a component is declared under.
+     *
+     * A JSX tag resolves to a function declaration or to the variable that holds
+     * the component, so `const View = (…) => …` and `function View(…) {…}` share
+     * their call sites. Reading only the function's own name saw neither form of
+     * the arrow, so a getter passed to such a child was never followed.
+     */
+    const componentSymbol = (
+      parameter: import('typescript').ParameterDeclaration,
+    ): import('typescript').Symbol | undefined => {
+      const owner = parameter.parent;
+      const name = (owner as { name?: import('typescript').Node }).name;
+      if (name && ts.isIdentifier(name)) return canonical(checker.getSymbolAtLocation(name));
+      const holder = owner.parent;
+      if (
+        (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner)) &&
+        ts.isVariableDeclaration(holder) &&
+        ts.isIdentifier(holder.name)
+      ) {
+        return canonical(checker.getSymbolAtLocation(holder.name));
+      }
+      return undefined;
+    };
+
     const propValues = (
       identifier: import('typescript').Identifier,
       memberName: string | undefined,
     ): import('typescript').Expression[] => {
-      const symbol = canonical(checker.getSymbolAtLocation(identifier));
+      const symbol = readSymbol(ts, checker, canonical, identifier);
       const declaration = symbol?.valueDeclaration;
       if (!declaration) return [];
       let parameter: import('typescript').ParameterDeclaration | undefined;
@@ -642,16 +670,20 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         // A plain `props` parameter reads `props.row`: the member names the prop.
         propName = ts.isIdentifier(declaration.name) ? memberName ?? declaration.name.text : undefined;
       } else if (ts.isBindingElement(declaration)) {
-        // `function Child({ row })` names the prop at the binding.
-        propName = declaration.propertyName?.getText() ?? declaration.name.getText();
+        // `function Child({ row })` names the prop at the binding; `{...rest}`
+        // carries every other prop, so the member being read names it.
+        const local = ts.isIdentifier(declaration.name) ? declaration.name.text : undefined;
+        const named = declaration.propertyName;
+        propName = declaration.dotDotDotToken
+          ? memberName
+          : named && (ts.isIdentifier(named) || ts.isStringLiteralLike(named))
+            ? named.text
+            : local;
         const owner = declaration.parent.parent;
         if (ts.isParameter(owner)) parameter = owner;
       }
       if (!parameter || !propName) return [];
-      const ownerFunction = parameter.parent;
-      const ownerName = (ownerFunction as { name?: import('typescript').Node }).name;
-      const ownerSymbol =
-        ownerName && ts.isIdentifier(ownerName) ? canonical(checker.getSymbolAtLocation(ownerName)) : undefined;
+      const ownerSymbol = componentSymbol(parameter);
       if (!ownerSymbol) return [];
       // Every property read in the project asks this question, so the call-site
       // scan is answered once per component and prop name.
@@ -659,30 +691,99 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (!byProp) propCache.set(ownerSymbol, (byProp = new Map()));
       const cached = byProp.get(propName);
       if (cached) return cached;
+      const inFlight = propInFlight.get(ownerSymbol) ?? new Set<string>();
+      propInFlight.set(ownerSymbol, inFlight);
+      if (inFlight.has(propName)) return [];
+      inFlight.add(propName);
       const values: import('typescript').Expression[] = [];
-      for (const [, source] of sources) {
-        const visit = (node: import('typescript').Node): void => {
-          if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-            const tag = node.tagName;
-            if (ts.isIdentifier(tag) && canonical(checker.getSymbolAtLocation(tag)) === ownerSymbol) {
-              for (const attribute of node.attributes.properties) {
-                if (ts.isJsxSpreadAttribute(attribute)) {
-                  // A spread may carry the prop, and an unreadable one carries
-                  // anything: the object is inspected member by member.
-                  values.push(attribute.expression);
-                  continue;
-                }
-                if (!ts.isJsxAttribute(attribute) || attribute.name.getText(source) !== propName) continue;
-                const initializer = attribute.initializer;
-                if (initializer && ts.isJsxExpression(initializer) && initializer.expression) {
-                  values.push(initializer.expression);
+
+      /**
+       * A spread on the call site.
+       *
+       * `<View {...{ row }} />` passes the value of `row`, not the props object it
+       * sits in, and `<View {...props} />` passes whatever the intermediate
+       * component received under that name: both are followed by name instead of
+       * being read as one opaque object. A literal that may hide the name behind
+       * another spread or a computed key stays opaque, which keeps the read a
+       * plain data read.
+       */
+      const pushSpread = (expression: import('typescript').Expression, depth = 0): void => {
+        if (depth > 4) {
+          values.push(expression);
+          return;
+        }
+        const value = unwrapped(ts, expression);
+        if (ts.isIdentifier(value)) {
+          const target = canonical(checker.getSymbolAtLocation(value))?.valueDeclaration;
+          if (target && (ts.isParameter(target) || ts.isBindingElement(target))) {
+            // Another component forwards its props: ask it for the same name.
+            const forwarded = propValues(value, propName);
+            values.push(...(forwarded.length ? forwarded : [value]));
+            return;
+          }
+          values.push(value);
+          return;
+        }
+        if (ts.isObjectLiteralExpression(value)) {
+          let opaque = false;
+          for (const property of value.properties) {
+            if (ts.isSpreadAssignment(property)) {
+              opaque = true;
+              continue;
+            }
+            if (ts.isShorthandPropertyAssignment(property)) {
+              if (property.name.text === propName) {
+                values.push(property.name);
+                return;
+              }
+              continue;
+            }
+            if (!ts.isPropertyAssignment(property)) {
+              opaque = true;
+              continue;
+            }
+            const key =
+              ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name) ? property.name.text : undefined;
+            if (key === undefined) {
+              opaque = true;
+              continue;
+            }
+            if (key === propName) {
+              values.push(property.initializer);
+              return;
+            }
+          }
+          if (opaque) values.push(value);
+          return;
+        }
+        values.push(value);
+      };
+
+      try {
+        for (const [, source] of sources) {
+          const visit = (node: import('typescript').Node): void => {
+            if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+              const tag = node.tagName;
+              if (ts.isIdentifier(tag) && canonical(checker.getSymbolAtLocation(tag)) === ownerSymbol) {
+                for (const attribute of node.attributes.properties) {
+                  if (ts.isJsxSpreadAttribute(attribute)) {
+                    pushSpread(attribute.expression);
+                    continue;
+                  }
+                  if (!ts.isJsxAttribute(attribute) || attribute.name.getText(source) !== propName) continue;
+                  const initializer = attribute.initializer;
+                  if (initializer && ts.isJsxExpression(initializer) && initializer.expression) {
+                    values.push(initializer.expression);
+                  }
                 }
               }
             }
-          }
-          ts.forEachChild(node, visit);
-        };
-        visit(source);
+            ts.forEachChild(node, visit);
+          };
+          visit(source);
+        }
+      } finally {
+        inFlight.delete(propName);
       }
       byProp.set(propName, values);
       return values;

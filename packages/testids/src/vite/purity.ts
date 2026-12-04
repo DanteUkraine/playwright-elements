@@ -86,6 +86,27 @@ export const returnedExpressions = (ts: Ts, node: Node): Expression[] => {
   return found;
 };
 
+/**
+ * The binding a name reads.
+ *
+ * The name in `{ row }` owns the property symbol, not the variable, so a read of
+ * it looks like an object member of no known shape: the shorthand's *value*
+ * symbol is the binding the code actually evaluates.
+ */
+export const readSymbol = (
+  ts: Ts,
+  checker: import('typescript').TypeChecker,
+  canonical: (symbol: Symbol | undefined) => Symbol | undefined,
+  node: import('typescript').Identifier,
+): Symbol | undefined => {
+  const owner = node.parent;
+  return canonical(
+    ts.isShorthandPropertyAssignment(owner) && owner.name === node
+      ? checker.getShorthandAssignmentValueSymbol(owner)
+      : checker.getSymbolAtLocation(node),
+  );
+};
+
 const MAX_DEPTH = 12;
 const MAX_TEXT = 60;
 
@@ -101,16 +122,48 @@ export const makePurityProver = (context: PurityContext) => {
   const reject = (node: Node, reason: string): PurityVerdict => ({ ok: false, node, reason });
 
   /**
-   * True when the value can only become a string through the language's own
+   * Binary operators that convert an operand to a primitive: `+` runs
+   * `ToPrimitive`, the arithmetic and relational ones run `ToNumber`. `===`,
+   * `&&`, `||`, `??`, `in` and `instanceof` run no user code on the operand, so
+   * they are not listed.
+   */
+  const coercesOperands = (kind: import('typescript').SyntaxKind): boolean => {
+    switch (kind) {
+      case ts.SyntaxKind.PlusToken:
+      case ts.SyntaxKind.MinusToken:
+      case ts.SyntaxKind.AsteriskToken:
+      case ts.SyntaxKind.AsteriskAsteriskToken:
+      case ts.SyntaxKind.SlashToken:
+      case ts.SyntaxKind.PercentToken:
+      case ts.SyntaxKind.LessThanToken:
+      case ts.SyntaxKind.LessThanEqualsToken:
+      case ts.SyntaxKind.GreaterThanToken:
+      case ts.SyntaxKind.GreaterThanEqualsToken:
+      case ts.SyntaxKind.EqualsEqualsToken:
+      case ts.SyntaxKind.ExclamationEqualsToken:
+      case ts.SyntaxKind.AmpersandToken:
+      case ts.SyntaxKind.BarToken:
+      case ts.SyntaxKind.CaretToken:
+      case ts.SyntaxKind.LessThanLessThanToken:
+      case ts.SyntaxKind.GreaterThanGreaterThanToken:
+      case ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken:
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  /**
+   * True when the value can only become a primitive through the language's own
    * conversion: a primitive, or a union of primitives. An object - a class
-   * instance or an array - may define `toString`, which the stamp's template
-   * would run and the removal would delete with it.
+   * instance or an array - may define `toString` or `valueOf`, which a template,
+   * `+` or a unary `+` would run and the removal would delete with it.
    *
    * `any` and `unknown` are NOT primitives: they hide a value of any shape, and
    * `retryId(\`${key}\`)` with `key: unknown` ran the object's own `toString` in
    * the E2E lane only.
    */
-  const convertsToStringOnly = (expression: Expression, depth = 0): boolean => {
+  const convertsToPrimitiveOnly = (expression: Expression, depth = 0): boolean => {
     if (depth > 4) return false;
     const node = unwrapped(expression);
     const primitive = (type: import('typescript').Type): boolean => {
@@ -157,6 +210,64 @@ export const makePurityProver = (context: PurityContext) => {
   const propValues = context.propValues ?? (() => []);
 
   /**
+   * Calls that rewrite an object after it was built. A `const` keeps its binding,
+   * but its contents can still gain an accessor: `Object.defineProperty(row, 'id',
+   * { get })` left `{ id: 'w1' }` looking like plain data while the read ran
+   * `mark()`, so production printed Before and the E2E lane Read.
+   */
+  const MUTATORS = new Set([
+    'Object.defineProperty',
+    'Object.defineProperties',
+    'Object.assign',
+    'Object.setPrototypeOf',
+    'Reflect.defineProperty',
+    'Reflect.set',
+    'Reflect.deleteProperty',
+  ]);
+
+  const mutated = new Map<Symbol, boolean>();
+
+  /** True when the program writes into the object bound to this const. */
+  const isMutated = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): boolean => {
+    const cached = mutated.get(symbol);
+    if (cached !== undefined) return cached;
+    const sameSymbol = (node: Expression): boolean =>
+      ts.isIdentifier(node) && canonical(checker.getSymbolAtLocation(node)) === symbol;
+    const writes = (node: Expression): boolean => {
+      const target = unwrapped(node);
+      return (
+        (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
+        sameSymbol(target.expression)
+      );
+    };
+    let found = false;
+    const walk = (node: Node): void => {
+      if (found) return;
+      if (ts.isCallExpression(node) && node.arguments.length && sameSymbol(node.arguments[0])) {
+        if (MUTATORS.has(node.expression.getText())) {
+          found = true;
+          return;
+        }
+      }
+      if (ts.isBinaryExpression(node)) {
+        const kind = node.operatorToken.kind;
+        if (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment && writes(node.left)) {
+          found = true;
+          return;
+        }
+      }
+      if (ts.isDeleteExpression(node) && writes(node.expression)) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(declaration.getSourceFile());
+    mutated.set(symbol, found);
+    return found;
+  };
+
+  /**
    * The object literals that can flow into a read.
    *
    * A structural type describes the shape of a value, not how it is produced:
@@ -183,15 +294,17 @@ export const makePurityProver = (context: PurityContext) => {
     }
 
     if (ts.isIdentifier(node)) {
-      const symbol = canonical(checker.getSymbolAtLocation(node));
+      const symbol = readSymbol(ts, checker, canonical, node);
       const declaration = symbol?.valueDeclaration;
       if (!declaration) return NONE;
       if (ts.isVariableDeclaration(declaration)) {
         if (!declaration.initializer) return NONE;
-        // Only a const can be assumed to still hold this value at stamp time.
+        // Only a const can be assumed to still hold this value at stamp time, and
+        // only while nothing in the program rewrites the object itself.
         if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0) {
           return { literals: [], reassignable: true };
         }
+        if (isMutated(symbol, declaration)) return { literals: [], reassignable: true };
         return objectValues(declaration.initializer, depth + 1);
       }
       // A prop: the parent decides what the read sees.
@@ -350,7 +463,7 @@ export const makePurityProver = (context: PurityContext) => {
       for (const span of node.templateSpans) {
         // A substitution is a `ToString` of the value: an object's own
         // `toString` runs inside the stamp and disappears with it.
-        if (!convertsToStringOnly(span.expression)) {
+        if (!convertsToPrimitiveOnly(span.expression)) {
           return reject(
             span.expression,
             `"${sourceText(span.expression)}" is converted to a string inside the stamp and may run its own toString(); pass a plain value instead`,
@@ -425,15 +538,15 @@ export const makePurityProver = (context: PurityContext) => {
           `"${sourceText(node)}" assigns inside the stamp and would disappear with it; move it before the element`,
         );
       }
-      // `obj + ''` is an implicit ToPrimitive: the value's own `toString` or
-      // `valueOf` runs inside the stamp and leaves with it. A primitive or plain
-      // data converts with the language's rules and nothing else to run.
-      if (node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      // `obj + ''` and `count * 2` are implicit conversions: the value's own
+      // `toString`/`valueOf` runs inside the stamp and leaves with it. A primitive
+      // or plain data converts with the language's rules and nothing else to run.
+      if (coercesOperands(node.operatorToken.kind)) {
         for (const side of [node.left, node.right]) {
-          if (!convertsToStringOnly(side)) {
+          if (!convertsToPrimitiveOnly(side)) {
             return reject(
               side,
-              `"${sourceText(node)}" converts "${sourceText(side)}" to a primitive inside the stamp and may run its own toString(); pass a plain value instead`,
+              `"${sourceText(node)}" converts "${sourceText(side)}" to a primitive inside the stamp and may run its own valueOf() or toString(); pass a plain value instead`,
             );
           }
         }
@@ -445,6 +558,17 @@ export const makePurityProver = (context: PurityContext) => {
     if (ts.isPrefixUnaryExpression(node)) {
       if (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) {
         return reject(node, `"${sourceText(node)}" changes state inside the stamp; move it before the element`);
+      }
+      // `+value`, `-value` and `~value` convert the operand: `retryId(+value)`
+      // ran the value's own `valueOf()` in the E2E lane and printed Before in
+      // production. `!`, `typeof` and `void` convert nothing and stay allowed.
+      if (node.operator === ts.SyntaxKind.PlusToken || node.operator === ts.SyntaxKind.MinusToken || node.operator === ts.SyntaxKind.TildeToken) {
+        if (!convertsToPrimitiveOnly(node.operand)) {
+          return reject(
+            node.operand,
+            `"${sourceText(node)}" converts "${sourceText(node.operand)}" to a primitive inside the stamp and may run its own valueOf(); pass a plain value instead`,
+          );
+        }
       }
       return prove(node.operand, depth + 1);
     }

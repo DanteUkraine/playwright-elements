@@ -590,6 +590,85 @@ test.describe('effects that arrive through another frame', () => {
   });
 });
 
+/**
+ * The third review round: the shapes the proof of the second round could not
+ * follow. A component is whatever a JSX tag resolves to, a prop is the value the
+ * parent passed under that name, and an initialiser is not the object once the
+ * program has rewritten it.
+ */
+test.describe('the value the read really sees', () => {
+  const RETRY = "import { defineTestId } from '@playwright-elements/testids';\nexport const retryId = defineTestId('app.retry', { type: 'factory' });\n";
+  const STATE = "export let label = 'Before';\nexport function mark() { label = 'Read'; }\n";
+
+  test('a getter reaching a const-arrow child through forwarded props is refused', async () => {
+    // `const View = (…) => …` has no function name, and `{...props}` passes the
+    // props object whole: both forms hid the getter from the call-site scan.
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/state.ts': STATE,
+      'src/View.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\nimport { label } from './state';\n\nexport const View = ({ row }: { row: { id: string } }) => (\n  <h1 {...testIdProps(retryId(row.id))}>{label}</h1>\n);\n",
+      'src/Child.tsx': "import { View } from './View';\n\nexport function Child(props: { row: { id: string } }) {\n  return <View {...props} />;\n}\n",
+      'src/App.tsx': "import { Child } from './Child';\nimport { mark } from './state';\n\nconst row: { id: string } = {\n  get id() {\n    mark();\n    return 'w1';\n  },\n};\n\nexport default function App() {\n  return <Child row={row} />;\n}\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('reads a getter');
+    expect(analysis.failure).toContain('src/View.tsx:6:');
+  });
+
+  test('a getter passed through a literal spread is refused', async () => {
+    // `{...{ row }}` passes `row`, not a props object that contains it.
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/state.ts': STATE,
+      'src/View.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\n\nexport function View({ row }: { row: { id: string } }) {\n  return <h1 {...testIdProps(retryId(row.id))}>x</h1>;\n}\n",
+      'src/Child.tsx': "import { View } from './View';\n\nexport function Child({ row }: { row: { id: string } }) {\n  return <View {...{ row }} />;\n}\n",
+      'src/App.tsx': "import { Child } from './Child';\nimport { mark } from './state';\n\nconst row: { id: string } = {\n  get id() {\n    mark();\n    return 'w1';\n  },\n};\n\nexport default function App() {\n  return <Child row={row} />;\n}\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('src/View.tsx:5:');
+  });
+
+  test('an accessor installed after the literal is refused', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/state.ts': STATE,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\nimport { label, mark } from './state';\n\nconst row: { id: string } = { id: 'w1' };\n\nObject.defineProperty(row, 'id', {\n  get() {\n    mark();\n    return 'w1';\n  },\n});\n\nexport default function App() {\n  return <h1 {...testIdProps(retryId(row.id))}>{label}</h1>;\n}\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('reads a getter');
+    expect(analysis.failure).toContain('src/App.tsx:15:');
+  });
+
+  test('a unary plus on an object is refused', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\n\nconst value = { valueOf: () => 7 };\n\nexport default function App() {\n  return <h1 {...testIdProps(retryId(+value))}>x</h1>;\n}\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('converts');
+    expect(analysis.failure).toContain('valueOf');
+  });
+
+  test('an arithmetic operand that is a number stays legal', async () => {
+    // The rule covers the conversion, not arithmetic as such.
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\n\nconst count = 2;\n\nexport default function App() {\n  return (\n    <main>\n      <h1 {...testIdProps(retryId(count + 1))}>a</h1>\n      <h2 {...testIdProps(retryId(+count))}>b</h2>\n    </main>\n  );\n}\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('registry field reads through props stay legal', async () => {
+    // The Info Board shape the third review confirmed as correct.
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/Child.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\n\nexport function Child({ row, symbol, point }: { row: { symbol: string }; symbol: string; point: { openTime: number } }) {\n  return (\n    <main>\n      <h1 {...testIdProps(retryId(row.symbol))}>a</h1>\n      <h2 {...testIdProps(retryId(`${symbol}-${point.openTime}`))}>b</h2>\n    </main>\n  );\n}\n",
+      'src/App.tsx': "import { Child } from './Child';\n\nconst row = { symbol: 'BTC' };\nconst point = { openTime: 7 };\n\nexport default function App() {\n  return <Child row={row} symbol=\"BTC\" point={point} />;\n}\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+});
+
 test.describe('import-time code beyond an expression statement', () => {
   const TICK = (effect: string) => `export { testIdProps as stamp } from '@playwright-elements/testids';\n${effect}\n`;
   const BARREL = "export { stamp } from './tick';\n";
