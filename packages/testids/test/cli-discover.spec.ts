@@ -115,6 +115,52 @@ export const E = () => <h5 {...testIdProps(ids.weather.locationName('k'))} />
     expect(byElement.get('h5')?.reason).toBe('Builder call does not match the registry entry type');
   });
 
+  test('a reassigned let does not report its initial ID; a star-re-exported helper still resolves; sid drops empty parts; a duplicate path is not registered', () => {
+    const f = fixture({
+      'src/testIds/declarations.ts': `import { defineTestId } from '@playwright-elements/testids'
+export const heroId = defineTestId('weather.hero', { type: 'factory' })
+export const otherId = defineTestId('weather.other', { type: 'factory' })
+export const locationId = defineTestId('weather.locationName')
+`,
+      'src/star-barrel.ts': `export * from '@playwright-elements/testids'
+`,
+      'src/App.tsx': `import { ids } from './testIds/registry.generated'
+import { testIdProps as stamp } from './star-barrel'
+import { sid } from '@playwright-elements/testids'
+import { heroId, otherId } from './testIds/declarations'
+let id = heroId
+id = otherId
+export const A = () => <button {...stamp(ids.weather.locationName)} />
+export const B = () => <button {...stamp(id('w1'))} />
+export const C = () => <button {...stamp(sid('card', '', 'title'))} />
+export const D = () => <button {...stamp(ids.weather.hero('w1'))} />
+`,
+    });
+    expect(f.run('generate').status).toBe(0);
+    // A duplicate path appears after the registry was generated: generate would
+    // reject it, and discover must not report the stamp as cleanly registered.
+    f.write('src/testIds/duplicate.ts', `import { defineTestId } from '@playwright-elements/testids'\nexport const heroId2 = defineTestId('weather.hero', { type: 'factory' })\n`);
+    expect(f.run('generate').status).toBe(2);
+    const result = f.run('discover');
+    expect(result.status).toBe(0);
+    const { entries } = JSON.parse(result.stdout) as {
+      entries: { element: string; status: string; reason?: string; candidate?: { value: string }; path?: string[] }[];
+    };
+    const buttons = entries.filter((e) => e.element === 'button');
+    // A: helper reached through an `export *` barrel is still the package helper.
+    const viaStar = buttons.find((e) => e.path?.join('.') === 'weather.locationName');
+    expect(viaStar).toMatchObject({ status: 'registered', path: ['weather', 'locationName'] });
+    // B: `id` was reassigned, so the initial declaration must not be reported.
+    const reassigned = buttons.find((e) => e.status === 'unresolved' && e.path === undefined && !e.candidate);
+    expect(reassigned).toBeDefined();
+    // C: sid('card', '', 'title') is card-title at runtime, not card--title.
+    expect(buttons.find((e) => e.candidate)).toMatchObject({ status: 'candidate', candidate: { value: 'card-title' } });
+    // D: the path is declared twice, and generate rejects that registry.
+    const duplicated = buttons.find((e) => e.path?.join('.') === 'weather.hero');
+    expect(duplicated).toMatchObject({ status: 'unresolved', path: ['weather', 'hero'] });
+    expect(duplicated?.reason).toContain('Duplicate declaration path');
+  });
+
   test('a stamp written for another attribute is unresolved under the configured one', () => {
     const f = fixture({
       'src/testIds/declarations.ts': `import { defineTestId } from '@playwright-elements/testids'

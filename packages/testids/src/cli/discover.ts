@@ -12,7 +12,8 @@
 
 import { relative, resolve } from 'node:path';
 import type { Ts } from './tsload';
-import { DECLARATION_MODULES, isKey, pathKey, type Entry, type Key } from './model';
+import { isKey, pathKey, type Entry, type Key } from './model';
+import { makeHelperResolver } from './resolve';
 
 type Node = import('typescript').Node;
 type Expression = import('typescript').Expression;
@@ -42,10 +43,45 @@ export function discover(
   attribute: string,
 ): DiscoverRecord[] {
   const checker = program.getTypeChecker();
+  const resolveHelper = makeHelperResolver(ts, checker);
   const available = new Map(entries.map((entry) => [pathKey(entry.path), entry]));
+  // A path declared twice is rejected by generate, so discover must not report
+  // a stamp bound to it as cleanly registered.
+  const pathCounts = new Map<string, number>();
+  for (const entry of entries) {
+    const key = pathKey(entry.path);
+    pathCounts.set(key, (pathCounts.get(key) ?? 0) + 1);
+  }
+  const duplicatedPaths = new Set([...pathCounts].filter(([, count]) => count > 1).map(([key]) => key));
   const wanted = new Set(files.map((f) => resolve(f)));
   const outReal = resolve(outFile);
   const results: DiscoverRecord[] = [];
+  // A `let`/`var` that is written again does not statically hold its initialiser.
+  const reassigned = new Set<import('typescript').Symbol>();
+  for (const source of program.getSourceFiles()) {
+    if (!wanted.has(resolve(source.fileName)) || source.isDeclarationFile) continue;
+    const scanWrites = (node: Node): void => {
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+        ts.isIdentifier(node.left)
+      ) {
+        const symbol = checker.getSymbolAtLocation(node.left);
+        if (symbol) reassigned.add(symbol);
+      }
+      if (
+        (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+        (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
+        ts.isIdentifier(node.operand)
+      ) {
+        const symbol = checker.getSymbolAtLocation(node.operand);
+        if (symbol) reassigned.add(symbol);
+      }
+      ts.forEachChild(node, scanWrites);
+    };
+    scanWrites(source);
+  }
 
   const location = (source: SourceFile, node: Node): string => {
     const pos = source.getLineAndCharacterOfPosition(node.getStart(source));
@@ -63,69 +99,9 @@ export function discover(
     return undefined;
   };
 
-  /** Module of an import-like declaration, when it is one. */
-  const moduleOfImportLike = (decl: Node): string | undefined => {
-    if (ts.isImportSpecifier(decl)) {
-      const clause = decl.parent.parent;
-      const owner = clause.parent;
-      if (clause.isTypeOnly || decl.isTypeOnly || !ts.isImportDeclaration(owner) || !ts.isStringLiteral(owner.moduleSpecifier)) return undefined;
-      return owner.moduleSpecifier.text;
-    }
-    if (ts.isNamespaceImport(decl)) {
-      const clause = decl.parent;
-      const owner = clause.parent;
-      if (clause.isTypeOnly || !ts.isImportDeclaration(owner) || !ts.isStringLiteral(owner.moduleSpecifier)) return undefined;
-      return owner.moduleSpecifier.text;
-    }
-    if (ts.isExportSpecifier(decl)) {
-      const owner = decl.parent.parent;
-      if (decl.isTypeOnly || !ts.isExportDeclaration(owner) || !owner.moduleSpecifier || !ts.isStringLiteral(owner.moduleSpecifier)) return undefined;
-      return owner.moduleSpecifier.text;
-    }
-    return undefined;
-  };
-
-  const exportedName = (decl: Node): string | undefined => {
-    if (ts.isImportSpecifier(decl) || ts.isExportSpecifier(decl)) return (decl.propertyName ?? decl.name).text;
-    return undefined;
-  };
-
-  /**
-   * Resolves an expression to the testids helper name behind it (named,
-   * aliased, namespace; depth-limited alias hops). Shadowed locals resolve to
-   * their own declarations and yield undefined.
-   */
-  const resolveHelper = (node: Expression): string | undefined => {
-    node = unwrapped(node);
-    let identifier: import('typescript').Identifier | undefined;
-    let property: string | undefined;
-    if (ts.isIdentifier(node)) identifier = node;
-    else if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && ts.isIdentifier(node.expression)) {
-      identifier = node.expression;
-      property = node.name.text;
-    } else return undefined;
-    let symbol = checker.getSymbolAtLocation(identifier);
-    if (!symbol) return undefined;
-    const seen = new Set<unknown>();
-    for (let hop = 0; hop < MAX_DEPTH && symbol && !seen.has(symbol); hop++) {
-      seen.add(symbol);
-      for (const decl of symbol.declarations ?? []) {
-        const module = moduleOfImportLike(decl);
-        if (module && DECLARATION_MODULES.has(module)) {
-          if (ts.isNamespaceImport(decl)) return property;
-          return exportedName(decl);
-        }
-      }
-      if (symbol.flags & ts.SymbolFlags.Alias) {
-        try {
-          symbol = checker.getAliasedSymbol(symbol);
-        } catch {
-          return undefined;
-        }
-      } else break;
-    }
-    return undefined;
-  };
+  // The shared resolver: named, aliased, namespace imports, re-export chains
+  // (including `export *` through a barrel, which lands on the package's own
+  // declaration file), and a shadowed local yielding undefined.
 
   /** Registry path of an expression like `ids.weather.hero` (via the generated module or local const chains). */
   const registryPath = (node: Expression, depth = 0): string[] | undefined => {
@@ -158,6 +134,11 @@ export function discover(
       // with a literal defineTestId('a.b', ...) call contributes its path.
       const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
       if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
+        // A `let` that is reassigned no longer holds its initialiser; reporting
+        // the initial ID would be wrong after `id = defineTestId('c.d')`.
+        if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0 && symbol && reassigned.has(symbol)) {
+          return undefined;
+        }
         const init = unwrapped(declaration.initializer);
         if (ts.isCallExpression(init) && resolveHelper(init.expression) === 'defineTestId') {
           const first = init.arguments[0] && unwrapped(init.arguments[0]);
@@ -231,9 +212,11 @@ export function discover(
             if (path?.length && path.every((s) => /^[A-Za-z_$][\w$]*$/.test(s))) {
               const entry = available.get(path.join('.'));
               results.push(
-                entry
-                  ? { location: loc, element, status: 'registered', path, ...(key !== undefined && { key }) }
-                  : { location: loc, element, status: 'unresolved', path, reason: 'Declaration path is not in the generated registry' },
+                duplicatedPaths.has(path.join('.'))
+                  ? { location: loc, element, status: 'unresolved', path, reason: 'Duplicate declaration path; generate rejects the registry' }
+                  : entry
+                    ? { location: loc, element, status: 'registered', path, ...(key !== undefined && { key }) }
+                    : { location: loc, element, status: 'unresolved', path, reason: 'Declaration path is not in the generated registry' },
               );
             } else {
               results.push({ location: loc, element, status: 'unresolved', reason: 'defineTestId path is not a string literal' });
@@ -246,12 +229,14 @@ export function discover(
             const key = inner?.arguments[0]?.getText(source);
             let reason: string | undefined;
             if (!entry) reason = 'Registry path is not present in the generated registry';
+            else if (duplicatedPaths.has(pathKey(path))) reason = 'Duplicate declaration path; generate rejects the registry';
             else if (entry.type === 'static' ? inner : !inner || inner.arguments.length !== 1 || inner.questionDotToken) {
               reason = 'Builder call does not match the registry entry type';
             }
             results.push({ location: loc, element, status: reason ? 'unresolved' : 'registered', path, ...(key !== undefined && { key }), ...(reason && { reason }) });
           } else if (inner && resolveHelper(inner.expression) === 'sid' && inner.arguments.length > 0 && inner.arguments.every((a) => isKey(literal(a)))) {
-            const value = inner.arguments.map((a) => literal(a)).join('-');
+            // sid() drops empty parts at runtime: sid('card', '', 'title') is 'card-title'.
+            const value = inner.arguments.map((a) => literal(a)).filter((p) => p !== undefined && p !== '').map(String).join('-');
             results.push({ location: loc, element, status: 'candidate', candidate: { type: 'static', value } });
           } else {
             results.push({ location: loc, element, status: 'unresolved', reason: 'Cannot resolve the ID expression to a declaration' });
