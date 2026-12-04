@@ -1,0 +1,28 @@
+{
+  "title": "a spread object written after its declaration cannot be cleared statically: strict refuses",
+  "status": "fixed",
+  "reason": "`attrs[key] = ...` after the `const attrs` initialiser can add data-testid, but the scan only read the literal; strict exited 0 and Chromium found the attribute in production",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h2": "app-retry-w1"
+    },
+    "parity": {
+      "h1": {
+        "aria-label": "panel"
+      }
+    }
+  }
+}

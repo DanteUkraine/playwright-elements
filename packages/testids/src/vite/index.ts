@@ -1554,6 +1554,30 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     };
 
     /**
+     * The statically known key of an element access: a literal, or a const bound
+     * to a literal. Anything else is computed at runtime.
+     */
+    const staticAccessKey = (expression: import('typescript').Expression | undefined): string | undefined => {
+      if (!expression) return undefined;
+      const value = unwrapped(ts, expression);
+      if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value) || ts.isNumericLiteral(value)) {
+        return value.text;
+      }
+      if (ts.isIdentifier(value)) {
+        const declaration = canonical(checker.getSymbolAtLocation(value))?.valueDeclaration;
+        if (
+          declaration &&
+          ts.isVariableDeclaration(declaration) &&
+          declaration.initializer &&
+          (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+        ) {
+          return staticAccessKey(declaration.initializer);
+        }
+      }
+      return undefined;
+    };
+
+    /**
      * The policed name, compared the way the DOM compares it.
      *
      * `setAttribute` and the HTML parser both fold ASCII case, so `DATA-TESTID` in
@@ -1562,6 +1586,26 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
      */
     const isPolicedName = (name: string | undefined): boolean =>
       name !== undefined && name.toLowerCase() === attribute.toLowerCase();
+
+    /**
+     * The literals held by the member `wanted` of the given base literals:
+     * `{...box.attrs}` reads the literal assigned to `attrs` inside `box`.
+     */
+    function memberLiterals(
+      literals: readonly import('typescript').ObjectLiteralExpression[],
+      wanted: string,
+      depth: number,
+    ): import('typescript').ObjectLiteralExpression[] {
+      const out: import('typescript').ObjectLiteralExpression[] = [];
+      for (const literal of literals) {
+        for (const property of literal.properties) {
+          if (ts.isPropertyAssignment(property) && staticKeyName(property.name) === wanted) {
+            out.push(...spreadLiterals(property.initializer, depth + 1));
+          }
+        }
+      }
+      return out;
+    }
 
     /**
      * The object literals a spread value can hold.
@@ -1607,6 +1651,17 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           return spreadLiterals(declaration.initializer, depth + 1);
         }
         return [];
+      }
+      // `{...box.attrs}` and `{...box['attrs']}`: the spread value is a member of
+      // a local object, so the literal lives one level down and its members are
+      // read there too.
+      if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+        return memberLiterals(spreadLiterals(node.expression, depth + 1), node.name.text, depth);
+      }
+      if (ts.isElementAccessExpression(node)) {
+        const key = staticAccessKey(node.argumentExpression);
+        if (key === undefined) return [];
+        return memberLiterals(spreadLiterals(node.expression, depth + 1), key, depth);
       }
       if (ts.isCallExpression(node)) {
         const declaration = canonical(checker.getSymbolAtLocation(node.expression))?.valueDeclaration;
@@ -1702,6 +1757,140 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (!declaration || !ts.isVariableDeclaration(declaration)) return undefined;
       if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0) return undefined;
       return node;
+    };
+
+    /** Calls that rewrite an object after it was built. */
+    const OBJECT_MUTATORS = new Set([
+      'Object.defineProperty',
+      'Object.defineProperties',
+      'Object.assign',
+      'Object.setPrototypeOf',
+      'Reflect.defineProperty',
+      'Reflect.set',
+      'Reflect.deleteProperty',
+    ]);
+
+    /** The bindings at the root of a spread expression: `{...box.attrs}` roots at `box`. */
+    const spreadRootSymbols = (
+      expression: import('typescript').Expression,
+      depth = 0,
+    ): Set<import('typescript').Symbol> => {
+      const out = new Set<import('typescript').Symbol>();
+      if (depth > 6) return out;
+      const node = unwrapped(ts, expression);
+      if (ts.isIdentifier(node)) {
+        const symbol = canonical(checker.getSymbolAtLocation(node));
+        if (symbol) out.add(symbol);
+        return out;
+      }
+      if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        return spreadRootSymbols(node.expression, depth + 1);
+      }
+      if (ts.isConditionalExpression(node)) {
+        for (const symbol of spreadRootSymbols(node.whenTrue, depth + 1)) out.add(symbol);
+        for (const symbol of spreadRootSymbols(node.whenFalse, depth + 1)) out.add(symbol);
+        return out;
+      }
+      if (ts.isBinaryExpression(node)) {
+        const kind = node.operatorToken.kind;
+        if (kind === ts.SyntaxKind.CommaToken) return spreadRootSymbols(node.right, depth + 1);
+        if (
+          kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          kind === ts.SyntaxKind.BarBarToken ||
+          kind === ts.SyntaxKind.QuestionQuestionToken
+        ) {
+          for (const symbol of spreadRootSymbols(node.left, depth + 1)) out.add(symbol);
+          for (const symbol of spreadRootSymbols(node.right, depth + 1)) out.add(symbol);
+        }
+      }
+      return out;
+    };
+
+    /**
+     * A write into an object a spread reads after the object was declared.
+     *
+     * `const attrs = { 'aria-label': 'x' }; attrs[key] = v; <h1 {...attrs} />` looks
+     * like a plain const spread, but the write can add the policed attribute with
+     * a name composed at runtime, and the literal scanned at the declaration
+     * cannot see it. The write is reported wherever it sits in the file, through
+     * the root binding or an alias of it (`const alias = attrs`).
+     */
+    const writtenSpread = (expression: import('typescript').Expression): import('typescript').Node | undefined => {
+      const roots = spreadRootSymbols(expression);
+      if (!roots.size) return undefined;
+      const aliases = new Set(roots);
+      const files = new Set<import('typescript').SourceFile>();
+      for (const symbol of roots) {
+        const declaration = symbol.valueDeclaration;
+        if (!declaration) continue;
+        const sourceFile = declaration.getSourceFile();
+        files.add(sourceFile);
+        const collectAliases = (node: import('typescript').Node): void => {
+          if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name)) {
+            const init = unwrapped(ts, node.initializer);
+            if (ts.isIdentifier(init)) {
+              const initSymbol = canonical(checker.getSymbolAtLocation(init));
+              if (initSymbol && aliases.has(initSymbol)) {
+                const aliasSymbol = canonical(checker.getSymbolAtLocation(node.name));
+                if (aliasSymbol) aliases.add(aliasSymbol);
+              }
+            }
+          }
+          ts.forEachChild(node, collectAliases);
+        };
+        collectAliases(sourceFile);
+      }
+      const isRoot = (node: import('typescript').Expression): boolean => {
+        if (!ts.isIdentifier(node)) return false;
+        const symbol = canonical(checker.getSymbolAtLocation(node));
+        return symbol !== undefined && aliases.has(symbol);
+      };
+      const writes = (node: import('typescript').Expression): boolean => {
+        const target = unwrapped(ts, node);
+        return (
+          (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) && isRoot(target.expression)
+        );
+      };
+      for (const sourceFile of files) {
+        let found: import('typescript').Node | undefined;
+        const walk = (node: import('typescript').Node): void => {
+          if (found) return;
+          if (
+            ts.isCallExpression(node) &&
+            node.arguments.length &&
+            isRoot(node.arguments[0]) &&
+            OBJECT_MUTATORS.has(node.expression.getText())
+          ) {
+            found = node;
+            return;
+          }
+          if (
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+            node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+            writes(node.left)
+          ) {
+            found = node.left;
+            return;
+          }
+          if (ts.isDeleteExpression(node) && writes(node.expression)) {
+            found = node.expression;
+            return;
+          }
+          if (
+            (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+            (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
+            writes(node.operand)
+          ) {
+            found = node.operand;
+            return;
+          }
+          ts.forEachChild(node, walk);
+        };
+        walk(sourceFile);
+        if (found) return found;
+      }
+      return undefined;
     };
 
     /** `export const x` - a declaration with the export modifier. */
@@ -1833,6 +2022,18 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                       pos: mutable.getStart(source),
                       message: `RAW_ATTRIBUTE: "${mutable.getText(source)}" can be reassigned before the element renders, so a strict build cannot exclude ${attribute} from this spread; use a const object or {...testIdProps(id)}`,
                     });
+                  } else {
+                    // A const object written after its declaration (`attrs[key] = v`,
+                    // through an alias too): the literal scanned above is not what the
+                    // element receives.
+                    const written = writtenSpread(spread);
+                    if (written) {
+                      errors.push({
+                        file,
+                        pos: written.getStart(source),
+                        message: `RAW_ATTRIBUTE: "${written.getText(source)}" writes into an object this spread reads after its declaration, so a strict build cannot exclude ${attribute} from it; build the object whole or use {...testIdProps(id)}`,
+                      });
+                    }
                   }
                 }
               }
