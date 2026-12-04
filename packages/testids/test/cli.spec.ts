@@ -367,6 +367,31 @@ export const scope = defineTestIdScope({ name: 'weatherHeroLocation', parent: 'w
     expect(f.run('generate', '--format', 'yaml').status).toBe(2);
     expect(f.run('--help').status).toBe(0);
   });
+
+  test('flags before the command run generate: --project … --out … without an explicit subcommand', () => {
+    const f = fixture({ 'src/a.testids.ts': BASIC_TESTIDS });
+    const result = f.run('--project', 'tsconfig.json', '--out', 'registry.ts');
+    expect(result).toMatchObject({ status: 0, stderr: '' });
+    expect(f.exists('registry.ts')).toBe(true);
+    expect(f.read('registry.ts')).toContain('weather-hero');
+    // The same flags after the explicit command keep working.
+    expect(f.run('generate', '--project', 'tsconfig.json', '--out', 'registry2.ts').status).toBe(0);
+    expect(f.exists('registry2.ts')).toBe(true);
+  });
+
+  test('a solution-style root tsconfig (files: [] + references) is scanned without an explicit --project', () => {
+    const f = fixture({
+      'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './tsconfig.app.json' }] }),
+      'tsconfig.app.json': JSON.stringify({
+        compilerOptions: { jsx: 'react-jsx', module: 'esnext', moduleResolution: 'bundler', strict: true, skipLibCheck: true },
+        include: ['src'],
+      }),
+      'src/a.testids.ts': BASIC_TESTIDS,
+    });
+    const result = f.run('generate');
+    expect(result).toMatchObject({ status: 0, stderr: '' });
+    expect(f.read(OUT)).toContain('weather-hero');
+  });
 });
 
 test.describe('generate-registry as a scriptable command-line utility', () => {

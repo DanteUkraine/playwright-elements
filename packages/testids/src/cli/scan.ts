@@ -84,8 +84,11 @@ const compilerPath = (file: string): string => compilerPathFor(file);
  * file we cannot read stays a project-file problem — TSCONFIG, exit 2, with the
  * compiler's own message — and never becomes an unanticipated exit 3.
  */
-function parseTsconfig(ts: Ts, tsconfig: string): { files: string[]; options: unknown } {
+function parseTsconfig(ts: Ts, tsconfig: string, seen: Set<string> = new Set()): { files: string[]; options: unknown } {
   const projectFile = compilerPath(tsconfig);
+  const canonical = resolve(tsconfig);
+  if (seen.has(canonical)) return { files: [], options: {} };
+  seen.add(canonical);
   let read: ReturnType<Ts['readConfigFile']>;
   try {
     read = ts.readConfigFile(projectFile, ts.sys.readFile);
@@ -116,7 +119,19 @@ function parseTsconfig(ts: Ts, tsconfig: string): { files: string[]; options: un
       })),
     );
   }
-  return { files: parsed.fileNames.map((f) => resolve(f)), options: parsed.options };
+  // A solution-style root config (`"files": []` + `references`) carries no
+  // sources of its own: the referenced projects supply both the file list and
+  // the compiler options, so a bare `generate-registry` works in a monorepo
+  // without an explicit --project.
+  const files = [...parsed.fileNames];
+  let options: Record<string, unknown> = { ...(parsed.options as Record<string, unknown>) };
+  for (const reference of parsed.projectReferences ?? []) {
+    const referencePath = resolve(dirname(projectFile), reference.path);
+    const referenced = parseTsconfig(ts, referencePath, seen);
+    files.push(...referenced.files);
+    options = { ...(referenced.options as Record<string, unknown>), ...options };
+  }
+  return { files: files.map((f) => resolve(f)), options };
 }
 
 /**
@@ -173,4 +188,21 @@ export function resolveProject(ts: Ts, cwd: string, projectFlag: string | undefi
 /** True when the file is one of the project sources (not a lib file). */
 export function isProjectFile(project: ProjectSpec, file: string): boolean {
   return project.files.includes(resolve(file));
+}
+
+/**
+ * Project root without parsing the project file: `migrate` reads exactly one
+ * `--from` file, so a root tsconfig whose `include` matches nothing (or whose
+ * parse would error) must not block it - only the root directory matters.
+ */
+export function resolveProjectRoot(cwd: string, projectFlag: string | undefined): { root: string; tsconfig?: string } {
+  if (projectFlag) {
+    const tsconfig = isAbsolute(projectFlag) ? projectFlag : resolve(cwd, projectFlag);
+    if (!existsSync(tsconfig)) {
+      throw new Failure([{ code: 'TSCONFIG', location: tsconfig, message: 'tsconfig not found' }]);
+    }
+    return { root: dirname(tsconfig), tsconfig };
+  }
+  const found = findTsconfig(cwd);
+  return found ? { root: dirname(found), tsconfig: found } : { root: resolve(cwd) };
 }

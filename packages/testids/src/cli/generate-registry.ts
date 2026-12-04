@@ -84,6 +84,12 @@ function parseCli(argv: string[]): CliOptions {
     command = 'generate';
   } else if ((COMMANDS as readonly string[]).includes(commandArg)) {
     command = commandArg as Command;
+  } else if (commandArg.startsWith('-')) {
+    // Flags before the command are a documented form: `generate-registry
+    // --project tsconfig.json --out registry.ts` runs generate, and treating
+    // the first flag as a subcommand turned it into exit 2 with the help text.
+    command = 'generate';
+    args = argv;
   } else {
     process.stderr.write(help);
     process.exit(2);
