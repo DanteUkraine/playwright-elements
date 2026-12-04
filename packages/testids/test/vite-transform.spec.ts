@@ -680,6 +680,12 @@ test.describe('import-time code beyond an expression statement', () => {
     'a static block': "export class Init {\n  static { document.title = 'Initialized'; }\n}",
     'an enum member initialiser': "export enum Mode {\n  On = (document.title = 'Initialized') as unknown as number,\n}",
     'a decorator': "function seal(value: unknown) { document.title = 'Initialized'; return value; }\n@seal\nexport class Init {}",
+    // A binding pattern and an update expression were both invisible: the
+    // declaration looked inert, so the import left the graph with the effect.
+    'a default in a binding pattern': "const config: { title?: string } = {};\nexport const { title = (document.title = 'Initialized') } = config;",
+    'a computed key in a binding pattern': "const source: Record<string, string> = {};\nexport const { [(document.title = 'Initialized', 'key')]: value } = source;",
+    'an update inside a static block': "export const state = { value: 0 };\nexport class Init {\n  static {\n    state.value++;\n  }\n}",
+    'a delete inside a static block': "export const state: { value?: number } = { value: 1 };\nexport class Init {\n  static {\n    delete state.value;\n  }\n}",
   })) {
     test(`${name} keeps the module running`, async () => {
       const code = await rewritten({ 'src/tick.ts': TICK(effect), 'src/barrel.ts': BARREL, 'src/App.tsx': APP }, 'src/App.tsx');

@@ -1090,6 +1090,15 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         const runsCode = (node: import('typescript').Node): boolean => {
           if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isAwaitExpression(node)) return true;
           if (ts.isTaggedTemplateExpression(node) || ts.isYieldExpression(node)) return true;
+          // `static { state.value++ }` mutates at class definition; `delete x.y`
+          // does the same. Both were read as inert and the import vanished.
+          if (ts.isPostfixUnaryExpression(node) || ts.isDeleteExpression(node)) return true;
+          if (
+            ts.isPrefixUnaryExpression(node) &&
+            (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+          ) {
+            return true;
+          }
           if (
             ts.isBinaryExpression(node) &&
             node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
@@ -1139,6 +1148,34 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           });
         };
         /**
+         * A binding pattern is evaluated with the declaration: `const { title =
+         * (document.title = 'x') } = config` sets the title when the module loads,
+         * and `const { [key()]: v } = obj` runs `key` to read the property. The
+         * declaration's initialiser says nothing about either.
+         */
+        const patternRunsCode = (name: import('typescript').BindingName): boolean => {
+          if (ts.isIdentifier(name)) return false;
+          let found = false;
+          const walk = (node: import('typescript').Node): void => {
+            if (found) return;
+            if (ts.isBindingElement(node)) {
+              const property = node.propertyName;
+              if (property && ts.isComputedPropertyName(property) && runsCode(property.expression)) {
+                found = true;
+                return;
+              }
+              if (node.initializer && runsCode(node.initializer)) {
+                found = true;
+                return;
+              }
+            }
+            ts.forEachChild(node, walk);
+          };
+          walk(name);
+          return found;
+        };
+
+        /**
          * The statements that run when the module (or a namespace body) evaluates.
          * A namespace is an IIFE: its exported consts are assigned when it runs,
          * so a `namespace Init { export const marker = document.title = 'x' }`
@@ -1174,6 +1211,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             if (ts.isVariableStatement(statement)) {
               for (const declaration of statement.declarationList.declarations) {
                 if (declaration.initializer && runsCode(declaration.initializer)) return false;
+                if (patternRunsCode(declaration.name)) return false;
               }
               continue;
             }
