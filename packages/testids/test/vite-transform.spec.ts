@@ -639,6 +639,39 @@ test.describe('the value the read really sees', () => {
     expect(analysis.failure).toContain('src/App.tsx:15:');
   });
 
+  test('an accessor installed through a chain of aliases is refused', async () => {
+    // `const a = row; const b = a; Object.defineProperty(b, 'id', …)` writes into
+    // row's object through two hops; a single-hop alias scan misses it.
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/state.ts': STATE,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\nimport { label, mark } from './state';\n\nconst row: { id: string } = { id: 'w1' };\nconst a = row;\nconst b = a;\n\nObject.defineProperty(b, 'id', {\n  get() {\n    mark();\n    return 'w2';\n  },\n});\n\nexport default function App() {\n  return <h1 {...testIdProps(retryId(row.id))}>{label}</h1>;\n}\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('reads a getter');
+    expect(analysis.failure).toContain('src/App.tsx:17:');
+  });
+
+  test('an accessor installed by a local function the object is passed to is refused', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/state.ts': STATE,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\nimport { label, mark } from './state';\n\nconst row: { id: string } = { id: 'w1' };\n\nfunction install(o: { id: string }) {\n  Object.defineProperty(o, 'id', {\n    get() {\n      mark();\n      return 'w2';\n    },\n  });\n}\n\ninstall(row);\n\nexport default function App() {\n  return <h1 {...testIdProps(retryId(row.id))}>{label}</h1>;\n}\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('reads a getter');
+  });
+
+  test('a read off a Proxy runs the get trap and is refused', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': RETRY,
+      'src/state.ts': STATE,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { retryId } from './testIds/declarations';\nimport { label, mark } from './state';\n\nconst row = new Proxy({ id: 'w1' }, {\n  get(target, key) {\n    mark();\n    return 'w2';\n  },\n});\n\nexport default function App() {\n  return <h1 {...testIdProps(retryId(row.id))}>{label}</h1>;\n}\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('reads a getter');
+  });
+
   test('a unary plus on an object is refused', async () => {
     const analysis = await analyse({
       'src/testIds/declarations.ts': RETRY,
@@ -1250,10 +1283,70 @@ test.describe('JSX spreads: nested members and writes after the declaration', ()
     expect(analysis.failure).toContain('writes into');
   });
 
-  test('an increment on the spread object is refused', async () => {
+  test('an increment on the spread object with a runtime key is refused', async () => {
     const analysis = await analyse({
       'src/App.tsx':
-        "export const App = () => {\n  const attrs: Record<string, number> = { n: 0 };\n  attrs.n++;\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+        "const key = ['data', 'testid'].join('-');\nexport const App = () => {\n  const attrs: Record<string, number> = { n: 0 };\n  attrs[key]++;\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a write to a named key that is not the attribute passes', async () => {
+    // `attrs.title = 'updated'` cannot add the policed attribute, so the spread
+    // stays provable; only a runtime key or the attribute's own name is refused.
+    const analysis = await analyse({
+      'src/App.tsx':
+        "export const App = () => {\n  const attrs: Record<string, string> = { 'aria-label': 'p', title: 't' };\n  attrs.title = 'updated';\n  attrs['aria-label'] = 'q';\n  delete attrs['data-x'];\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a keyed mutator naming a safe key passes, a runtime key is refused', async () => {
+    const safe = await analyse({
+      'src/App.tsx':
+        "export const App = () => {\n  const attrs: Record<string, string> = { 'aria-label': 'p' };\n  Object.defineProperty(attrs, 'title', { value: 'updated' });\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(safe.failure).toBeUndefined();
+    const risky = await analyse({
+      'src/App.tsx':
+        "const key = ['data', 'testid'].join('-');\nexport const App = () => {\n  const attrs: Record<string, string> = { 'aria-label': 'p' };\n  Object.defineProperty(attrs, key, { value: 'm' });\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(risky.failure).toContain('RAW_ATTRIBUTE');
+    expect(risky.failure).toContain('writes into');
+  });
+
+  test('a write through a chain of aliases of the spread object is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const key = ['data', 'testid'].join('-');\nexport const App = () => {\n  const attrs: Record<string, string> = { 'aria-label': 'p' };\n  const a = attrs;\n  const b = a;\n  b[key] = 'runtime-marker';\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a spread of an alias sees writes through the original binding', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const key = ['data', 'testid'].join('-');\nexport const App = () => {\n  const attrs: Record<string, string> = { 'aria-label': 'p' };\n  const alias = attrs;\n  attrs[key] = 'runtime-marker';\n  return <h1 {...alias}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a write into a branch of a conditional spread is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const key = ['data', 'testid'].join('-');\nconst ok = true;\nexport const App = () => {\n  const attrs: Record<string, string> = { 'aria-label': 'p' };\n  attrs[key] = 'runtime-marker';\n  return <h1 {...(ok ? attrs : {})}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a write by a local function the spread object is passed to is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const key = ['data', 'testid'].join('-');\nfunction poke(o: Record<string, string>) {\n  o[key] = 'runtime-marker';\n}\nexport const App = () => {\n  const attrs: Record<string, string> = { 'aria-label': 'p' };\n  poke(attrs);\n  return <h1 {...attrs}>ready</h1>;\n};\n",
     });
     expect(analysis.failure).toContain('RAW_ATTRIBUTE');
     expect(analysis.failure).toContain('writes into');

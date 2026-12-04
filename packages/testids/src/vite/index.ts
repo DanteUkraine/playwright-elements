@@ -1709,7 +1709,11 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return node;
     };
 
-    /** The bindings at the root of a spread expression: `{...box.attrs}` roots at `box`. */
+    /**
+     * The bindings at the root of a spread expression: `{...box.attrs}` roots at
+     * `box`, and `{...(cond ? attrs : base)}` roots at both branches - the
+     * element renders either one, so a write into either has to be seen.
+     */
     const spreadRootSymbols = (
       expression: import('typescript').Expression,
       depth = 0,
@@ -1724,6 +1728,25 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       }
       if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
         return spreadRootSymbols(node.expression, depth + 1);
+      }
+      if (ts.isConditionalExpression(node)) {
+        for (const branch of [node.whenTrue, node.whenFalse]) {
+          for (const symbol of spreadRootSymbols(branch, depth + 1)) out.add(symbol);
+        }
+        return out;
+      }
+      if (ts.isBinaryExpression(node)) {
+        const kind = node.operatorToken.kind;
+        if (kind === ts.SyntaxKind.CommaToken) return spreadRootSymbols(node.right, depth + 1);
+        if (
+          kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          kind === ts.SyntaxKind.BarBarToken ||
+          kind === ts.SyntaxKind.QuestionQuestionToken
+        ) {
+          for (const side of [node.left, node.right]) {
+            for (const symbol of spreadRootSymbols(side, depth + 1)) out.add(symbol);
+          }
+        }
       }
       return out;
     };
@@ -1747,7 +1770,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       for (const symbol of spreadRootSymbols(expression)) {
         const declaration = symbol.valueDeclaration;
         if (declaration && ts.isVariableDeclaration(declaration)) {
-          const found = mutationTracker.mutationOf(symbol, declaration);
+          // Only a write that can add the policed attribute matters here: a
+          // statically named key that is not the attribute (`attrs.title =
+          // 'updated'`) cannot, so the spread stays provable.
+          const found = mutationTracker.mutationOf(symbol, declaration, {
+            keyIsSafe: (key) => key !== undefined && !isPolicedName(key),
+          });
           if (found) return found;
         }
       }

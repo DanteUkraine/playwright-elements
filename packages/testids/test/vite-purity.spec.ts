@@ -202,6 +202,18 @@ test.describe('what may be deleted with a stamp', () => {
     ['a toString installed after initialisation in a template', 'const o = { a: 1 }; o.toString = () => \'x\'; stamp(`${o}`);', 'toString'],
     ['a mutated object indexed by a const key', 'const row = { id: \'w1\' }; const key = \'id\'; row[key] = \'w2\'; stamp(row[key]);', 'getter'],
     ['`instanceof` a class with a static hasInstance property', 'class G { static [Symbol.hasInstance] = (v: unknown) => true; } stamp({} instanceof G);', 'Symbol.hasInstance'],
+    ['`instanceof` a class with hasInstance spelled as an element access', 'class Gate { static [Symbol["hasInstance"]](v: unknown) { return true; } } stamp({} instanceof Gate);', 'Symbol.hasInstance'],
+    ['`instanceof` a class with an unresolvable computed member', 'declare const key2: symbol; class G { static [key2](v: unknown) { return true; } } stamp({} instanceof G);', 'Symbol.hasInstance'],
+    // A Proxy runs its get trap on every read; the checker sees only the target
+    // type, so the construction itself has to clear the read - it cannot.
+    ['a read off a Proxy', 'const row = new Proxy({ id: "w1" }, { get(t, k) { return "w2"; } }); stamp(row.id);', 'getter'],
+    ['an element read off a Proxy', 'const row = new Proxy({ id: "w1" }, {}); stamp(row["id"]);', 'may run a getter'],
+    ['`in` on a Proxy reached through alias chains', 'const row = new Proxy({}, {}); const a = row; const b = a; stamp("id" in b);', 'Proxy'],
+    // Writes through alias chains and through a local function's parameter reach
+    // the stamped object; a single-hop scan misses both.
+    ['a getter installed through a chain of aliases', 'const row = { id: "w1" }; const a = row; const b = a; Object.defineProperty(b, "id", { get() { return "w2"; } }); stamp(row.id);', 'getter'],
+    ['a getter installed by a local function the object is passed to', 'const row = { id: "w1" }; function install(o: any) { Object.defineProperty(o, "id", { get() { return "w2"; } }); } install(row); stamp(row.id);', 'getter'],
+    ['a getter installed by a local function through an alias', 'const row = { id: "w1" }; const alias = row; function install(o: any) { Object.defineProperty(o, "id", { get() { return "w2"; } }); } install(alias); stamp(row.id);', 'getter'],
     ['a relational operator on an object', 'declare const o: object; stamp(o < 1);', 'valueOf() or toString()'],
   ];
 

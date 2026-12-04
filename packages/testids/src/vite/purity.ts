@@ -133,104 +133,354 @@ export interface MutationTrackerContext {
   readonly unwrapped: (expression: Expression) => Expression;
 }
 
+export interface MutationFilter {
+  /**
+   * A write whose member key is statically known and passes this test does not
+   * count as a mutation. The stamp proof passes no filter (any write can install
+   * a getter); the JSX-spread check passes one that ignores writes to keys other
+   * than the policed attribute (`attrs.title = 'updated'` cannot add it).
+   */
+  readonly keyIsSafe?: (key: string | undefined) => boolean;
+}
+
 export interface MutationTracker {
   /**
    * The write the program makes into the object bound to this const, if any:
    * a member assignment (`attrs[key] = v`), a `delete`, an `++`/`--`, or a
-   * mutator call - through the binding itself or an alias of it
-   * (`const alias = row`), so the node is what a diagnostic can point at.
+   * mutator call - through the binding itself, an alias of it at any depth
+   * (`const a = row; const b = a; Object.defineProperty(b, 'id', …)`), or a
+   * local function the object is passed to - so the node is what a diagnostic
+   * can point at.
    */
-  readonly mutationOf: (symbol: Symbol, declaration: import('typescript').VariableDeclaration) => Node | undefined;
+  readonly mutationOf: (
+    symbol: Symbol,
+    declaration: import('typescript').VariableDeclaration,
+    filter?: MutationFilter,
+  ) => Node | undefined;
 }
+
+/** Mutators whose second argument is the property key being written. */
+const KEYED_MUTATORS = new Set(['Object.defineProperty', 'Reflect.defineProperty', 'Reflect.set']);
 
 /** Tracks writes into a const's object across the whole source file, aliases included. */
 export const createMutationTracker = (context: MutationTrackerContext): MutationTracker => {
   const { ts, checker, canonical, unwrapped } = context;
   const mutated = new Map<Symbol, Node | undefined>();
+  const mutatedKeyed = new Map<Symbol, Node | undefined>();
   const aliasSets = new Map<Symbol, Set<Symbol>>();
+  const mutatingParamsByFile = new Map<import('typescript').SourceFile, Map<Symbol, Set<number>>>();
+
+  /** The statically known key of a key expression: a literal, or a const bound to one. */
+  const staticKeyArg = (node: Expression): string | undefined => {
+    const key = unwrapped(node);
+    if (ts.isStringLiteralLike(key) || ts.isNoSubstitutionTemplateLiteral(key) || ts.isNumericLiteral(key)) {
+      return key.text;
+    }
+    if (ts.isIdentifier(key)) {
+      const declaration = canonical(checker.getSymbolAtLocation(key))?.valueDeclaration;
+      if (
+        declaration &&
+        ts.isVariableDeclaration(declaration) &&
+        declaration.initializer &&
+        (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+      ) {
+        return staticKeyArg(declaration.initializer);
+      }
+    }
+    return undefined;
+  };
+
+  /** The statically known key of a member: `obj.name`, `obj['name']`, `obj[constKey]`. */
+  const staticMemberKey = (node: Expression): string | undefined => {
+    const target = unwrapped(node);
+    if (ts.isPropertyAccessExpression(target)) return target.name.text;
+    if (ts.isElementAccessExpression(target) && target.argumentExpression) return staticKeyArg(target.argumentExpression);
+    return undefined;
+  };
 
   /**
-   * The bindings that hold the same object: `const alias = row` reads and writes
-   * through `alias` reach the object `row` is bound to, so a write the program
-   * makes through the alias (`Object.defineProperty(alias, 'id', { get })`) is a
-   * write into `row`'s object too.
+   * The bindings that hold the same object, in both directions: `const alias =
+   * row` and `const b = a` (where `a` holds row's object) all reach the object
+   * `row` is bound to, so a write through any of them (`Object.defineProperty(b,
+   * 'id', { get })`) is a write into `row`'s object too. The alias graph is a
+   * connected component, computed to a fixpoint because the declarations can
+   * appear in any order.
    */
   const aliasesOf = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): Set<Symbol> => {
     const cached = aliasSets.get(symbol);
     if (cached) return cached;
     const set = new Set<Symbol>([symbol]);
-    const walk = (node: Node): void => {
-      if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name)) {
-        const init = unwrapped(node.initializer);
-        if (ts.isIdentifier(init) && canonical(checker.getSymbolAtLocation(init)) === symbol) {
-          const aliasSymbol = canonical(checker.getSymbolAtLocation(node.name));
-          if (aliasSymbol) set.add(aliasSymbol);
+    const file = declaration.getSourceFile();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const walk = (node: Node): void => {
+        if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name)) {
+          const init = unwrapped(node.initializer);
+          if (ts.isIdentifier(init)) {
+            const initSymbol = canonical(checker.getSymbolAtLocation(init));
+            const nameSymbol = canonical(checker.getSymbolAtLocation(node.name));
+            if (initSymbol && nameSymbol && initSymbol !== nameSymbol) {
+              if (set.has(initSymbol) && !set.has(nameSymbol)) {
+                set.add(nameSymbol);
+                changed = true;
+              } else if (set.has(nameSymbol) && !set.has(initSymbol)) {
+                set.add(initSymbol);
+                changed = true;
+              }
+            }
+          }
         }
-      }
-      ts.forEachChild(node, walk);
-    };
-    walk(declaration.getSourceFile());
+        ts.forEachChild(node, walk);
+      };
+      walk(file);
+    }
     aliasSets.set(symbol, set);
     return set;
   };
 
-  const mutationOf = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): Node | undefined => {
-    const cached = mutated.get(symbol);
-    if (cached !== undefined || mutated.has(symbol)) return cached;
-    const aliases = aliasesOf(symbol, declaration);
-    /** The root identifier of a member chain: `box.attrs[key]` roots at `box`. */
-    const rootOf = (node: Expression): Expression => {
-      const target = unwrapped(node);
-      if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
-        return rootOf(target.expression);
-      }
-      return target;
-    };
-    const sameSymbol = (node: Expression): boolean => {
-      const root = rootOf(node);
-      if (!ts.isIdentifier(root)) return false;
-      const nodeSymbol = canonical(checker.getSymbolAtLocation(root));
-      return nodeSymbol !== undefined && aliases.has(nodeSymbol);
-    };
-    const writes = (node: Expression): boolean => {
-      const target = unwrapped(node);
-      return (
-        (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
-        sameSymbol(target)
-      );
-    };
+  /** The root identifier of a member chain: `box.attrs[key]` roots at `box`. */
+  const rootOf = (node: Expression): Expression => {
+    const target = unwrapped(node);
+    if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
+      return rootOf(target.expression);
+    }
+    return target;
+  };
+
+  const symbolOf = (node: Expression): Symbol | undefined => {
+    const root = rootOf(node);
+    return ts.isIdentifier(root) ? canonical(checker.getSymbolAtLocation(root)) : undefined;
+  };
+
+  /**
+   * The first write into any of `targets` inside `subtree`: a member assignment,
+   * a `delete`, an `++`/`--`, or a mutator call whose target is a member of a
+   * target. With `filter`, a write whose key is statically known and safe does
+   * not count.
+   */
+  const writeInto = (targets: Set<Symbol>, subtree: Node, filter: MutationFilter | undefined): Node | undefined => {
     let found: Node | undefined;
+    /** The expression roots at one of the targets, member or not: `o` in `defineProperty(o, …)`. */
+    const rootsAt = (node: Expression): boolean => {
+      const owner = symbolOf(node);
+      return owner !== undefined && targets.has(owner);
+    };
+    /** A write target must be a member: `attrs[key] = v`, never a bare binding. */
+    const hits = (node: Expression): boolean => {
+      const target = unwrapped(node);
+      if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return false;
+      return rootsAt(target);
+    };
+    const keyIsSafe = (node: Expression): boolean => {
+      if (!filter?.keyIsSafe) return false;
+      return filter.keyIsSafe(staticMemberKey(node));
+    };
+    const argKeyIsSafe = (node: Expression): boolean => {
+      if (!filter?.keyIsSafe) return false;
+      return filter.keyIsSafe(staticKeyArg(node));
+    };
     const walk = (node: Node): void => {
       if (found) return;
-      if (ts.isCallExpression(node) && node.arguments.length && sameSymbol(node.arguments[0])) {
-        if (MUTATORS.has(node.expression.getText())) {
-          found = node;
-          return;
+      if (ts.isCallExpression(node) && node.arguments.length) {
+        const callee = node.expression.getText();
+        if (MUTATORS.has(callee) && rootsAt(node.arguments[0])) {
+          // `Object.defineProperty(o, 'title', …)` names its key; a write to a
+          // safe key cannot add the policed attribute. The other mutators can
+          // carry it (a source object, a prototype) and always count.
+          if (KEYED_MUTATORS.has(callee) && node.arguments[1] && argKeyIsSafe(node.arguments[1])) {
+            // fall through to the children
+          } else {
+            found = node;
+            return;
+          }
         }
       }
       if (ts.isBinaryExpression(node)) {
         const kind = node.operatorToken.kind;
-        if (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment && writes(node.left)) {
+        if (
+          kind >= ts.SyntaxKind.FirstAssignment &&
+          kind <= ts.SyntaxKind.LastAssignment &&
+          hits(node.left) &&
+          !keyIsSafe(node.left)
+        ) {
           found = node.left;
           return;
         }
       }
-      if (ts.isDeleteExpression(node) && writes(node.expression)) {
+      if (ts.isDeleteExpression(node) && hits(node.expression) && !keyIsSafe(node.expression)) {
         found = node.expression;
         return;
       }
       if (
         (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
         (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
-        writes(node.operand)
+        hits(node.operand) &&
+        !keyIsSafe(node.operand)
       ) {
         found = node.operand;
         return;
       }
       ts.forEachChild(node, walk);
     };
-    walk(declaration.getSourceFile());
-    mutated.set(symbol, found);
+    walk(subtree);
+    return found;
+  };
+
+  /**
+   * The parameters each local function writes into, so a call that passes the
+   * stamped object to it counts as a write: `function install(o) {
+   * Object.defineProperty(o, 'id', { get }) } install(row)`. A parameter passed
+   * on to another mutating function mutates too, so this is a fixpoint.
+   */
+  const mutatingParams = (file: import('typescript').SourceFile): Map<Symbol, Set<number>> => {
+    const cached = mutatingParamsByFile.get(file);
+    if (cached) return cached;
+    const functions = new Map<Symbol, { params: Symbol[]; body: Node | undefined }>();
+    const collect = (node: Node): void => {
+      if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
+        const symbol = node.name && ts.isIdentifier(node.name) ? canonical(checker.getSymbolAtLocation(node.name)) : undefined;
+        if (symbol) {
+          functions.set(symbol, {
+            params: node.parameters
+              .map((parameter) =>
+                ts.isIdentifier(parameter.name) ? canonical(checker.getSymbolAtLocation(parameter.name)) : undefined,
+              )
+              .filter((param): param is Symbol => param !== undefined),
+            body: node.body,
+          });
+        }
+      }
+      ts.forEachChild(node, collect);
+    };
+    collect(file);
+    const mutated = new Map<Symbol, Set<number>>();
+    for (const [fn, info] of functions) {
+      const indexes = new Set<number>();
+      info.params.forEach((param, index) => {
+        if (info.body && writeInto(new Set([param]), info.body, undefined)) indexes.add(index);
+      });
+      if (indexes.size) mutated.set(fn, indexes);
+    }
+    // Pass-through: F hands its parameter to G at an index G mutates.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [fn, info] of functions) {
+        if (!info.body) continue;
+        const indexes = mutated.get(fn) ?? new Set<number>();
+        const passThrough = (node: Node): void => {
+          if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+            const callee = canonical(checker.getSymbolAtLocation(node.expression));
+            const calleeMutated = callee ? mutated.get(callee) : undefined;
+            if (calleeMutated) {
+              info.params.forEach((param, index) => {
+                for (const mutatedIndex of calleeMutated) {
+                  const arg = node.arguments[mutatedIndex];
+                  if (arg && symbolOf(arg) === param && !indexes.has(index)) {
+                    indexes.add(index);
+                    changed = true;
+                  }
+                }
+              });
+            }
+          }
+          ts.forEachChild(node, passThrough);
+        };
+        passThrough(info.body);
+        if (indexes.size) mutated.set(fn, indexes);
+      }
+    }
+    mutatingParamsByFile.set(file, mutated);
+    return mutated;
+  };
+
+  const mutationOf = (
+    symbol: Symbol,
+    declaration: import('typescript').VariableDeclaration,
+    filter?: MutationFilter,
+  ): Node | undefined => {
+    const cache = filter ? mutatedKeyed : mutated;
+    const cached = cache.get(symbol);
+    if (cached !== undefined || cache.has(symbol)) return cached;
+    const aliases = aliasesOf(symbol, declaration);
+    const file = declaration.getSourceFile();
+    const functions = mutatingParams(file);
+    const rootsAt = (node: Expression): boolean => {
+      const owner = symbolOf(node);
+      return owner !== undefined && aliases.has(owner);
+    };
+    const hits = (node: Expression): boolean => {
+      const target = unwrapped(node);
+      if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return false;
+      return rootsAt(target);
+    };
+    const keyIsSafe = (node: Expression): boolean => {
+      if (!filter?.keyIsSafe) return false;
+      return filter.keyIsSafe(staticMemberKey(node));
+    };
+    const argKeyIsSafe = (node: Expression): boolean => {
+      if (!filter?.keyIsSafe) return false;
+      return filter.keyIsSafe(staticKeyArg(node));
+    };
+    let found: Node | undefined;
+    const walk = (node: Node): void => {
+      if (found) return;
+      if (ts.isCallExpression(node) && node.arguments.length && rootsAt(node.arguments[0])) {
+        const callee = node.expression.getText();
+        if (MUTATORS.has(callee)) {
+          // A keyed mutator naming a safe key cannot add the policed attribute;
+          // the other mutators can carry it and always count.
+          if (!(KEYED_MUTATORS.has(callee) && node.arguments[1] && argKeyIsSafe(node.arguments[1]))) {
+            found = node;
+            return;
+          }
+        }
+      }
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+        // A local function the object is passed to, at an index it writes into:
+        // `install(row)` runs `Object.defineProperty(o, …)` on row's object.
+        const callee = canonical(checker.getSymbolAtLocation(node.expression));
+        const indexes = callee ? functions.get(callee) : undefined;
+        if (indexes) {
+          for (const index of indexes) {
+            const arg = node.arguments[index];
+            if (arg && rootsAt(arg)) {
+              found = node;
+              return;
+            }
+          }
+        }
+      }
+      if (ts.isBinaryExpression(node)) {
+        const kind = node.operatorToken.kind;
+        if (
+          kind >= ts.SyntaxKind.FirstAssignment &&
+          kind <= ts.SyntaxKind.LastAssignment &&
+          hits(node.left) &&
+          !keyIsSafe(node.left)
+        ) {
+          found = node.left;
+          return;
+        }
+      }
+      if (ts.isDeleteExpression(node) && hits(node.expression) && !keyIsSafe(node.expression)) {
+        found = node.expression;
+        return;
+      }
+      if (
+        (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+        (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
+        hits(node.operand) &&
+        !keyIsSafe(node.operand)
+      ) {
+        found = node.operand;
+        return;
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(file);
+    cache.set(symbol, found);
     return found;
   };
 

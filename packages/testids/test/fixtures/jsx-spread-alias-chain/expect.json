@@ -1,0 +1,28 @@
+{
+  "title": "a write through a chain of aliases of the spread object cannot be cleared statically: strict refuses",
+  "status": "fixed",
+  "reason": "`const a = attrs; const b = a; b[key] = …` can add data-testid after the literal was scanned; a single-hop alias scan missed it, strict exited 0 and Chromium found the attribute in production",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h2": "app-retry-w1"
+    },
+    "parity": {
+      "h1": {
+        "aria-label": "panel"
+      }
+    }
+  }
+}
