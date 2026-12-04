@@ -1798,48 +1798,6 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     };
 
     /**
-     * The bindings at the root of a spread expression: `{...box.attrs}` roots at
-     * `box`, and `{...(cond ? attrs : base)}` roots at both branches - the
-     * element renders either one, so a write into either has to be seen.
-     */
-    const spreadRootSymbols = (
-      expression: import('typescript').Expression,
-      depth = 0,
-    ): Set<import('typescript').Symbol> => {
-      const out = new Set<import('typescript').Symbol>();
-      if (depth > 6) return out;
-      const node = unwrapped(ts, expression);
-      if (ts.isIdentifier(node)) {
-        const symbol = canonical(checker.getSymbolAtLocation(node));
-        if (symbol) out.add(symbol);
-        return out;
-      }
-      if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-        return spreadRootSymbols(node.expression, depth + 1);
-      }
-      if (ts.isConditionalExpression(node)) {
-        for (const branch of [node.whenTrue, node.whenFalse]) {
-          for (const symbol of spreadRootSymbols(branch, depth + 1)) out.add(symbol);
-        }
-        return out;
-      }
-      if (ts.isBinaryExpression(node)) {
-        const kind = node.operatorToken.kind;
-        if (kind === ts.SyntaxKind.CommaToken) return spreadRootSymbols(node.right, depth + 1);
-        if (
-          kind === ts.SyntaxKind.AmpersandAmpersandToken ||
-          kind === ts.SyntaxKind.BarBarToken ||
-          kind === ts.SyntaxKind.QuestionQuestionToken
-        ) {
-          for (const side of [node.left, node.right]) {
-            for (const symbol of spreadRootSymbols(side, depth + 1)) out.add(symbol);
-          }
-        }
-      }
-      return out;
-    };
-
-    /**
      * A write into an object a spread reads after the object was declared.
      *
      * `const attrs = { 'aria-label': 'x' }; attrs[key] = v; <h1 {...attrs} />` looks
@@ -1982,18 +1940,28 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             }
           }
         }
-      } else if (ts.isBinaryExpression(write) && ts.isPropertyAccessExpression(write.left)) {
-        // A member write: the property may be a setter declared on the object…
-        const property = checker.getSymbolAtLocation(write.left.name);
+      } else if (ts.isPropertyAccessExpression(write)) {
+        // A member write: the tracker hands over the assignment's left side.
+        // The property may be a setter declared on the object…
+        const property = checker.getSymbolAtLocation(write.name);
         for (const declaration of property?.declarations ?? []) {
           if (ts.isSetAccessorDeclaration(declaration)) addBody(declaration);
         }
-        // …or installed by a keyed mutator on the same root elsewhere in the file.
-        const root = rootIdentifier(write.left.expression);
+        const root = rootIdentifier(write.expression);
         const rootSymbol = root ? canonical(checker.getSymbolAtLocation(root)) : undefined;
         if (rootSymbol) {
+          // …or installed by a keyed mutator on the same root elsewhere in the file…
           const byRoot = collectDefinePropertySetters(write.getSourceFile());
           for (const fn of byRoot.get(rootSymbol)?.get(key) ?? []) addBody(fn);
+          // …or declared in the root's object literal when an annotation hides
+          // the accessor from the property symbol (`Record<string, string>`).
+          const declared = rootSymbol.valueDeclaration;
+          const initializer = declared && ts.isVariableDeclaration(declared) && declared.initializer ? unwrapped(ts, declared.initializer) : undefined;
+          if (initializer && ts.isObjectLiteralExpression(initializer)) {
+            for (const member of initializer.properties) {
+              if (ts.isSetAccessorDeclaration(member) && staticKeyName(member.name) === key) addBody(member);
+            }
+          }
         }
       }
       return bodies.some((body) => setterBodyAddsAttribute(body));

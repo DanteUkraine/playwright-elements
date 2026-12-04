@@ -123,7 +123,7 @@ const analyse = async (
         },
       };
       try {
-        plugin.generateBundle.call(context, {}, bundle);
+        plugin.generateBundle.handler.call(context, {}, bundle);
         return undefined;
       } catch (error) {
         return (error as Error).message;
@@ -1460,6 +1460,176 @@ test.describe('JSX spreads: nested members and writes after the declaration', ()
         "const attrs = { 'aria-label': 'p' } as const;\nexport const App = () => <h1 {...attrs}>ready</h1>;\n",
     });
     expect(analysis.failure).toBeUndefined();
+  });
+});
+
+test.describe('JSX spread writes through composed shapes', () => {
+  const KEY = "const key = ['data', 'testid'].join('-');\n";
+
+  test('a write into the second parameter after a destructured first parameter is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        KEY +
+        "function decorate({ x, y }: { x: number; y: number }, dst: Record<string, string>) {\n  dst[key] = 'marker';\n}\nexport const App = () => {\n  const attrs: Record<string, string> = { title: 'a' };\n  decorate({ x: 1, y: 2 }, attrs);\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a write into the second parameter after an empty destructured first parameter is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        KEY +
+        "function decorate({}: Record<string, never>, dst: Record<string, string>) {\n  dst[key] = 'marker';\n}\nexport const App = () => {\n  const attrs: Record<string, string> = { title: 'a' };\n  decorate({}, attrs);\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+  });
+
+  test('a named function expression called through its variable binding is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        KEY +
+        "const decorate = function named(dst: Record<string, string>) {\n  dst[key] = 'marker';\n};\nexport const App = () => {\n  const attrs: Record<string, string> = { title: 'a' };\n  decorate(attrs);\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+  });
+
+  test('a computed-key write through a shorthand holder member is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        KEY +
+        "export const App = () => {\n  const attrs: Record<string, string> = { title: 'a' };\n  const holder = { attrs };\n  holder.attrs[key] = 'marker';\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a named write through a shorthand holder member passes', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "export const App = () => {\n  const attrs: Record<string, string> = { title: 'a' };\n  const holder = { attrs };\n  holder.attrs.title = 'b';\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('replacing the holder member does not touch the spread object and passes', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "export const App = () => {\n  const attrs: Record<string, string> = { title: 'a' };\n  const box = { attrs };\n  box.attrs = { title: 'b' };\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a setter for the written key that adds the attribute is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        KEY +
+        "const attrs = {\n  get title(): string { return 's'; },\n  set title(v: string) { (this as unknown as Record<string, string>)[key] = 'setter-marker'; },\n};\nexport const App = () => {\n  attrs.title = 'updated';\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a setter that only writes ordinary keys stays safe', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const attrs = {\n  get title(): string { return 's'; },\n  set title(v: string) { (this as unknown as Record<string, number>).count = v.length; },\n  count: 0,\n};\nexport const App = () => {\n  attrs.title = 'updated';\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a setter installed by defineProperty on the same root is checked for the write', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        KEY +
+        "const attrs: Record<string, string> = { title: 'a' };\nObject.defineProperty(attrs, 'title', {\n  set(v: string) { (attrs as unknown as Record<string, string>)[key] = 'desc-marker'; },\n  get() { return 'a'; },\n});\nexport const App = () => {\n  attrs.title = 'updated';\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+  });
+
+  test('a setter installed by defineProperty on another root is irrelevant', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        KEY +
+        "const other: Record<string, string> = { title: 'o' };\nObject.defineProperty(other, 'title', { set(v: string) { other[key] = 'x'; } });\nconst attrs: Record<string, string> = { title: 'a' };\nexport const App = () => {\n  attrs.title = 'updated';\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+});
+
+test.describe('stamp reads through Proxies and effectful constructors', () => {
+  const STAMP = "import { defineTestId, testIdProps } from '@playwright-elements/testids';\nconst retryId = defineTestId('app.retry', { type: 'factory' });\n";
+
+  test('an instance whose constructor returns a Proxy is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        STAMP +
+        "class Row {\n  readonly id = 'w1';\n  constructor() {\n    return new Proxy(this, { get(t, k) { return Reflect.get(t, k); } }) as unknown as Row;\n  }\n}\nexport const App = () => {\n  const row = new Row();\n  return <h1 {...testIdProps(retryId(row.id))}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+  });
+
+  test('a constructor that installs a getter via defineProperty on this is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        STAMP +
+        "class Row {\n  readonly id = 'w1';\n  constructor() {\n    Object.defineProperty(this, 'id', { get() { return 'w2'; } });\n  }\n}\nexport const App = () => {\n  const row = new Row();\n  return <h1 {...testIdProps(retryId(row.id))}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+  });
+
+  test("a read through Proxy['revocable'] element access is refused", async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        STAMP +
+        "const row = { id: 'w1' };\nconst p = Proxy['revocable'](row, { get(t, k) { return Reflect.get(t, k); } }).proxy;\nexport const App = () => <h1 {...testIdProps(retryId(p.id))}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+  });
+
+  test('a getter installed through a shorthand holder member is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        STAMP +
+        "const row = { id: 'w1' };\nconst holder = { row };\nObject.defineProperty(holder.row, 'id', { get() { return 'w2'; } });\nexport const App = () => <h1 {...testIdProps(retryId(row.id))}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+  });
+
+  test('a constructor that only assigns plain fields stays a data read', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        STAMP +
+        "class Row {\n  key = 'w1';\n  constructor() {\n    this.key = 'w2';\n    return this;\n  }\n}\nexport const App = () => {\n  const row = new Row();\n  return <h1 {...testIdProps(retryId(row.key))}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a read through a directly constructed Proxy is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        STAMP +
+        "const row = { id: 'w1' };\nexport const App = () => {\n  const p = new Proxy(row, { get(t, k) { return Reflect.get(t, k); } });\n  return <h1 {...testIdProps(retryId(p.id))}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+  });
+
+  test('a read of a conditional whose branch has a getter is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        STAMP +
+        "const plain = { id: 'w1' };\nconst effectful = { get id(): string { return 'w2'; } };\nexport const App = ({ flag }: { flag: boolean }) => {\n  const row = flag ? plain : effectful;\n  return <h1 {...testIdProps(retryId(row.id))}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+  });
+
+  test('a read of a let-bound object that is reassigned is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        STAMP +
+        "let row = { id: 'w1' };\nrow = { get id(): string { return 'w2'; } };\nexport const App = () => <h1 {...testIdProps(retryId(row.id))}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
   });
 });
 
