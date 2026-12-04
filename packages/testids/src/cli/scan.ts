@@ -67,9 +67,14 @@ const messageOf = (error: unknown): string => (error instanceof Error ? error.me
  * the name it was handed already matches — the assertion fires only when there
  * are parse diagnostics to attach, i.e. exactly on a malformed project file. A
  * Windows path arrives with backslashes and fails that assertion instead of
- * reporting the parse error, so the compiler always gets forward slashes.
+ * reporting the parse error, so on Windows the compiler gets forward slashes.
+ * On POSIX a backslash is an ordinary filename character (`ts\config.json` is
+ * one file, not a directory), so the path is handed over unchanged there.
  */
-const compilerPath = (file: string): string => file.replace(/\\/g, '/');
+export const compilerPathFor = (file: string, platform: string = process.platform): string =>
+  platform === 'win32' ? file.replace(/\\/g, '/') : file;
+
+const compilerPath = (file: string): string => compilerPathFor(file);
 
 /**
  * Reads and parses the project file.

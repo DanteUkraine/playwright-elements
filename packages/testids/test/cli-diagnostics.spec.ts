@@ -11,6 +11,7 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { makeFixture, BASIC_TESTIDS, type Fixture } from './cli-fixture';
+import { compilerPathFor } from '../lib/cli/scan';
 
 const PKG_ROOT = resolve(__dirname, '..');
 
@@ -209,6 +210,29 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
     expect(read.fileName?.endsWith('/tsconfig.json'), read.fileName).toBe(true);
     expect(read.base, read.base).not.toContain('\\');
     expect(parsed.basePath, parsed.basePath).not.toContain('\\');
+  });
+
+  test('a backslash is a filename character on POSIX, a separator only on Windows', () => {
+    // `generate-registry --project 'ts\config.json'` must find the file on macOS:
+    // converting the backslash to a slash made the CLI open `ts/config.json` and
+    // report TSCONFIG for a project that exists.
+    const BS = String.fromCharCode(92);
+    const name = `ts${BS}config.json`;
+    expect(compilerPathFor(name, 'darwin')).toBe(name);
+    expect(compilerPathFor(name, 'linux')).toBe(name);
+    expect(compilerPathFor(name, 'win32')).toBe('ts/config.json');
+    expect(compilerPathFor(`C:${BS}proj${BS}tsconfig.json`, 'win32')).toBe('C:/proj/tsconfig.json');
+    if (process.platform === 'win32') {
+      // Windows cannot create a file whose name contains a backslash; the unit
+      // assertions above pin the win32 conversion.
+      return;
+    }
+    const g = makeFixture({ 'src/a.testids.ts': BASIC_TESTIDS }, { tsconfig: false });
+    fixtures.push(g);
+    g.write(name, JSON.stringify({ compilerOptions: { strict: true }, include: ['src'] }));
+    const result = g.run('generate', '--project', name);
+    expect(result.status, `stderr: ${result.stderr}`).toBe(0);
+    expect(g.exists('src/testIds/registry.generated.ts')).toBe(true);
   });
 });
 
