@@ -156,6 +156,8 @@ test.describe('what may be deleted with a stamp', () => {
     'a field behind a shorthand intermediate': 'const row = { id: \'w1\' }; const holder = { row }; stamp(holder.row.id);',
     // A local class instance with plain fields reads as data; `readonly` changes nothing.
     'a readonly field of a local class instance': 'class Cfg { readonly key = \'w1\'; } const cfg = new Cfg(); stamp(cfg.key);',
+    'a constructor that only assigns plain fields': 'class Cfg { key = \'w1\'; constructor() { this.key = \'w2\'; } } const cfg = new Cfg(); stamp(cfg.key);',
+    'a constructor that returns this explicitly': 'class Cfg { readonly key = \'w1\'; constructor() { return this; } } const cfg = new Cfg(); stamp(cfg.key);',
     'instanceof a class with an unrelated post-declaration write': 'class C {} C.tag = 1 as never; const o = { a: 1 }; stamp(o instanceof C);',
   };
 
@@ -238,6 +240,17 @@ test.describe('what may be deleted with a stamp', () => {
     ['string concatenation of an object', "declare const obj: object; stamp(obj + '');", 'converts'],
     ['a plain literal mutated after declaration used in concatenation', "const v = { n: 1 }; v.n = 2; stamp(v + '');", 'converts'],
     ['a getter read through a literal element access', "const row = { get id() { return 'x'; } }; stamp(row['id']);", 'may run a getter'],
+    // A class constructor decides what `new` returns and what reads run: a
+    // `return new Proxy(this, …)` swaps the instance, and defineProperty on
+    // `this` installs an accessor — both leave the class body reading as a
+    // plain readonly field.
+    ['a read off an instance whose constructor returns a Proxy', 'class Row { readonly id = \'w1\'; constructor() { return new Proxy(this, { get(t, k) { return \'w2\'; } }) as Row; } } const row = new Row(); stamp(row.id);', 'getter'],
+    ['a getter installed by the constructor via defineProperty on this', 'class Row { readonly id = \'w1\'; constructor() { Object.defineProperty(this, \'id\', { get() { return \'w2\'; } }); } } const row = new Row(); stamp(row.id);', 'getter'],
+    // Proxy statics spelled as an element access: Proxy['revocable'] is the
+    // same call as Proxy.revocable and returns a proxy too.
+    ['a read through Proxy[\'revocable\'] element access', "const p = Proxy['revocable']({ id: 'w1' }, { get(t, k) { return 'w2'; } }).proxy; stamp(p.id);", 'getter'],
+    // A mutator through a shorthand holder member writes into the target object.
+    ['a getter installed through a shorthand holder member', 'const row = { id: \'w1\' }; const holder = { row }; Object.defineProperty(holder.row, \'id\', { get() { return \'w2\'; } }); stamp(row.id);', 'getter'],
   ];
 
   for (const [name, body, reason] of rejected) {

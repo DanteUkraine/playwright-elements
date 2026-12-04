@@ -1,0 +1,11 @@
+{
+  "title": "a multi-page build resolves each page's own module script — relative src against the page, root-relative against the root, uppercase/unquoted tags read, data-src ignored",
+  "status": "fixed",
+  "reason": "admin/index.html with src=\"./main.tsx\" must load admin/main.tsx; a file named only in data-src must never enter the graph (it carries a raw attribute, so analyzing it would fail the build)",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "main" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

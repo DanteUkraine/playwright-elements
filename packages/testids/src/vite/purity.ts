@@ -116,7 +116,7 @@ const MAX_TEXT = 60;
  * { get })` left `{ id: 'w1' }` looking like plain data while the read ran
  * `mark()`, so production printed Before and the E2E lane Read.
  */
-const MUTATORS = new Set([
+export const MUTATOR_CALLS: ReadonlySet<string> = new Set([
   'Object.defineProperty',
   'Object.defineProperties',
   'Object.assign',
@@ -142,9 +142,12 @@ export interface MutationFilter {
    * `write` is the write itself - the assigned member expression, or the whole
    * keyed-mutator call - so the filter can compare the write's member chain with
    * the chain of the value being proven (`box.attrs = …` replaces the spread
-   * object outright and is never safe).
+   * object outright and is never safe). `chain` is the write's member chain
+   * RELATIVE to the matched target object: a write through `holder.attrs[key]`
+   * where `holder = { attrs }` matched `attrs` at the `holder.attrs` link, so
+   * the chain is `[undefined]` (the runtime key), not `['attrs', undefined]`.
    */
-  readonly keyIsSafe?: (key: string | undefined, write: Node) => boolean;
+  readonly keyIsSafe?: (key: string | undefined, write: Node, chain: readonly (string | undefined)[]) => boolean;
 }
 
 export interface MutationTracker {
@@ -165,7 +168,8 @@ export interface MutationTracker {
 }
 
 /** Mutators whose second argument is the property key being written. */
-const KEYED_MUTATORS = new Set(['Object.defineProperty', 'Reflect.defineProperty', 'Reflect.set']);
+/** Mutators whose second argument is the property key being written (exported for the adapter). */
+export const KEYED_MUTATOR_CALLS: ReadonlySet<string> = new Set(['Object.defineProperty', 'Reflect.defineProperty', 'Reflect.set']);
 
 /** Tracks writes into a const's object across the whole source file, aliases included. */
 export const createMutationTracker = (context: MutationTrackerContext): MutationTracker => {
@@ -273,6 +277,79 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
   };
 
   /**
+   * Every binding a member chain can denote an object through: the root
+   * identifier plus, for each property link, the shorthand's *value* symbol —
+   * `const holder = { row }` makes `holder.row` denote row's object, so a write
+   * to `holder.row.id` (or `Object.defineProperty(holder.row, …)`) is a write
+   * into row's object too.
+   */
+  /**
+   * The symbols the OUTERMOST member of a property access denotes: the property
+   * symbol and, for a shorthand (`{ row }`), the value binding it re-exports —
+   * `holder.row` denotes row's object. The root is deliberately excluded: a
+   * link whose only target symbol is its root denotes a member OF that object,
+   * not the object itself.
+   */
+  const memberSymbolsOf = (node: import('typescript').PropertyAccessExpression): Set<Symbol> => {
+    const out = new Set<Symbol>();
+    const property = checker.getSymbolAtLocation(node.name);
+    if (!property) return out;
+    const canonicalProperty = canonical(property);
+    if (canonicalProperty) out.add(canonicalProperty);
+    for (const decl of property.declarations ?? []) {
+      if (ts.isShorthandPropertyAssignment(decl)) {
+        const value = checker.getShorthandAssignmentValueSymbol(decl);
+        const canonicalValue = value ? canonical(value) : undefined;
+        if (canonicalValue) out.add(canonicalValue);
+      }
+    }
+    return out;
+  };
+
+  /**
+   * Matches a write target against the tracked objects. Only prefixes that
+   * DENOTE an object count: the root, or a property-access link (an element
+   * access denotes a member of the object before it, not that object). The
+   * longest matching prefix wins, and `chain` is what remains of the write's
+   * member chain after it — the members written inside the matched object.
+   */
+  const matchTarget = (
+    node: Expression,
+    targets: Set<Symbol>,
+  ): { readonly chain: (string | undefined)[] } | undefined => {
+    const links: { node: Expression; key: string | undefined; closesObject: boolean }[] = [];
+    let current = unwrapped(node);
+    while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
+      const isProperty = ts.isPropertyAccessExpression(current);
+      const key = isProperty
+        ? (current as import('typescript').PropertyAccessExpression).name.text
+        : staticKeyArg((current as import('typescript').ElementAccessExpression).argumentExpression);
+      links.unshift({ node: current, key, closesObject: isProperty });
+      current = unwrapped(current.expression);
+    }
+    let best: { chain: (string | undefined)[] } | undefined;
+    if (ts.isIdentifier(current)) {
+      const rootSymbol = canonical(checker.getSymbolAtLocation(current));
+      if (rootSymbol && targets.has(rootSymbol)) best = { chain: links.map((link) => link.key) };
+    }
+    for (let index = 0; index < links.length; index++) {
+      const link = links[index];
+      if (!link.closesObject) continue;
+      // Only a MEMBER symbol of the link can make the prefix denote the target's
+      // object; a match through the link's root is just the root match again
+      // with an empty remainder, which would misread `row.n++` as a link write.
+      const members = ts.isPropertyAccessExpression(link.node) ? memberSymbolsOf(link.node) : new Set<Symbol>();
+      for (const symbol of members) {
+        if (targets.has(symbol)) {
+          best = { chain: links.slice(index + 1).map((next) => next.key) };
+          break;
+        }
+      }
+    }
+    return best;
+  };
+
+  /**
    * The first write into any of `targets` inside `subtree`: a member assignment,
    * a `delete`, an `++`/`--`, or a mutator call whose target is a member of a
    * target. With `filter`, a write whose key is statically known and safe does
@@ -280,34 +357,36 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
    */
   const writeInto = (targets: Set<Symbol>, subtree: Node, filter: MutationFilter | undefined): Node | undefined => {
     let found: Node | undefined;
-    /** The expression roots at one of the targets, member or not: `o` in `defineProperty(o, …)`. */
-    const rootsAt = (node: Expression): boolean => {
-      const owner = symbolOf(node);
-      return owner !== undefined && targets.has(owner);
-    };
+    /** The expression denotes one of the targets, member or not: `o` in `defineProperty(o, …)`. */
+    const rootsAt = (node: Expression): boolean => matchTarget(node, targets) !== undefined;
     /** A write target must be a member: `attrs[key] = v`, never a bare binding. */
-    const hits = (node: Expression): boolean => {
+    const hits = (node: Expression): { chain: (string | undefined)[] } | undefined => {
       const target = unwrapped(node);
-      if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return false;
-      return rootsAt(target);
+      if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return undefined;
+      // A match whose remaining chain is empty means the write replaces that
+      // link itself (`box.attrs = …` writes box's property, not into the object
+      // the shorthand `attrs` names), so it is not a write into the target.
+      const match = matchTarget(target, targets);
+      return match && match.chain.length > 0 ? match : undefined;
     };
-    const keyIsSafe = (node: Expression): boolean => {
+    const keyIsSafe = (node: Expression, chain: readonly (string | undefined)[]): boolean => {
       if (!filter?.keyIsSafe) return false;
-      return filter.keyIsSafe(staticMemberKey(node), node);
+      return filter.keyIsSafe(staticMemberKey(node), node, chain);
     };
     const argKeyIsSafe = (call: import('typescript').CallExpression): boolean => {
       if (!filter?.keyIsSafe || !call.arguments[1]) return false;
-      return filter.keyIsSafe(staticKeyArg(call.arguments[1]), call);
+      const match = matchTarget(call.arguments[0], targets);
+      return filter.keyIsSafe(staticKeyArg(call.arguments[1]), call, match ? [...match.chain, staticKeyArg(call.arguments[1])] : []);
     };
     const walk = (node: Node): void => {
       if (found) return;
       if (ts.isCallExpression(node) && node.arguments.length) {
         const callee = node.expression.getText();
-        if (MUTATORS.has(callee) && rootsAt(node.arguments[0])) {
+        if (MUTATOR_CALLS.has(callee) && rootsAt(node.arguments[0])) {
           // `Object.defineProperty(o, 'title', …)` names its key; a write to a
           // safe key cannot add the policed attribute. The other mutators can
           // carry it (a source object, a prototype) and always count.
-          if (KEYED_MUTATORS.has(callee) && argKeyIsSafe(node)) {
+          if (KEYED_MUTATOR_CALLS.has(callee) && argKeyIsSafe(node)) {
             // fall through to the children
           } else {
             found = node;
@@ -317,28 +396,30 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
       }
       if (ts.isBinaryExpression(node)) {
         const kind = node.operatorToken.kind;
-        if (
-          kind >= ts.SyntaxKind.FirstAssignment &&
-          kind <= ts.SyntaxKind.LastAssignment &&
-          hits(node.left) &&
-          !keyIsSafe(node.left)
-        ) {
-          found = node.left;
+        if (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment) {
+          const match = hits(node.left);
+          if (match && !keyIsSafe(node.left, match.chain)) {
+            found = node.left;
+            return;
+          }
+        }
+      }
+      if (ts.isDeleteExpression(node)) {
+        const match = hits(node.expression);
+        if (match && !keyIsSafe(node.expression, match.chain)) {
+          found = node.expression;
           return;
         }
       }
-      if (ts.isDeleteExpression(node) && hits(node.expression) && !keyIsSafe(node.expression)) {
-        found = node.expression;
-        return;
-      }
       if (
         (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
-        (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
-        hits(node.operand) &&
-        !keyIsSafe(node.operand)
+        (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
       ) {
-        found = node.operand;
-        return;
+        const match = hits(node.operand);
+        if (match && !keyIsSafe(node.operand, match.chain)) {
+          found = node.operand;
+          return;
+        }
       }
       ts.forEachChild(node, walk);
     };
@@ -382,21 +463,20 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
     if (!byFile) mutatingParamsByFilter.set(filter, (byFile = new Map()));
     const cached = byFile.get(file);
     if (cached) return cached;
-    const functions = new Map<Symbol, { params: Symbol[]; paramDecls: Node[]; body: Node | undefined }>();
+    const functions = new Map<Symbol, { groups: { symbols: Symbol[]; decl: import('typescript').ParameterDeclaration }[]; body: Node | undefined }>();
     const collect = (node: Node): void => {
       if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
-        // Named function, or a function expression / arrow assigned to a const.
-        const named = node.name && ts.isIdentifier(node.name) ? node.name : undefined;
-        const variable =
-          !named && ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name) ? node.parent.name : undefined;
-        const nameIdentifier = named ?? variable;
-        const symbol = nameIdentifier ? canonical(checker.getSymbolAtLocation(nameIdentifier)) : undefined;
-        if (symbol) {
-          functions.set(symbol, {
-            params: node.parameters.flatMap(paramSymbols),
-            paramDecls: [...node.parameters],
-            body: node.body,
-          });
+        // A named function, a function expression / arrow assigned to a const,
+        // and a NAMED function expression assigned to a const: the call goes
+        // through the variable binding, so both names must resolve to the body
+        // (`const decorate = function named(dst) { … }; decorate(attrs)`).
+        const names: import('typescript').Identifier[] = [];
+        if (node.name && ts.isIdentifier(node.name)) names.push(node.name);
+        if (ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)) names.push(node.parent.name);
+        const groups = node.parameters.map((parameter) => ({ symbols: paramSymbols(parameter), decl: parameter }));
+        for (const nameIdentifier of names) {
+          const symbol = canonical(checker.getSymbolAtLocation(nameIdentifier));
+          if (symbol) functions.set(symbol, { groups, body: node.body });
         }
       }
       ts.forEachChild(node, collect);
@@ -405,9 +485,15 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
     const mutated = new Map<Symbol, Set<number>>();
     for (const [fn, info] of functions) {
       const indexes = new Set<number>();
-      info.params.forEach((param, index) => {
-        const decl = info.paramDecls[index];
-        const targets = decl ? aliasesOf(param, decl) : new Set<Symbol>([param]);
+      // The index is the PARAMETER position, not a flattened binding index:
+      // `function decorate({ x, y }, dst)` destructures two bindings out of
+      // parameter 0, but the write into `dst` is argument position 1.
+      info.groups.forEach((group, index) => {
+        if (!group.symbols.length) return;
+        const targets = new Set<Symbol>();
+        for (const symbol of group.symbols) {
+          for (const alias of aliasesOf(symbol, group.decl)) targets.add(alias);
+        }
         if (info.body && writeInto(targets, info.body, filter)) indexes.add(index);
       });
       if (indexes.size) mutated.set(fn, indexes);
@@ -424,10 +510,10 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
             const callee = canonical(checker.getSymbolAtLocation(node.expression));
             const calleeMutated = callee ? mutated.get(callee) : undefined;
             if (calleeMutated) {
-              info.params.forEach((param, index) => {
+              info.groups.forEach((group, index) => {
                 for (const mutatedIndex of calleeMutated) {
                   const arg = node.arguments[mutatedIndex];
-                  if (arg && symbolOf(arg) === param && !indexes.has(index)) {
+                  if (arg && group.symbols.some((param) => symbolOf(arg) === param) && !indexes.has(index)) {
                     indexes.add(index);
                     changed = true;
                   }
@@ -456,32 +542,32 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
     const aliases = aliasesOf(symbol, declaration);
     const file = declaration.getSourceFile();
     const functions = mutatingParams(file, filter);
-    const rootsAt = (node: Expression): boolean => {
-      const owner = symbolOf(node);
-      return owner !== undefined && aliases.has(owner);
-    };
-    const hits = (node: Expression): boolean => {
+    const rootsAt = (node: Expression): boolean => matchTarget(node, aliases) !== undefined;
+    const hits = (node: Expression): { chain: (string | undefined)[] } | undefined => {
       const target = unwrapped(node);
-      if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return false;
-      return rootsAt(target);
+      if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return undefined;
+      const match = matchTarget(target, aliases);
+      return match && match.chain.length > 0 ? match : undefined;
     };
-    const keyIsSafe = (node: Expression): boolean => {
+    const keyIsSafe = (node: Expression, chain: readonly (string | undefined)[]): boolean => {
       if (!filter?.keyIsSafe) return false;
-      return filter.keyIsSafe(staticMemberKey(node), node);
+      return filter.keyIsSafe(staticMemberKey(node), node, chain);
     };
     const argKeyIsSafe = (call: import('typescript').CallExpression): boolean => {
       if (!filter?.keyIsSafe || !call.arguments[1]) return false;
-      return filter.keyIsSafe(staticKeyArg(call.arguments[1]), call);
+      const match = matchTarget(call.arguments[0], aliases);
+      const key = staticKeyArg(call.arguments[1]);
+      return filter.keyIsSafe(key, call, match ? [...match.chain, key] : []);
     };
     let found: Node | undefined;
     const walk = (node: Node): void => {
       if (found) return;
       if (ts.isCallExpression(node) && node.arguments.length && rootsAt(node.arguments[0])) {
         const callee = node.expression.getText();
-        if (MUTATORS.has(callee)) {
+        if (MUTATOR_CALLS.has(callee)) {
           // A keyed mutator naming a safe key cannot add the policed attribute;
           // the other mutators can carry it and always count.
-          if (!(KEYED_MUTATORS.has(callee) && argKeyIsSafe(node))) {
+          if (!(KEYED_MUTATOR_CALLS.has(callee) && argKeyIsSafe(node))) {
             found = node;
             return;
           }
@@ -521,28 +607,30 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
       }
       if (ts.isBinaryExpression(node)) {
         const kind = node.operatorToken.kind;
-        if (
-          kind >= ts.SyntaxKind.FirstAssignment &&
-          kind <= ts.SyntaxKind.LastAssignment &&
-          hits(node.left) &&
-          !keyIsSafe(node.left)
-        ) {
-          found = node.left;
+        if (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment) {
+          const match = hits(node.left);
+          if (match && !keyIsSafe(node.left, match.chain)) {
+            found = node.left;
+            return;
+          }
+        }
+      }
+      if (ts.isDeleteExpression(node)) {
+        const match = hits(node.expression);
+        if (match && !keyIsSafe(node.expression, match.chain)) {
+          found = node.expression;
           return;
         }
       }
-      if (ts.isDeleteExpression(node) && hits(node.expression) && !keyIsSafe(node.expression)) {
-        found = node.expression;
-        return;
-      }
       if (
         (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
-        (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
-        hits(node.operand) &&
-        !keyIsSafe(node.operand)
+        (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
       ) {
-        found = node.operand;
-        return;
+        const match = hits(node.operand);
+        if (match && !keyIsSafe(node.operand, match.chain)) {
+          found = node.operand;
+          return;
+        }
       }
       ts.forEachChild(node, walk);
     };
@@ -661,6 +749,47 @@ export const makePurityProver = (context: PurityContext) => {
     mutationTracker.mutationOf(symbol, declaration) !== undefined;
 
   /**
+   * Whether a class constructor changes what instance reads can run: a
+   * `return` of anything but `this` replaces the constructed object (a
+   * `return new Proxy(this, handler)` makes every later member read run the
+   * handler's get trap), and a mutator on `this` (`Object.defineProperty(this,
+   * 'id', { get })`) installs an accessor while the class body still reads as a
+   * plain readonly field. Closures defined in the constructor run later, not
+   * at construction, so they are not descended into.
+   */
+  const constructorEffectful = (cls: import('typescript').ClassDeclaration): boolean => {
+    for (const member of cls.members) {
+      if (!ts.isConstructorDeclaration(member) || !member.body) continue;
+      let effectful = false;
+      const walk = (node: Node): void => {
+        if (effectful) return;
+        if (node !== member.body && ts.isFunctionLike(node)) return;
+        if (
+          ts.isReturnStatement(node) &&
+          node.expression &&
+          unwrapped(node.expression).kind !== ts.SyntaxKind.ThisKeyword
+        ) {
+          effectful = true;
+          return;
+        }
+        if (
+          ts.isCallExpression(node) &&
+          node.arguments.length &&
+          MUTATOR_CALLS.has(node.expression.getText()) &&
+          unwrapped(node.arguments[0]).kind === ts.SyntaxKind.ThisKeyword
+        ) {
+          effectful = true;
+          return;
+        }
+        ts.forEachChild(node, walk);
+      };
+      walk(member.body);
+      if (effectful) return true;
+    }
+    return false;
+  };
+
+  /**
    * The object literals that can flow into a read.
    *
    * A structural type describes the shape of a value, not how it is produced:
@@ -686,6 +815,11 @@ export const makePurityProver = (context: PurityContext) => {
       const calleeSymbol = ts.isIdentifier(callee) ? canonical(checker.getSymbolAtLocation(callee)) : undefined;
       const classDecl = calleeSymbol?.valueDeclaration;
       if (classDecl && ts.isClassDeclaration(classDecl)) {
+        // The constructor decides what `new` returns: `return new Proxy(this,
+        // handler)` makes every later read run the trap, and
+        // `Object.defineProperty(this, 'id', { get })` installs an accessor
+        // while the class body still reads as a plain readonly field.
+        if (constructorEffectful(classDecl)) return { literals: [], reassignable: true };
         return { literals: [], classes: [classDecl], reassignable: false };
       }
       return { literals: [], reassignable: true };
@@ -758,7 +892,15 @@ export const makePurityProver = (context: PurityContext) => {
     if (ts.isCallExpression(node) && !node.questionDotToken) {
       // `Proxy.revocable(target, handler).proxy` reads through the handler's
       // get trap on every member read; the checker sees only the target's type.
-      if (node.expression.getText().startsWith('Proxy.')) return { literals: [], reassignable: true };
+      // The callee can be spelled `Proxy.revocable` or `Proxy['revocable']` -
+      // both are static members of Proxy and both return a proxy.
+      const callee = unwrapped(node.expression);
+      const isProxyStatic =
+        (ts.isPropertyAccessExpression(callee) && callee.expression.getText() === 'Proxy') ||
+        (ts.isElementAccessExpression(callee) &&
+          callee.expression.getText() === 'Proxy' &&
+          staticAccessKey(callee.argumentExpression) !== undefined);
+      if (isProxyStatic) return { literals: [], reassignable: true };
       // A local helper that builds the value: `getRow()` returns the literal.
       const declaration = canonical(checker.getSymbolAtLocation(node.expression))?.valueDeclaration;
       const body =

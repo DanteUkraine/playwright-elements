@@ -219,6 +219,78 @@ test.describe('writes through local functions', () => {
   });
 });
 
+test.describe('writes through composed shapes', () => {
+  // The JSX-spread polarity: a write counts unless its key is statically known
+  // and is not the policed attribute.
+  const spreadFilter: MutationFilter = { keyIsSafe: (key) => key !== undefined && key !== 'data-testid' };
+
+  test('a write into the second parameter after a destructured first parameter keeps its argument position', () => {
+    const found = mutationOf(
+      "const attrs = { title: 'a' } as Record<string, string>; function decorate({ x, y }: any, dst: Record<string, string>) { dst['data-testid'] = 'v'; } decorate({ x: 1, y: 2 }, attrs);",
+      'attrs',
+      spreadFilter,
+    );
+    expect(found?.getText()).toBe('decorate({ x: 1, y: 2 }, attrs)');
+  });
+
+  test('a write into the second parameter after an empty destructured first parameter', () => {
+    const found = mutationOf(
+      "const attrs = {} as Record<string, string>; function decorate({}: any, dst: Record<string, string>) { dst[key] = 'v'; } const key = 'data-testid'; decorate({}, attrs);",
+      'attrs',
+      spreadFilter,
+    );
+    expect(found?.getText()).toBe('decorate({}, attrs)');
+  });
+
+  test('a named function expression called through its variable binding resolves to the body', () => {
+    const found = mutationOf(
+      "const attrs = {} as Record<string, string>; const decorate = function named(dst: Record<string, string>) { dst['data-testid'] = 'v'; }; decorate(attrs);",
+      'attrs',
+      spreadFilter,
+    );
+    expect(found?.getText()).toBe('decorate(attrs)');
+  });
+
+  test('a computed-key write through a shorthand holder member reaches the spread object', () => {
+    const found = mutationOf(
+      "const attrs = { title: 'a' } as Record<string, string>; const holder = { attrs }; const key = 'data-testid'; holder.attrs[key] = 'v';",
+      'attrs',
+      spreadFilter,
+    );
+    expect(found?.getText()).toBe('holder.attrs[key]');
+  });
+
+  test('a named write through a shorthand holder member is safe under the spread filter', () => {
+    expect(
+      mutationOf(
+        "const attrs = { title: 'a' } as Record<string, string>; const holder = { attrs }; holder.attrs.title = 'b';",
+        'attrs',
+        spreadFilter,
+      ),
+    ).toBeUndefined();
+  });
+
+  test('replacing the holder member is not a write into the shorthand target object', () => {
+    // `box.attrs = …` writes box's property; the binding `attrs` still holds
+    // the object a `{...attrs}` spread reads.
+    expect(
+      mutationOf(
+        'const attrs = { title: \'a\' } as Record<string, string>; const box = { attrs }; box.attrs = { title: \'b\' };',
+        'attrs',
+        spreadFilter,
+      ),
+    ).toBeUndefined();
+  });
+
+  test('a mutator through a shorthand holder member reaches the target object', () => {
+    const found = mutationOf(
+      "const row = { id: 'w1' }; const holder = { row }; Object.defineProperty(holder.row, 'id', { get() { return 'w2'; } });",
+      'row',
+    );
+    expect(found?.getText()).toContain('Object.defineProperty');
+  });
+});
+
 test.describe('statically known keys in other literal forms', () => {
   test('a numeric literal key', () => {
     const found = mutationOf('const row = { 0: "a" } as Record<number, string>; row[0] = "b";', 'row');

@@ -190,7 +190,10 @@ test.describe('source map sanitising', () => {
       'assets/app.js': { map: { ...map } },
       'assets/no-map.js': {},
     };
-    plugin.generateBundle.call({ error: () => { throw new Error('unused'); } }, {}, bundle as never);
+    // The hook is `order: 'post'` so the final HTML assets are already in the
+    // bundle when it runs; the object form is what Vite receives.
+    expect(plugin.generateBundle.order).toBe('post');
+    plugin.generateBundle.handler.call({ error: () => { throw new Error('unused'); } }, {}, bundle as never);
     const sanitized = bundle['assets/app.js'].map;
     expect(sanitized.sourcesContent).toEqual([null]);
     expect(sanitized.names).toEqual([]);
