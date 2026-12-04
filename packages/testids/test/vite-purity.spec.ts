@@ -143,6 +143,12 @@ test.describe('what may be deleted with a stamp', () => {
     // A local class without Symbol.hasInstance and without a base class uses
     // OrdinaryHasInstance; a plain-data left operand has no trap in its chain.
     'instanceof a local class without a custom hasInstance': 'class Plain {} const o = { a: 1 }; stamp(o instanceof Plain);',
+    // An element access whose key is a const bound to a literal reads the same
+    // member as the spelled-out form.
+    'an element access with a const key': "const row = { id: 'w1' }; const key = 'id'; stamp(row[key]);",
+    'an element access with a string literal key': "const row = { id: 'w1' }; stamp(row['id']);",
+    'an element access with a numeric key on a plain object': "const row = { 0: 'w1' }; stamp(row[0]);",
+    'a template with a boolean substitution': 'const b = true; stamp(`x-${b}`);',
   };
 
   for (const [name, body] of Object.entries(allowed)) {
@@ -186,11 +192,17 @@ test.describe('what may be deleted with a stamp', () => {
     ['`in` whose left operand may run toString', "declare const key: unknown; const obj = { a: 1 }; stamp(key in obj);", 'property key'],
     ['`instanceof` a class with a custom Symbol.hasInstance', 'class Gate { static [Symbol.hasInstance](v: unknown) { return true; } } stamp({} instanceof Gate);', 'Symbol.hasInstance'],
     ['`instanceof` with a left operand that may be a Proxy', 'declare const maybe: object; class Plain {} stamp(maybe instanceof Plain);', 'prototype chain'],
+    ['`instanceof` a class whose base may hold hasInstance', 'class Base {} class Derived extends Base {} stamp({} instanceof Derived);', 'Symbol.hasInstance'],
+    ['`instanceof` a non-local right operand', 'declare const C: any; stamp({} instanceof C);', 'Symbol.hasInstance'],
     // The current state of the object decides, not its initialiser: an accessor
     // or a valueOf installed after the literal (even through an alias) still runs.
     ['a getter installed through an alias', 'const row = { id: "w1" }; const alias = row; Object.defineProperty(alias, "id", { get() { return "w2"; } }); stamp(row.id);', 'getter'],
     ['an element access after the object was mutated', 'const row = { id: "w1" }; const key = "id"; Object.defineProperty(row, "id", { get() { return "w2"; } }); stamp(row[key]);', 'getter'],
     ['a valueOf installed after initialisation', 'const value = { n: 1 }; value.valueOf = () => 7; stamp(+value);', 'valueOf'],
+    ['a toString installed after initialisation in a template', 'const o = { a: 1 }; o.toString = () => \'x\'; stamp(`${o}`);', 'toString'],
+    ['a mutated object indexed by a const key', 'const row = { id: \'w1\' }; const key = \'id\'; row[key] = \'w2\'; stamp(row[key]);', 'getter'],
+    ['`instanceof` a class with a static hasInstance property', 'class G { static [Symbol.hasInstance] = (v: unknown) => true; } stamp({} instanceof G);', 'Symbol.hasInstance'],
+    ['a relational operator on an object', 'declare const o: object; stamp(o < 1);', 'valueOf() or toString()'],
   ];
 
   for (const [name, body, reason] of rejected) {

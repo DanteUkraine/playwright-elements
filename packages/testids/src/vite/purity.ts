@@ -110,6 +110,133 @@ export const readSymbol = (
 const MAX_DEPTH = 12;
 const MAX_TEXT = 60;
 
+/**
+ * Calls that rewrite an object after it was built. A `const` keeps its binding,
+ * but its contents can still gain an accessor: `Object.defineProperty(row, 'id',
+ * { get })` left `{ id: 'w1' }` looking like plain data while the read ran
+ * `mark()`, so production printed Before and the E2E lane Read.
+ */
+const MUTATORS = new Set([
+  'Object.defineProperty',
+  'Object.defineProperties',
+  'Object.assign',
+  'Object.setPrototypeOf',
+  'Reflect.defineProperty',
+  'Reflect.set',
+  'Reflect.deleteProperty',
+]);
+
+export interface MutationTrackerContext {
+  readonly ts: Ts;
+  readonly checker: import('typescript').TypeChecker;
+  readonly canonical: (symbol: Symbol | undefined) => Symbol | undefined;
+  readonly unwrapped: (expression: Expression) => Expression;
+}
+
+export interface MutationTracker {
+  /**
+   * The write the program makes into the object bound to this const, if any:
+   * a member assignment (`attrs[key] = v`), a `delete`, an `++`/`--`, or a
+   * mutator call - through the binding itself or an alias of it
+   * (`const alias = row`), so the node is what a diagnostic can point at.
+   */
+  readonly mutationOf: (symbol: Symbol, declaration: import('typescript').VariableDeclaration) => Node | undefined;
+}
+
+/** Tracks writes into a const's object across the whole source file, aliases included. */
+export const createMutationTracker = (context: MutationTrackerContext): MutationTracker => {
+  const { ts, checker, canonical, unwrapped } = context;
+  const mutated = new Map<Symbol, Node | undefined>();
+  const aliasSets = new Map<Symbol, Set<Symbol>>();
+
+  /**
+   * The bindings that hold the same object: `const alias = row` reads and writes
+   * through `alias` reach the object `row` is bound to, so a write the program
+   * makes through the alias (`Object.defineProperty(alias, 'id', { get })`) is a
+   * write into `row`'s object too.
+   */
+  const aliasesOf = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): Set<Symbol> => {
+    const cached = aliasSets.get(symbol);
+    if (cached) return cached;
+    const set = new Set<Symbol>([symbol]);
+    const walk = (node: Node): void => {
+      if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name)) {
+        const init = unwrapped(node.initializer);
+        if (ts.isIdentifier(init) && canonical(checker.getSymbolAtLocation(init)) === symbol) {
+          const aliasSymbol = canonical(checker.getSymbolAtLocation(node.name));
+          if (aliasSymbol) set.add(aliasSymbol);
+        }
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(declaration.getSourceFile());
+    aliasSets.set(symbol, set);
+    return set;
+  };
+
+  const mutationOf = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): Node | undefined => {
+    const cached = mutated.get(symbol);
+    if (cached !== undefined || mutated.has(symbol)) return cached;
+    const aliases = aliasesOf(symbol, declaration);
+    /** The root identifier of a member chain: `box.attrs[key]` roots at `box`. */
+    const rootOf = (node: Expression): Expression => {
+      const target = unwrapped(node);
+      if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
+        return rootOf(target.expression);
+      }
+      return target;
+    };
+    const sameSymbol = (node: Expression): boolean => {
+      const root = rootOf(node);
+      if (!ts.isIdentifier(root)) return false;
+      const nodeSymbol = canonical(checker.getSymbolAtLocation(root));
+      return nodeSymbol !== undefined && aliases.has(nodeSymbol);
+    };
+    const writes = (node: Expression): boolean => {
+      const target = unwrapped(node);
+      return (
+        (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
+        sameSymbol(target)
+      );
+    };
+    let found: Node | undefined;
+    const walk = (node: Node): void => {
+      if (found) return;
+      if (ts.isCallExpression(node) && node.arguments.length && sameSymbol(node.arguments[0])) {
+        if (MUTATORS.has(node.expression.getText())) {
+          found = node;
+          return;
+        }
+      }
+      if (ts.isBinaryExpression(node)) {
+        const kind = node.operatorToken.kind;
+        if (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment && writes(node.left)) {
+          found = node.left;
+          return;
+        }
+      }
+      if (ts.isDeleteExpression(node) && writes(node.expression)) {
+        found = node.expression;
+        return;
+      }
+      if (
+        (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+        (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
+        writes(node.operand)
+      ) {
+        found = node.operand;
+        return;
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(declaration.getSourceFile());
+    mutated.set(symbol, found);
+    return found;
+  };
+
+  return { mutationOf };
+};
+
 export const makePurityProver = (context: PurityContext) => {
   const { ts, checker, unwrapped, resolveHelper, canonical, isGeneratedRegistryRoot } = context;
   const isRegistryChain = context.isRegistryChain ?? (() => false);
@@ -210,101 +337,9 @@ export const makePurityProver = (context: PurityContext) => {
   const NONE: Reached = { literals: [], reassignable: false };
   const propValues = context.propValues ?? (() => []);
 
-  /**
-   * Calls that rewrite an object after it was built. A `const` keeps its binding,
-   * but its contents can still gain an accessor: `Object.defineProperty(row, 'id',
-   * { get })` left `{ id: 'w1' }` looking like plain data while the read ran
-   * `mark()`, so production printed Before and the E2E lane Read.
-   */
-  const MUTATORS = new Set([
-    'Object.defineProperty',
-    'Object.defineProperties',
-    'Object.assign',
-    'Object.setPrototypeOf',
-    'Reflect.defineProperty',
-    'Reflect.set',
-    'Reflect.deleteProperty',
-  ]);
-
-  const mutated = new Map<Symbol, boolean>();
-  const aliasSets = new Map<Symbol, Set<Symbol>>();
-
-  /**
-   * The bindings that hold the same object: `const alias = row` reads and writes
-   * through `alias` reach the object `row` is bound to, so a write the program
-   * makes through the alias (`Object.defineProperty(alias, 'id', { get })`) is a
-   * write into `row`'s object too.
-   */
-  const aliasesOf = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): Set<Symbol> => {
-    const cached = aliasSets.get(symbol);
-    if (cached) return cached;
-    const set = new Set<Symbol>([symbol]);
-    const walk = (node: Node): void => {
-      if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name)) {
-        const init = unwrapped(node.initializer);
-        if (ts.isIdentifier(init) && canonical(checker.getSymbolAtLocation(init)) === symbol) {
-          const aliasSymbol = canonical(checker.getSymbolAtLocation(node.name));
-          if (aliasSymbol) set.add(aliasSymbol);
-        }
-      }
-      ts.forEachChild(node, walk);
-    };
-    walk(declaration.getSourceFile());
-    aliasSets.set(symbol, set);
-    return set;
-  };
-
-  /** True when the program writes into the object bound to this const. */
-  const isMutated = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): boolean => {
-    const cached = mutated.get(symbol);
-    if (cached !== undefined) return cached;
-    const aliases = aliasesOf(symbol, declaration);
-    const sameSymbol = (node: Expression): boolean => {
-      if (!ts.isIdentifier(node)) return false;
-      const nodeSymbol = canonical(checker.getSymbolAtLocation(node));
-      return nodeSymbol !== undefined && aliases.has(nodeSymbol);
-    };
-    const writes = (node: Expression): boolean => {
-      const target = unwrapped(node);
-      return (
-        (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
-        sameSymbol(target.expression)
-      );
-    };
-    let found = false;
-    const walk = (node: Node): void => {
-      if (found) return;
-      if (ts.isCallExpression(node) && node.arguments.length && sameSymbol(node.arguments[0])) {
-        if (MUTATORS.has(node.expression.getText())) {
-          found = true;
-          return;
-        }
-      }
-      if (ts.isBinaryExpression(node)) {
-        const kind = node.operatorToken.kind;
-        if (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment && writes(node.left)) {
-          found = true;
-          return;
-        }
-      }
-      if (ts.isDeleteExpression(node) && writes(node.expression)) {
-        found = true;
-        return;
-      }
-      if (
-        (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
-        (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
-        writes(node.operand)
-      ) {
-        found = true;
-        return;
-      }
-      ts.forEachChild(node, walk);
-    };
-    walk(declaration.getSourceFile());
-    mutated.set(symbol, found);
-    return found;
-  };
+  const mutationTracker = createMutationTracker({ ts, checker, canonical, unwrapped });
+  const isMutated = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): boolean =>
+    mutationTracker.mutationOf(symbol, declaration) !== undefined;
 
   /**
    * The object literals that can flow into a read.

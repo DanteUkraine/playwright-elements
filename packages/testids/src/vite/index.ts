@@ -37,7 +37,7 @@ import { loadTypescript, type Ts } from '../cli/tsload';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
 import { testIdPathToValue } from '../builder';
-import { makePurityProver, readSymbol, returnedExpressions } from './purity';
+import { createMutationTracker, makePurityProver, readSymbol, returnedExpressions } from './purity';
 import { makeCanonical } from './symbols';
 
 /** Options for {@link testIdsPlugin}. */
@@ -1152,11 +1152,14 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
      * target, and dropping the barrel on the way out silently skipped the
      * initialisation the application depends on.
      */
-    const hasNoTopLevelEffect = (file: string, text: string, visiting = new Set<string>()): boolean => {
+    const hasNoTopLevelEffect = (file: string, text: string, source: import('typescript').SourceFile | undefined, visiting = new Set<string>()): boolean => {
       if (visiting.has(file)) return false;
       visiting.add(file);
       try {
-        const parsed = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+        // When the module is part of the program, the checker resolves reads
+        // (locals, imports, re-exports, namespace members) to real declarations.
+        const parsed = source ?? ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+        const canResolve = source !== undefined;
         /**
          * Reads of built-in globals never run user code: their members are data
          * or built-in functions, not accessors installed by the program.
@@ -1166,111 +1169,23 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           'RegExp', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'Promise', 'Map', 'Set', 'WeakMap',
           'WeakSet', 'Reflect', 'Intl', 'console', 'process', 'undefined',
         ]);
-        /** The top-level statement (or import binding) that declares this name in the parsed file. */
-        function statementNamed(
-          statements: readonly import('typescript').Node[],
-          name: string,
-        ): import('typescript').Node | undefined {
-          for (const statement of statements) {
-            if (
-              (ts.isClassDeclaration(statement) || ts.isModuleDeclaration(statement) ||
-                ts.isEnumDeclaration(statement) || ts.isFunctionDeclaration(statement)) &&
-              statement.name?.text === name
-            ) {
-              return statement;
-            }
-            if (ts.isVariableStatement(statement)) {
-              for (const declaration of statement.declarationList.declarations) {
-                if (ts.isIdentifier(declaration.name) && declaration.name.text === name) return declaration;
-              }
-            }
-            if (ts.isImportDeclaration(statement) && statement.importClause?.namedBindings) {
-              const bindings = statement.importClause.namedBindings;
-              if (ts.isNamespaceImport(bindings)) {
-                if (bindings.name.text === name) return statement;
-              } else {
-                for (const element of bindings.elements) {
-                  if (element.name.text === name) return element;
-                }
-              }
-            }
-            if (ts.isImportDeclaration(statement) && statement.importClause?.name?.text === name) return statement;
-          }
-          return undefined;
-        }
-        const moduleTextOf = (specifier: string, fromFile: string): { file: string; text: string } | undefined => {
-          const resolved = ts.resolveModuleName(specifier, fromFile, compilerOptions, ts.sys).resolvedModule
-            ?.resolvedFileName;
-          if (!resolved) return undefined;
-          const source = program.getSourceFile(resolved);
-          const text = source ? source.text : existsSync(resolved) ? readFileSync(resolved, 'utf8') : undefined;
-          return text === undefined ? undefined : { file: resolved, text };
-        };
-        /** The declaration an export name of another module resolves to, following re-export chains. */
-        function exportedDeclarationOf(
-          targetFile: string,
-          targetText: string,
-          exportName: string,
-          seen: Set<string>,
-        ): import('typescript').Node | undefined {
-          if (seen.has(targetFile)) return undefined;
-          seen.add(targetFile);
-          const moduleParsed = ts.createSourceFile(targetFile, targetText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-          const hasExport = (node: import('typescript').Node): boolean =>
-            ts.canHaveModifiers(node) &&
-            (ts.getModifiers(node) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
-          for (const statement of moduleParsed.statements) {
-            if (
-              (ts.isClassDeclaration(statement) || ts.isModuleDeclaration(statement) ||
-                ts.isEnumDeclaration(statement) || ts.isFunctionDeclaration(statement)) &&
-              statement.name?.text === exportName && hasExport(statement)
-            ) {
-              return statement;
-            }
-            if (ts.isVariableStatement(statement) && hasExport(statement)) {
-              for (const declaration of statement.declarationList.declarations) {
-                if (ts.isIdentifier(declaration.name) && declaration.name.text === exportName) return declaration;
-              }
-            }
-            if (ts.isExportDeclaration(statement)) {
-              const clause = statement.exportClause;
-              if (statement.moduleSpecifier && ts.isStringLiteralLike(statement.moduleSpecifier)) {
-                const target = moduleTextOf(statement.moduleSpecifier.text, targetFile);
-                if (!target) continue;
-                if (clause && ts.isNamedExports(clause)) {
-                  for (const element of clause.elements) {
-                    if (element.name.text !== exportName) continue;
-                    const local = element.propertyName?.text ?? element.name.text;
-                    return exportedDeclarationOf(target.file, target.text, local, seen);
-                  }
-                } else if (!clause) {
-                  const found = exportedDeclarationOf(target.file, target.text, exportName, seen);
-                  if (found) return found;
-                }
-              } else if (clause && ts.isNamedExports(clause)) {
-                for (const element of clause.elements) {
-                  if (element.name.text !== exportName) continue;
-                  const local = element.propertyName?.text ?? element.name.text;
-                  return statementNamed(moduleParsed.statements, local);
-                }
-              }
-            }
-          }
-          return undefined;
-        }
         const propertyNameText = (name: import('typescript').PropertyName | undefined): string | undefined =>
           name && !ts.isComputedPropertyName(name) &&
           (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name))
             ? name.text
             : undefined;
+        const isPrimitiveLiteral = (node: import('typescript').Expression): boolean =>
+          ts.isStringLiteralLike(node) || ts.isNumericLiteral(node) ||
+          node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword ||
+          node.kind === ts.SyntaxKind.NullKeyword;
         /** True when reading `propName` off an object literal can run user code. */
         const literalMemberRunsCode = (
           literal: import('typescript').ObjectLiteralExpression,
-          propName: string | undefined,
+          propName: string,
         ): boolean => {
           for (const property of literal.properties) {
             const name = propertyNameText(property.name);
-            if (propName !== undefined && name !== propName) continue;
+            if (name !== propName) continue;
             if (ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property)) return true;
             // A spread or a computed key can carry an accessor under any name.
             if (ts.isSpreadAssignment(property)) return true;
@@ -1279,12 +1194,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           }
           return false;
         };
-        /** True when reading `propName` off the declared owner can run user code. */
-        function memberReadRunsCode(owner: import('typescript').Node, propName: string | undefined): boolean {
-          if (ts.isClassDeclaration(owner)) {
+        /** True when reading `propName` off the value a declaration holds can run code. */
+        const declarationReadRunsCode = (declaration: import('typescript').Node, propName: string): boolean => {
+          if (ts.isClassDeclaration(declaration)) {
             // A base class can hold the accessor on the class's own prototype chain.
-            if ((owner.heritageClauses ?? []).length > 0) return true;
-            for (const member of owner.members) {
+            if ((declaration.heritageClauses ?? []).length > 0) return true;
+            for (const member of declaration.members) {
               if (propertyNameText((member as { name?: import('typescript').PropertyName }).name) !== propName) {
                 continue;
               }
@@ -1301,34 +1216,45 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           }
           // A namespace object holds data and function properties; reading one runs
           // nothing, and an enum member is a plain value.
-          if (ts.isModuleDeclaration(owner) || ts.isEnumDeclaration(owner)) return false;
-          if (ts.isVariableDeclaration(owner) && owner.initializer) {
-            const initializer = unwrapped(ts, owner.initializer);
+          if (ts.isModuleDeclaration(declaration) || ts.isEnumDeclaration(declaration)) return false;
+          if (ts.isVariableDeclaration(declaration) || ts.isPropertyAssignment(declaration)) {
+            const initializer = declaration.initializer ? unwrapped(ts, declaration.initializer) : undefined;
+            if (!initializer) return true;
             if (ts.isObjectLiteralExpression(initializer)) return literalMemberRunsCode(initializer, propName);
+            // A primitive holds no accessor of its own.
+            if (isPrimitiveLiteral(initializer)) return false;
             // Unknown shape (a call, an import, a class instance): it may be a
             // Proxy or carry an accessor.
             return true;
           }
           return true;
-        }
-        /** The statically known key of an element access inside the parsed file. */
-        function staticReadKey(expression: import('typescript').Expression | undefined): string | undefined {
+        };
+        /** True when reading `propName` off `base` can run user code. */
+        const memberReadRunsCode = (base: import('typescript').Expression, propName: string): boolean => {
+          const node = unwrapped(ts, base);
+          if (ts.isObjectLiteralExpression(node)) return literalMemberRunsCode(node, propName);
+          // An array literal indexed by a static key reads a plain element.
+          if (ts.isArrayLiteralExpression(node)) return false;
+          if (!canResolve) return true;
+          if (ts.isIdentifier(node)) {
+            if (SAFE_GLOBAL_READS.has(node.text)) return false;
+            const symbol = canonical(checker.getSymbolAtLocation(node));
+            const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+            return declaration ? declarationReadRunsCode(declaration, propName) : true;
+          }
+          // A member chain (`Mod.config.env`) or any other shape the checker
+          // cannot pin to one declaration stays conservative.
+          return true;
+        };
+        /** The statically known key of an element access: a literal. */
+        const staticReadKey = (expression: import('typescript').Expression | undefined): string | undefined => {
           if (!expression) return undefined;
           const value = unwrapped(ts, expression);
           if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value) || ts.isNumericLiteral(value)) {
             return value.text;
           }
-          if (ts.isIdentifier(value)) {
-            const declaration = statementNamed(parsed.statements, value.text);
-            if (
-              declaration && ts.isVariableDeclaration(declaration) && declaration.initializer &&
-              (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
-            ) {
-              return staticReadKey(declaration.initializer);
-            }
-          }
           return undefined;
-        }
+        };
         /**
          * True when this property/element read can run user code: the read
          * executes an accessor (`const boot = Init.boot` runs a static getter
@@ -1343,40 +1269,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           }
           const propName = ts.isPropertyAccessExpression(node) ? node.name.text : staticReadKey(node.argumentExpression);
           if (propName === undefined) return true;
-          const base = unwrapped(ts, node.expression);
-          if (ts.isIdentifier(base)) {
-            if (SAFE_GLOBAL_READS.has(base.text)) return false;
-            const declaration = statementNamed(parsed.statements, base.text);
-            if (!declaration) return true;
-            if (ts.isImportDeclaration(declaration)) {
-              const bindings = declaration.importClause?.namedBindings;
-              // Only a namespace import reads a member off the module object; a
-              // default import's member is the default export's, which the
-              // conservative path refuses to clear.
-              if (!bindings || !ts.isNamespaceImport(bindings) || bindings.name.text !== base.text) return true;
-              if (!ts.isStringLiteralLike(declaration.moduleSpecifier)) return true;
-              const target = moduleTextOf(declaration.moduleSpecifier.text, file);
-              if (!target) return true;
-              const member = exportedDeclarationOf(target.file, target.text, propName, new Set());
-              return member ? memberReadRunsCode(member, propName) : true;
-            }
-            if (ts.isImportSpecifier(declaration)) {
-              const importDeclaration = declaration.parent.parent.parent;
-              if (!ts.isImportDeclaration(importDeclaration) || !ts.isStringLiteralLike(importDeclaration.moduleSpecifier)) {
-                return true;
-              }
-              const exported = declaration.propertyName?.text ?? declaration.name.text;
-              const target = moduleTextOf(importDeclaration.moduleSpecifier.text, file);
-              if (!target) return true;
-              const member = exportedDeclarationOf(target.file, target.text, exported, new Set());
-              return member ? memberReadRunsCode(member, propName) : true;
-            }
-            return memberReadRunsCode(declaration, propName);
-          }
-          if (ts.isObjectLiteralExpression(base)) return literalMemberRunsCode(base, propName);
-          // An array literal indexed by a static key reads a plain element.
-          if (ts.isArrayLiteralExpression(base)) return false;
-          return true;
+          return memberReadRunsCode(node.expression, propName);
         }
         const runsCode = (node: import('typescript').Node): boolean => {
           // A property read can run an accessor; a call or a write is checked below.
@@ -1558,7 +1451,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         const text = source ? source.text : existsSync(resolved) ? readFileSync(resolved, 'utf8') : '';
         const inside = !relative(root, resolved).startsWith('..');
         if (text.startsWith(GENERATOR_HEADER)) verdict = true;
-        else if (inside) verdict = hasNoTopLevelEffect(resolved, text, visiting);
+        else if (inside) verdict = hasNoTopLevelEffect(resolved, text, source ?? undefined, visiting);
         else verdict = packageDeclaresNoSideEffects(resolved);
       }
       effectFreeModules.set(key, verdict);
@@ -1706,8 +1599,19 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       }
       if (ts.isElementAccessExpression(node)) {
         const key = staticAccessKey(node.argumentExpression);
-        if (key === undefined) return [];
-        return memberLiterals(spreadLiterals(node.expression, depth + 1), key, depth);
+        const base = spreadLiterals(node.expression, depth + 1);
+        if (key === undefined) {
+          // The key is computed at runtime, so any member of the base can be read:
+          // the union of all of them is what the element may receive.
+          const out: import('typescript').ObjectLiteralExpression[] = [];
+          for (const literal of base) {
+            for (const property of literal.properties) {
+              if (ts.isPropertyAssignment(property)) out.push(...spreadLiterals(property.initializer, depth + 1));
+            }
+          }
+          return out;
+        }
+        return memberLiterals(base, key, depth);
       }
       if (ts.isCallExpression(node)) {
         const declaration = canonical(checker.getSymbolAtLocation(node.expression))?.valueDeclaration;
@@ -1805,17 +1709,6 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return node;
     };
 
-    /** Calls that rewrite an object after it was built. */
-    const OBJECT_MUTATORS = new Set([
-      'Object.defineProperty',
-      'Object.defineProperties',
-      'Object.assign',
-      'Object.setPrototypeOf',
-      'Reflect.defineProperty',
-      'Reflect.set',
-      'Reflect.deleteProperty',
-    ]);
-
     /** The bindings at the root of a spread expression: `{...box.attrs}` roots at `box`. */
     const spreadRootSymbols = (
       expression: import('typescript').Expression,
@@ -1832,23 +1725,6 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
         return spreadRootSymbols(node.expression, depth + 1);
       }
-      if (ts.isConditionalExpression(node)) {
-        for (const symbol of spreadRootSymbols(node.whenTrue, depth + 1)) out.add(symbol);
-        for (const symbol of spreadRootSymbols(node.whenFalse, depth + 1)) out.add(symbol);
-        return out;
-      }
-      if (ts.isBinaryExpression(node)) {
-        const kind = node.operatorToken.kind;
-        if (kind === ts.SyntaxKind.CommaToken) return spreadRootSymbols(node.right, depth + 1);
-        if (
-          kind === ts.SyntaxKind.AmpersandAmpersandToken ||
-          kind === ts.SyntaxKind.BarBarToken ||
-          kind === ts.SyntaxKind.QuestionQuestionToken
-        ) {
-          for (const symbol of spreadRootSymbols(node.left, depth + 1)) out.add(symbol);
-          for (const symbol of spreadRootSymbols(node.right, depth + 1)) out.add(symbol);
-        }
-      }
       return out;
     };
 
@@ -1861,80 +1737,19 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
      * cannot see it. The write is reported wherever it sits in the file, through
      * the root binding or an alias of it (`const alias = attrs`).
      */
+    const mutationTracker = createMutationTracker({
+      ts,
+      checker,
+      canonical,
+      unwrapped: (expression) => unwrapped(ts, expression),
+    });
     const writtenSpread = (expression: import('typescript').Expression): import('typescript').Node | undefined => {
-      const roots = spreadRootSymbols(expression);
-      if (!roots.size) return undefined;
-      const aliases = new Set(roots);
-      const files = new Set<import('typescript').SourceFile>();
-      for (const symbol of roots) {
+      for (const symbol of spreadRootSymbols(expression)) {
         const declaration = symbol.valueDeclaration;
-        if (!declaration) continue;
-        const sourceFile = declaration.getSourceFile();
-        files.add(sourceFile);
-        const collectAliases = (node: import('typescript').Node): void => {
-          if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name)) {
-            const init = unwrapped(ts, node.initializer);
-            if (ts.isIdentifier(init)) {
-              const initSymbol = canonical(checker.getSymbolAtLocation(init));
-              if (initSymbol && aliases.has(initSymbol)) {
-                const aliasSymbol = canonical(checker.getSymbolAtLocation(node.name));
-                if (aliasSymbol) aliases.add(aliasSymbol);
-              }
-            }
-          }
-          ts.forEachChild(node, collectAliases);
-        };
-        collectAliases(sourceFile);
-      }
-      const isRoot = (node: import('typescript').Expression): boolean => {
-        if (!ts.isIdentifier(node)) return false;
-        const symbol = canonical(checker.getSymbolAtLocation(node));
-        return symbol !== undefined && aliases.has(symbol);
-      };
-      const writes = (node: import('typescript').Expression): boolean => {
-        const target = unwrapped(ts, node);
-        return (
-          (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) && isRoot(target.expression)
-        );
-      };
-      for (const sourceFile of files) {
-        let found: import('typescript').Node | undefined;
-        const walk = (node: import('typescript').Node): void => {
-          if (found) return;
-          if (
-            ts.isCallExpression(node) &&
-            node.arguments.length &&
-            isRoot(node.arguments[0]) &&
-            OBJECT_MUTATORS.has(node.expression.getText())
-          ) {
-            found = node;
-            return;
-          }
-          if (
-            ts.isBinaryExpression(node) &&
-            node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-            node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
-            writes(node.left)
-          ) {
-            found = node.left;
-            return;
-          }
-          if (ts.isDeleteExpression(node) && writes(node.expression)) {
-            found = node.expression;
-            return;
-          }
-          if (
-            (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
-            (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
-            writes(node.operand)
-          ) {
-            found = node.operand;
-            return;
-          }
-          ts.forEachChild(node, walk);
-        };
-        walk(sourceFile);
-        if (found) return found;
+        if (declaration && ts.isVariableDeclaration(declaration)) {
+          const found = mutationTracker.mutationOf(symbol, declaration);
+          if (found) return found;
+        }
       }
       return undefined;
     };

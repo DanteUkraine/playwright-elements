@@ -686,6 +686,22 @@ test.describe('import-time code beyond an expression statement', () => {
     'a computed key in a binding pattern': "const source: Record<string, string> = {};\nexport const { [(document.title = 'Initialized', 'key')]: value } = source;",
     'an update inside a static block': "export const state = { value: 0 };\nexport class Init {\n  static {\n    state.value++;\n  }\n}",
     'a delete inside a static block': "export const state: { value?: number } = { value: 1 };\nexport class Init {\n  static {\n    delete state.value;\n  }\n}",
+    // A property read runs an accessor: `Init.boot` executes the static getter
+    // when the module evaluates, so the module is not declaration-only.
+    'a static getter read at evaluation': "export class Init {\n  static get boot(): number {\n    document.title = 'Initialized';\n    return 1;\n  }\n}\nexport const boot = Init.boot;",
+    'a literal getter read at evaluation': "export const Init = {\n  get boot(): number {\n    document.title = 'Initialized';\n    return 1;\n  },\n};\nexport const boot = Init.boot;",
+    'a getter reached through a heritage chain': "class Base {\n  static get boot(): number {\n    document.title = 'Initialized';\n    return 1;\n  }\n}\nexport class Init extends Base {}\nexport const boot = Init.boot;",
+    'an element read with a computed key': "export const bag: Record<string, number> = {};\nexport const boot = bag[document.title = 'Initialized'];",
+    'a bare side-effect import': "import './polyfill';",
+    'an import without a clause': "import './polyfill';\nexport const marker = 1;",
+    'a heritage expression that calls code': "declare function getBase(): unknown;\nexport class Init extends getBase() {}",
+    'a decorated class member': "function seal(value: unknown) { return value; }\nexport class Init {\n  @seal\n  method() {}\n}",
+    'a static field initialiser that writes': "export class Init {\n  static boot = document.title = 'Initialized';\n}",
+    'a read off a call result': "declare function getInit(): { boot: number };\nexport const boot = getInit().boot;",
+    'an element read with an unresolvable key': "declare const someKey: string;\nconst bag: Record<string, number> = {};\nexport const v = bag[someKey];",
+    'a namespace whose body runs code': "namespace N {\n  document.title = 'Initialized';\n}",
+    'a namespace with a dotted name keeps running': "namespace A.B {\n  export const x = 1;\n}",
+    'a member chain off a local literal': "const pair = { a: 'x' };\nexport const v = pair.a.length;",
   })) {
     test(`${name} keeps the module running`, async () => {
       const code = await rewritten({ 'src/tick.ts': TICK(effect), 'src/barrel.ts': BARREL, 'src/App.tsx': APP }, 'src/App.tsx');
@@ -702,6 +718,221 @@ test.describe('import-time code beyond an expression statement', () => {
     expect(code).not.toContain("import './barrel';");
     expect(code).not.toContain('marker');
     expect(code).toContain('<h1 >Ready</h1>');
+  });
+
+  for (const [name, effect] of Object.entries({
+    'a plain member read off a literal': "export const config = { env: 'prod' };\nexport const env = config.env;",
+    'a namespace member read': "export namespace NS {\n  export const marker = 1;\n}\nexport const boot = NS.marker;",
+    'a built-in global read': 'export const limit = Math.PI;',
+    'an enum member read': "export enum Mode {\n  On = 1,\n}\nexport const mode = Mode.On;",
+    'a static data field read': "export class Init {\n  static boot = 1;\n}\nexport const value = Init.boot;",
+    'a primitive binding read': "const s = 'prod';\nexport const len = s.length;",
+    'an element read with a static key off a plain object': "const bag = { a: 1 };\nexport const v = bag['a'];",
+    'an instance member read off a class': "export class Init {\n  boot = 1;\n}\nexport const value = Init.prototype;",
+    'a read of a missing member off a plain literal': "const bag = { a: 1 };\nexport const v = bag['b'];",
+    'a class with a semicolon member and static data': "export class Init {\n  ;\n  static boot = 1;\n}\nexport const value = Init.boot;",
+    'an instance field initialiser waits for construction': "export class Init {\n  boot = document.title = 'Initialized';\n}",
+    'a type-only import': "import type { Tag } from './types';\nexport const marker = 1;",
+    'a type-only export': "export type { Tag } from './types';\nexport const marker = 1;",
+    'a type-only import-equals': "import type foo = require('./foo');\nexport const marker = 1;",
+    'declarations and an empty statement': "export function helper(): number { return 1; }\nexport interface Tag { a: string }\nexport type Alias = string;\n;\nexport const marker = 1;",
+    'an ambient namespace': "declare namespace Amb { const x: number; }\nexport const marker = 1;",
+    'a namespace with only declarations': "namespace N {\n  export const x = 1;\n}\nexport const marker = 2;",
+  })) {
+    test(`inert: ${name} still leaves the graph`, async () => {
+      const code = await rewritten({ 'src/tick.ts': TICK(effect), 'src/barrel.ts': BARREL, 'src/App.tsx': APP }, 'src/App.tsx');
+      expect(code).not.toContain("import './barrel';");
+      expect(code).toContain('<h1 >Ready</h1>');
+    });
+  }
+
+  test('an accessor read through a named import keeps the module running', async () => {
+    const code = await rewritten(
+      {
+        'src/init.ts': "export class Init {\n  static get boot(): number {\n    document.title = 'Initialized';\n    return 1;\n  }\n}\n",
+        'src/tick.ts': TICK("import { Init } from './init';\nexport const boot = Init.boot;"),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+    expect(code).toContain('<h1 >Ready</h1>');
+  });
+
+  test('a member chain through a namespace import stays conservative', async () => {
+    const code = await rewritten(
+      {
+        'src/config.ts': "export const config = { env: 'prod' };\n",
+        'src/tick.ts': TICK("import * as Mod from './config';\nexport const env = Mod.config.env;"),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+    expect(code).toContain('<h1 >Ready</h1>');
+  });
+
+  test('an accessor read through a re-export chain keeps the module running', async () => {
+    const code = await rewritten(
+      {
+        'src/config.ts':
+          "export const config = {\n  get env(): string {\n    document.title = 'Initialized';\n    return 'prod';\n  },\n};\n",
+        'src/middle.ts': "export { config } from './config';\n",
+        'src/tick.ts': TICK("import { config } from './middle';\nexport const env = config.env;"),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+    expect(code).toContain('<h1 >Ready</h1>');
+  });
+
+  test('a plain read through an export-star chain still leaves the graph', async () => {
+    const code = await rewritten(
+      {
+        'src/config.ts': "export const config = { env: 'prod' };\n",
+        'src/middle.ts': "export * from './config';\n",
+        'src/tick.ts': TICK("import { config } from './middle';\nexport const env = config.env;"),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).not.toContain("import './barrel';");
+    expect(code).toContain('<h1 >Ready</h1>');
+  });
+
+  test('an element read with a const key at evaluation keeps the module running', async () => {
+    const code = await rewritten(
+      {
+        'src/tick.ts': TICK(
+          "const key = 'boot';\nexport class Init {\n  static get boot(): number {\n    document.title = 'Initialized';\n    return 1;\n  }\n}\nexport const value = Init[key];",
+        ),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+  });
+
+  test('a member chain through a local object literal stays conservative', async () => {
+    const code = await rewritten(
+      {
+        'src/tick.ts': TICK("const box = { config: { env: 'prod' } };\nexport const env = box.config.env;"),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+    expect(code).toContain('<h1 >Ready</h1>');
+  });
+
+  test('a getter behind a static member of a local class keeps the module running', async () => {
+    const code = await rewritten(
+      {
+        'src/tick.ts': TICK(
+          "export class C {\n  static Sub = {\n    get boot(): number {\n      document.title = 'Initialized';\n      return 1;\n    },\n  };\n}\nexport const value = C.Sub.boot;",
+        ),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+  });
+
+  test('a read off a default import stays conservative', async () => {
+    const code = await rewritten(
+      {
+        'src/init.ts': "export default class Init {\n  static get boot(): number {\n    document.title = 'Initialized';\n    return 1;\n  }\n}\n",
+        'src/tick.ts': TICK("import Init from './init';\nexport const boot = Init.boot;"),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+  });
+
+  test('a read of an ambient binding keeps the module running', async () => {
+    const code = await rewritten(
+      {
+        'src/tick.ts': TICK("declare const ambient: { boot: number };\nexport const boot = ambient.boot;"),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+  });
+
+  test('an accessor behind an aliased named import keeps the module running', async () => {
+    const code = await rewritten(
+      {
+        'src/init.ts': "export class Init {\n  static get boot(): number {\n    document.title = 'Initialized';\n    return 1;\n  }\n}\n",
+        'src/tick.ts': TICK("import { Init as I } from './init';\nexport const boot = I.boot;"),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+  });
+
+  test('a member chain through a value the build cannot follow keeps the module running', async () => {
+    const code = await rewritten(
+      {
+        'src/tick.ts': TICK(
+          "declare function getConfig(): { env: string };\nconst box = { config: getConfig() };\nexport const env = box.config.env;",
+        ),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+  });
+
+  test('a getter behind a class member reached through a namespace import keeps the module running', async () => {
+    const code = await rewritten(
+      {
+        'src/init.ts': "export class Init {\n  static get boot(): number {\n    document.title = 'Initialized';\n    return 1;\n  }\n}\n",
+        'src/tick.ts': TICK("import * as Mod from './init';\nexport const boot = Mod.Init.boot;"),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+  });
+
+  test('an import-equals declaration keeps the module running', async () => {
+    const code = await rewritten(
+      {
+        'src/tick.ts': TICK("import foo = require('./foo');"),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
+  });
+
+  test('an export assignment that writes keeps the module running', async () => {
+    const code = await rewritten(
+      {
+        'src/tick.ts': TICK("export default (document.title = 'Initialized');"),
+        'src/barrel.ts': BARREL,
+        'src/App.tsx': APP,
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain("import './barrel';");
   });
 });
 
@@ -878,4 +1109,203 @@ test('two stamp-only declarators in one statement still leave with it', async ()
   expect(code).not.toContain('retryId');
   expect(code).toContain('return <main>');
   assertParses(code);
+});
+
+test.describe('the HTML entry follows parser namespaces and exact end tags', () => {
+  const analysis = () => analyse({ 'src/App.tsx': "export const App = () => <h1>Ready</h1>;\n" });
+
+  test('an attribute inside an SVG title is a real attribute and is refused', async () => {
+    const a = await analysis();
+    expect(a.failure).toBeUndefined();
+    expect(() => a.html('<svg><title><span data-testid="svg-marker">i</span></title></svg>')).toThrow(
+      /index\.html:1:\d+ RETAINED_ATTRIBUTE: "data-testid"/,
+    );
+  });
+
+  test('an attribute inside a MathML title is refused too', async () => {
+    const a = await analysis();
+    expect(() => a.html('<math><title><span data-testid="m">x</span></title></math>')).toThrow(/RETAINED_ATTRIBUTE/);
+  });
+
+  test('an HTML title still holds raw text', async () => {
+    const a = await analysis();
+    const doc = '<head><title><span data-testid="s">x</span></title></head>';
+    expect(a.html(doc)).toBe(doc);
+  });
+
+  test('text inside an SVG title that spells the attribute passes', async () => {
+    const a = await analysis();
+    const doc = '<svg><title>data-testid sample</title></svg>';
+    expect(a.html(doc)).toBe(doc);
+  });
+
+  test('HTML rules resume inside a foreignObject, so a textarea there is text', async () => {
+    const a = await analysis();
+    const doc = '<svg><foreignObject><textarea><div data-testid="s">x</div></textarea></foreignObject></svg>';
+    expect(a.html(doc)).toBe(doc);
+  });
+
+  test('a self-closing svg does not open foreign content', async () => {
+    const a = await analysis();
+    expect(() => a.html('<svg/><div data-testid="real">x</div>')).toThrow(/RETAINED_ATTRIBUTE/);
+  });
+
+  test('a longer closing name does not end a textarea', async () => {
+    const a = await analysis();
+    const doc = '<textarea>a</textarea-example> <div data-testid="s">x</div></textarea>';
+    expect(a.html(doc)).toBe(doc);
+  });
+
+  test('a closing tag with trailing space still ends the textarea', async () => {
+    const a = await analysis();
+    expect(() =>
+      a.html('<textarea><div data-testid="s">x</div></textarea ><div data-testid="real">y</div>'),
+    ).toThrow(/RETAINED_ATTRIBUTE/);
+  });
+
+  test('a textarea that never closes holds the rest of the file as text', async () => {
+    const a = await analysis();
+    const doc = '<textarea>open <div data-testid="s">x</div>';
+    expect(a.html(doc)).toBe(doc);
+  });
+});
+
+test.describe('JSX spreads: nested members and writes after the declaration', () => {
+  test('a write into the spread object after its declaration is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const key = ['data', 'testid'].join('-');\nexport const App = () => {\n  const attrs: Record<string, string> = { 'aria-label': 'p' };\n  attrs[key] = 'runtime-marker';\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a write through an alias of the spread object is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const key = ['data', 'testid'].join('-');\nexport const App = () => {\n  const attrs: Record<string, string> = { 'aria-label': 'p' };\n  const alias = attrs;\n  alias[key] = 'runtime-marker';\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a mutator call on the spread object is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const key = ['data', 'testid'].join('-');\nexport const App = () => {\n  const attrs: Record<string, string> = { 'aria-label': 'p' };\n  Object.defineProperty(attrs, key, { value: 'runtime-marker' });\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a nested member spread with a computed key is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const key = ['data', 'testid'].join('-');\nconst box = { attrs: { [key]: 'nested-computed' } };\nexport const App = () => <h1 {...box.attrs}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('computed at runtime');
+  });
+
+  test('a nested member spread with a raw key is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const box = { attrs: { 'data-testid': 'nested-marker' } };\nexport const App = () => <h1 {...box.attrs}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('src/App.tsx:1:');
+  });
+
+  test('a write through the nested member is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const key = ['data', 'testid'].join('-');\nexport const App = () => {\n  const box = { attrs: { 'aria-label': 'p' } as Record<string, string> };\n  box.attrs[key] = 'nested-marker';\n  return <h1 {...box.attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a nested plain member passes, by property, by element access and by a const key', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const key = 'attrs';\nconst box = { attrs: { 'aria-label': 'p' }, other: { 'data-x': 'y' } };\nexport const App = () => (\n  <main>\n    <h1 {...box.attrs}>ready</h1>\n    <h2 {...box['other']}>ok</h2>\n    <h3 {...box[key]}>fine</h3>\n  </main>\n);\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a logical spread of a plain const object passes', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const ready = true;\nconst attrs = { 'aria-label': 'p' };\nexport const App = () => <h1 {...(ready && attrs)}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a delete on the spread object is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const key = ['data', 'testid'].join('-');\nexport const App = () => {\n  const attrs: Record<string, string> = { 'aria-label': 'p' };\n  delete attrs[key];\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('an increment on the spread object is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "export const App = () => {\n  const attrs: Record<string, number> = { n: 0 };\n  attrs.n++;\n  return <h1 {...attrs}>ready</h1>;\n};\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    expect(analysis.failure).toContain('writes into');
+  });
+
+  test('a member access with a runtime key reads the union of all members', async () => {
+    // `box[k]` with a computed `k` can read any member, so a policed key on any
+    // of them is caught; here every member is plain and the spread passes.
+    const analysis = await analyse({
+      'src/App.tsx':
+        "let k = 'attrs';\nk = 'other';\nconst box = { attrs: { 'aria-label': 'p' }, other: { 'data-x': 'y' } };\nexport const App = () => <h1 {...box[k]}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a runtime-key member access over a member with a raw key is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "let k = 'attrs';\nconst box = { attrs: { 'aria-label': 'p' }, other: { 'data-testid': 'm' } };\nexport const App = () => <h1 {...box[k]}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+  });
+
+  test('a spread of a plain object a local helper returns passes', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "function attrs() {\n  return { 'aria-label': 'p' };\n}\nexport const App = () => <h1 {...attrs()}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a conditional and a comma spread of plain objects pass', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const ok = true;\nconst a = { 'aria-label': 'x' };\nconst b = { 'data-y': 'z' };\nconst attrs = { 'className': 'c' };\nexport const App = () => (\n  <main>\n    <h1 {...(ok ? a : b)}>ready</h1>\n    <h2 {...(0, attrs)}>ok</h2>\n  </main>\n);\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a spread of a value built outside the program is data forwarding', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "declare function getAttrs(): Record<string, string>;\nconst attrs = getAttrs();\nexport const App = () => <h1 {...attrs}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a spread of an as-const object passes through the assertion', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const attrs = { 'aria-label': 'p' } as const;\nexport const App = () => <h1 {...attrs}>ready</h1>;\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
 });
