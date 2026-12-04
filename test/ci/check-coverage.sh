@@ -45,6 +45,16 @@ if [ "$REPORT_ONLY" -eq 0 ]; then
   mkdir -p "$COVERAGE_DIR"
   echo "Running package suite with V8 coverage into ${COVERAGE_DIR}..."
   NODE_V8_COVERAGE="$COVERAGE_DIR" npx playwright test --config=packages/testids/playwright.unit.config.ts "$@"
+  # V8 dumps are flushed by worker and child processes at exit, and the runner
+  # can return before the last one lands; merging a partial set undercounts.
+  # Wait until the dump count settles so the gate measures the finished run.
+  prev=-1
+  for _ in $(seq 1 20); do
+    count=$(ls "$COVERAGE_DIR"/*.json 2>/dev/null | wc -l)
+    if [ "$count" -eq "$prev" ]; then break; fi
+    prev=$count
+    sleep 1
+  done
   echo ""
 fi
 
