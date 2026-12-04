@@ -59,11 +59,20 @@ export const TEST_IDS_ENABLED: boolean =
 const NOTHING: Readonly<Record<string, string>> = Object.freeze({});
 
 /**
- * Quote a value for a CSS attribute selector. Escapes backslashes and
- * double-quotes, then wraps in double quotes.
+ * Quote a value for a CSS attribute selector.
+ *
+ * A CSS string may not contain a raw control character: a literal newline in
+ * the value made `querySelector` throw a SyntaxError in every engine while the
+ * attribute itself was perfectly legal, so control characters (U+0000–U+001F,
+ * U+007F) are written as `\XX ` hex escapes. Backslashes and double-quotes are
+ * escaped as before. The ID's own bytes never change — only their CSS spelling —
+ * so the selector still matches the exact attribute value.
  */
 export const quote = (value: string): string =>
-  `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  `"${value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/[\x00-\x1f\x7f]/g, (char) => `\\${char.charCodeAt(0).toString(16).padStart(2, '0')} `)}"`;
 
 /**
  * A strippable attribute handler. Created by `createStrippableAttribute`.

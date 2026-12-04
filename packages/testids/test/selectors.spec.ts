@@ -55,4 +55,18 @@ test.describe('Zero-dep string selectors (AC1)', () => {
     expect(testIdSelector('id"with"quotes')).toBe('[data-testid="id\\"with\\"quotes"]');
     expect(testIdSelector('back\\slash')).toBe('[data-testid="back\\\\slash"]');
   });
+
+  test('selectors escape control characters as CSS hex escapes (a raw newline is a SyntaxError in querySelector)', () => {
+    // The ID bytes never change - only their CSS spelling - so the selector
+    // still matches the exact attribute value in every engine.
+    expect(testIdSelector('a\nb')).toBe('[data-testid="a\\0a b"]');
+    expect(testIdSelector('a\rb')).toBe('[data-testid="a\\0d b"]');
+    expect(testIdSelector('a\tb')).toBe('[data-testid="a\\09 b"]');
+    expect(testIdSelector('a\fb')).toBe('[data-testid="a\\0c b"]');
+    expect(testIdSelector('a\x00b')).toBe('[data-testid="a\\00 b"]');
+    expect(testIdSelector('a\x7fb')).toBe('[data-testid="a\\7f b"]');
+    // Ordinary values are byte-identical to before.
+    expect(testIdSelector('app-retry-w1')).toBe('[data-testid="app-retry-w1"]');
+    expect(testIdPrefixSelector(factory('app-retry'))).toBe('[data-testid^="app-retry-"]');
+  });
 });
