@@ -238,15 +238,29 @@ export default defineConfig({
   proof follows the *value*, because a type describes the shape of a result and
   never how it is produced. A getter is therefore refused in every frame the
   analysis can see: a local literal (`const row: { id: string } = { get id()
-  {...} }`), what a local function returns (`getRow(): { id: string }`), and what
-  a component receives as a prop — the parent's JSX call site supplies the value
-  the child reads. A conversion is refused the same way: an implicit `ToString` of
-  a non-primitive in a template, the concatenation `obj + ''`, an `any`/`unknown`
-  substitution (neither proves a primitive) and a key expression computed inside a
-  literal (`{ [label += ' x']: v }`). Writes (`=`, `+=`, `++`, `delete`), `new`,
-  `await`, tagged templates and calls into user code stay refused. The advice is
-  the honest one: hoisting does not make such a read safe — the `const` would go
-  with the stamp — so pass a plain value or keep the read in code that survives.
+  {...} }`), what a local function returns (`getRow(): { id: string }`), an object
+  the program rewrites after building it (`Object.defineProperty`,
+  `Object.defineProperties`, `Object.assign`, `Object.setPrototypeOf`,
+  `Reflect.defineProperty`/`set`/`deleteProperty`, `delete x.y`, `x.y = …` — a
+  `const` keeps its binding, not its contents), and what a component receives as a
+  prop. A component is whatever its JSX tag resolves to, so `function View(…)` and
+  `const View = (…) => …` are the same call sites, and the prop is followed by
+  name through an explicit attribute, a forwarded props object
+  (`<View {...props} />`, delegating to the intermediate component's own prop) and
+  a literal spread (`<View {...{ row }} />`); a cycle guard keeps a recursive
+  component finite, and a shorthand name resolves through
+  `getShorthandAssignmentValueSymbol`, because the name owns the property symbol
+  and not the binding. A conversion is refused the same way: an implicit
+  `ToString` of a non-primitive in a template, the concatenation `obj + ''`, an
+  `any`/`unknown` substitution (neither proves a primitive), a key expression
+  computed inside a literal (`{ [label += ' x']: v }`), and every operator that
+  converts an operand — unary `+`, `-`, `~` and the arithmetic, relational,
+  equality and bitwise operators (`coercesOperands`), which is why
+  `retryId(+value)` with a `valueOf()` is refused. Writes (`=`, `+=`, `++`,
+  `delete`), `new`, `await`, tagged templates and calls into user code stay
+  refused. The advice is the honest one: hoisting does not make such a read safe —
+  the `const` would go with the stamp — so pass a plain value or keep the read in
+  code that survives.
   A value the analysis cannot follow (an import, an API result, a callback
   parameter such as `entries.map((entry) => ...)`) stays a data read. Tests:
   `test/vite-purity.spec.ts` (rules), `test/vite-transform.spec.ts` (through the
@@ -296,8 +310,11 @@ export default defineConfig({
   counts, not only an expression statement: a namespace (an IIFE whose exported
   consts are assigned when the module evaluates), a computed member name in a
   class (computed at definition even for an instance member), a decorator, an
-  enum member initialiser (`enum E { A = f() }`), a class `static {}` block, a
-  heritage expression and an `import x = require('y')`. Otherwise the import
+  enum member initialiser (`enum E { A = f() }`), a class `static {}` block, an
+  update expression or `delete` inside one (`static { state.value++ }` writes when
+  the class is defined), a default or a computed key inside a binding pattern
+  (`const { title = (document.title = 'x') } = config` runs with the declaration),
+  a heritage expression and an `import x = require('y')`. Otherwise the import
   survives as `import './x';` so the module effect still runs. Tests:
   `fixtures/reexport-side-effect`, `fixtures/reexport-transitive-effect`,
   `fixtures/reexport-top-level-if`, `fixtures/reexport-namespace-effect`,
@@ -306,14 +323,20 @@ export default defineConfig({
 - FAILS the strict build (with `file:line:col`) on: raw `data-testid`/custom
   attribute (`RAW_ATTRIBUTE`, including a statically known key inside a JSX
   object spread: an inline literal, a computed but statically known key, a nested
-  spread, a const-bound local object, an object a local helper returns), a spread
-  **object literal** whose key is computed at runtime (it could be the policed
-  attribute and no static rule can exclude it; only a `const` fixes a key, so a
-  reassigned `let` is a computed key), the attribute written in the HTML entry
+  spread, a const-bound local object, an object a local helper returns, a value
+  chosen by a conditional or a `&&`/`||`/`??` chain), a spread **object literal**
+  whose key is computed at runtime (it could be the policed attribute and no
+  static rule can exclude it; only a `const` fixes a key, so a reassigned `let` is
+  a computed key, and a numeric literal is the static name `"0"`), a local
+  `let`/`var` spread object (its initialiser is not what the element renders), a
+  member of any kind whose name is computed — `{ get [key]() {} }` ships the
+  attribute exactly like a written key — the attribute written in the HTML entry
   (`RETAINED_ATTRIBUTE` at `index.html:line:col`; Vite emits HTML after
   `generateBundle`, so `transformIndexHtml` is the hook, and the scan reads HTML
-  as HTML — names are case-insensitive while a comment or a text node that
-  mentions the attribute is not one), the attribute name reaching a chunk through a
+  as HTML — names are case-insensitive and count only in the name position, so
+  `title="data-testid is reserved"` is a value, a comment or a text node that
+  mentions the attribute is not one, and the content of `textarea`, `title`,
+  `style` and `script` is never markup), the attribute name reaching a chunk through a
   spread the analysis could not read (`RETAINED_ATTRIBUTE`), stamp with
   mismatched attribute or with the attribute name
   omitted while `attribute` is configured (`UNSAFE_STAMP`), test ID used in
@@ -321,6 +344,8 @@ export default defineConfig({
   (`SIDE_EFFECT`), a name that survives its own removal (`DANGLING_REFERENCE`, a
   post-transform net), and a test ID that still reaches an emitted chunk
   (`RETAINED_TEST_ID`, a bundle-level scan; `verify: 'off'` opts out).
+  Attribute names and object keys are compared the way the DOM compares them, so
+  `DATA-TESTID` in JSX or `'DATA-TESTID'` in a spread key is the same attribute.
   Property forwarding (`{...props}`) stays legal: it is a value from elsewhere,
   not a literal key, and the attribute scan covers the literal name. The value
   scan is collision-aware — a token the analysed sources also use as ordinary

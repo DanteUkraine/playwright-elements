@@ -255,15 +255,26 @@ const locationId = defineTestId('weather.locationName');
   (a template substitution of a non-primitive, an `any`/`unknown` substitution,
   `obj + ''`), a key expression computed inside a literal, an assignment, or a
   call to your own code is rejected. The proof follows the value, not its type: a
-  getter is caught in a local literal, in what a local function returns, and in
-  what a parent passes to a child as a prop. Hoisting such a read into a `const`
-  does not help - the `const` would go with the stamp - so pass a plain value or
-  keep the read in code that survives. A spread object literal whose key is
-  computed at runtime is refused (it could be the policed attribute), so is an
-  object a local helper returns, while property forwarding (`{...props}`) stays
-  legal. The HTML entry is read as HTML - names are case-insensitive and a
-  comment that mentions the attribute is not one - and a written attribute fails
-  the build with `index.html:line:col`. The artifact scan is
+  getter is caught in a local literal, in what a local function returns, in an
+  object the program rewrites after building it (`Object.defineProperty`,
+  `Object.assign`, `delete`, a property write), and in what a parent passes to a
+  child as a prop - the child may be a `function` or a `const` arrow, and the
+  value is followed by name through an explicit attribute, a forwarded props
+  object (`<View {...props} />`) and a literal spread (`<View {...{ row }} />`).
+  Operators that convert count as conversions too: a unary `+`, `-`, `~` or an
+  arithmetic, relational, equality or bitwise operator runs the operand's own
+  `valueOf()`. Hoisting such a read into a `const` does not help - the `const`
+  would go with the stamp - so pass a plain value or keep the read in code that
+  survives. A spread object literal whose key is computed at runtime is refused
+  (it could be the policed attribute), so is an object a local helper returns,
+  one behind a conditional or a `&&`/`||`/`??` chain, a member with a computed
+  accessor (`{ get [key]() {} }`), and a local `let`/`var` object whose initialiser
+  is not what the element renders; a numeric key is a known name. Property
+  forwarding (`{...props}`) stays legal. The HTML entry is read as HTML - names
+  are case-insensitive and counted only in the name position, so
+  `title="data-testid is reserved"` is a value; the content of `textarea`,
+  `title`, `style` and `script` is text - and a written attribute fails the build
+  with `index.html:line:col`. The artifact scan is
   collision-aware: a value the application also uses as ordinary data (a CSS
   class that spells the same string) is not reported as residue, while the
   attribute name is refused unconditionally. Because production carries no
@@ -281,8 +292,9 @@ const locationId = defineTestId('weather.locationName');
   (`version`, `defaults`, a later `export { title }`, a re-export from another
   module) are the public surface and are never removed. A module that only
   re-exports keeps evaluating unless it provably can only declare: a namespace, a
-  computed class member name, a decorator, an enum initialiser, a static block or
-  a top-level `if` keeps its import. The
+  computed class member name, a decorator, an enum initialiser, a static block (an
+  update expression or `delete` inside one writes at definition), a default or a
+  computed key inside a binding pattern, or a top-level `if` keeps its import. The
   emitted chunks are then checked against every ID the analysis knows, so a value
   that still reaches the artifact fails the build with `RETAINED_TEST_ID` (naming
   the declaration and the chunk) instead of shipping quietly. The same scan

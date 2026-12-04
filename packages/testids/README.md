@@ -373,11 +373,19 @@ adapter resolves the property so that it refuses only what really runs code - a
 `delete`. The proof follows the *value*, because a type describes the shape of a
 result and not how it is produced: a getter is caught when the object is a local
 literal (`const row: { id: string } = { get id() { ... } }`), when a local
-function returns it (`getRow(): { id: string }`), and when it reaches a child
-through props (the parent's call site is read). A conversion is refused the same
-way: an implicit `toString` of a non-primitive inside a template, `obj + ''`, a
-substitution of an `any`/`unknown` value (neither proves a primitive) and a key
-expression computed inside a literal. Those are rejected with `SIDE_EFFECT`
+function returns it (`getRow(): { id: string }`), when it is installed after the
+fact (`Object.defineProperty(row, 'id', { get })`, `Object.assign`, `delete
+row.id`, a property write - a `const` keeps its binding, not its contents), and
+when it reaches a child through props. A child is whatever its JSX tag resolves
+to, so `function View(…)` and `const View = (…) => …` share their call sites, and
+the value a prop carries is followed by name through an explicit attribute, a
+forwarded props object (`<View {...props} />`) and a literal spread
+(`<View {...{ row }} />`) alike. A conversion is refused the same way: an
+implicit `toString` of a non-primitive inside a template, `obj + ''`, a
+substitution of an `any`/`unknown` value (neither proves a primitive), a key
+expression computed inside a literal, and every operator that converts an
+operand - unary `+`, `-`, `~` and arithmetic, relational, equality and bitwise
+operators - which is why `retryId(+value)` with a `valueOf()` is refused. Those are rejected with `SIDE_EFFECT`
 pointing at the exact sub-expression. Hoisting does not buy safety here - the
 `const` would go with the stamp - so pass a plain value, or keep the read in code
 that survives (`{label}`, a prop, state). A
@@ -389,7 +397,10 @@ is this package, a generated registry, or a package that declares
 `"sideEffects": false`. The module counts as effect-free only when it can do
 nothing but declare: a namespace (an IIFE whose exported consts are assigned on
 import), a computed class member name, a decorator, an enum member initialiser, a
-static block and a top-level `if` all keep the import alive.
+static block, an update expression or `delete` inside one (`static { state.value++
+}` writes at definition), a default or a computed key inside a binding pattern
+(`const { title = (document.title = 'x') } = config` runs on import) and a
+top-level `if` all keep the import alive.
 
 The analysed set is the Vite module graph, not the tsconfig file list: files
 reached through `import.meta.glob(...)` or a template/concatenated `import()`
@@ -428,14 +439,24 @@ Two consequences worth knowing before a release:
   matching local import is not a dangling read.
 - A raw attribute can also arrive through a spread: an inline literal
   (`{...{'data-testid': x}}`), a computed but statically known key
-  (`{...{['data-testid']: x}}`), a nested spread, a const-bound local object and
-  an object a local helper returns (`{...attrs()}`) are all resolved and refused
-  (`RAW_ATTRIBUTE`). A key only counts as known when a `const` fixes it: `let key
-  = 'data-safe'` that is reassigned before the element is a computed key. An
-  object the build cannot read (a parameter, an import, a call into another
-  module) stays legal here; the artifact scan is what covers it.
-- The HTML entry is read as HTML: attribute names are case-insensitive, and a
-  comment or a text node that mentions `data-testid` is not an attribute. A
+  (`{...{['data-testid']: x}}`), a nested spread, a const-bound local object, an
+  object a local helper returns (`{...attrs()}`), and a value chosen at the call
+  site by a conditional or a `&&`/`||`/`??` chain (`{...(ready ? attrs() : {})}`)
+  are all resolved and refused (`RAW_ATTRIBUTE`). Every member kind is read, so a
+  computed accessor (`{ get [key]() {} }`) is a key the build cannot exclude, not
+  a member to skip. A key only counts as known when a `const` fixes it, and a
+  numeric key is known: `{ 0: 'Ready' }` is the name `"0"`, while `let key =
+  'data-safe'` that is reassigned before the element is a computed key. A local
+  `let`/`var` object is refused as a whole - its initialiser is not what the
+  element renders. An object the build cannot read (a parameter, an import, a
+  call into another module) stays legal here; the artifact scan is what covers it.
+- Attribute names and object keys are compared the way the DOM compares them, so
+  `DATA-TESTID` in JSX or `'DATA-TESTID'` in a spread key is the policed
+  attribute, in any position or spelling.
+- The HTML entry is read as HTML: an attribute name counts only in the name
+  position, so `title="data-testid is reserved"` is a value and a text node that
+  mentions `data-testid` is text, while the content of `textarea`, `title`,
+  `style` and `script` is never markup (a sample inside one of them is legal). A
   `DATA-TESTID` written in `index.html` still fails with `index.html:line:col`.
 - One statement is decided once. Two declarators in one `const` can leave through
   different passes (a `defineTestId` declaration and a stamp-only key): either
