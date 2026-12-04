@@ -272,9 +272,13 @@ const locationId = defineTestId('weather.locationName');
   is not what the element renders; a numeric key is a known name. Property
   forwarding (`{...props}`) stays legal. The HTML entry is read as HTML - names
   are case-insensitive and counted only in the name position, so
-  `title="data-testid is reserved"` is a value; the content of `textarea`,
-  `title`, `style` and `script` is text - and a written attribute fails the build
-  with `index.html:line:col`. The artifact scan is
+  `title="data-testid is reserved"` is a value; the content of the raw-text
+  elements (`textarea`, `title`, `style`, `script`, `xmp`, `iframe`,
+  `noembed`, `noframes`, `noscript`, `plaintext`) is text - and a written
+  attribute fails the build with `index.html:line:col`, as does one in an HTML
+  file under `public/`, which Vite copies to the output verbatim after
+  `generateBundle` and which is therefore scanned as a source
+  (`public/…:line:col`). The artifact scan is
   collision-aware: a value the application also uses as ordinary data (a CSS
   class that spells the same string) is not reported as residue, while the
   attribute name is refused unconditionally. Because production carries no

@@ -455,9 +455,13 @@ Two consequences worth knowing before a release:
   attribute, in any position or spelling.
 - The HTML entry is read as HTML: an attribute name counts only in the name
   position, so `title="data-testid is reserved"` is a value and a text node that
-  mentions `data-testid` is text, while the content of `textarea`, `title`,
-  `style` and `script` is never markup (a sample inside one of them is legal). A
-  `DATA-TESTID` written in `index.html` still fails with `index.html:line:col`.
+  mentions `data-testid` is text, while the content of the raw-text elements
+  (`textarea`, `title`, `style`, `script`, `xmp`, `iframe`, `noembed`,
+  `noframes`, `noscript`, `plaintext`) is never markup (a sample inside one of
+  them is legal). A `DATA-TESTID` written in `index.html` still fails with
+  `index.html:line:col`, and so does one in an HTML file under `public/`, which
+  Vite copies to the output after `generateBundle` and which is scanned as a
+  source (`public/…:line:col`).
 - One statement is decided once. Two declarators in one `const` can leave through
   different passes (a `defineTestId` declaration and a stamp-only key): either
   every declarator goes and the statement goes with them, or the survivors keep a

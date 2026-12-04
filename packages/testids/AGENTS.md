@@ -336,8 +336,12 @@ export default defineConfig({
   `generateBundle`, so `transformIndexHtml` is the hook, and the scan reads HTML
   as HTML — names are case-insensitive and count only in the name position, so
   `title="data-testid is reserved"` is a value, a comment or a text node that
-  mentions the attribute is not one, and the content of `textarea`, `title`,
-  `style` and `script` is never markup), the attribute name reaching a chunk through a
+  mentions the attribute is not one, and the content of the raw-text elements
+  (`textarea`, `title`, `style`, `script`, `xmp`, `iframe`, `noembed`,
+  `noframes`, `noscript`, `plaintext`) is never markup; HTML files in `public/`
+  are copied to the output verbatim after `generateBundle`, so they are scanned
+  as sources too and fail with `RETAINED_ATTRIBUTE` at `public/…:line:col`), the
+  attribute name reaching a chunk through a
   spread the analysis could not read (`RETAINED_ATTRIBUTE`), stamp with
   mismatched attribute or with the attribute name
   omitted while `attribute` is configured (`UNSAFE_STAMP`), test ID used in
