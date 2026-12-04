@@ -274,11 +274,15 @@ const locationId = defineTestId('weather.locationName');
   are case-insensitive and counted only in the name position, so
   `title="data-testid is reserved"` is a value; the content of the raw-text
   elements (`textarea`, `title`, `style`, `script`, `xmp`, `iframe`,
-  `noembed`, `noframes`, `noscript`, `plaintext`) is text - and a written
-  attribute fails the build with `index.html:line:col`, as does one in an HTML
-  file under `public/`, which Vite copies to the output verbatim after
+  `noembed`, `noframes`, `plaintext`) is text (`<plaintext>` never closes), but
+  `<noscript>` is scanned because a browser with scripting disabled parses it
+  as markup - and a written attribute fails the build with
+  `index.html:line:col`, as does one in an HTML or SVG file under `public/`
+  (symlinks included), which Vite copies to the output verbatim after
   `generateBundle` and which is therefore scanned as a source
-  (`public/…:line:col`). The artifact scan is
+  (`public/…:line:col`); the emitted HTML file is scanned on disk too, so a
+  post-order `transformIndexHtml` hook cannot smuggle one in. Multi-page builds
+  start the analysis at the module scripts of every HTML input. The artifact scan is
   collision-aware: a value the application also uses as ordinary data (a CSS
   class that spells the same string) is not reported as residue, while the
   attribute name is refused unconditionally. Because production carries no

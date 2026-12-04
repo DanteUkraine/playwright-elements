@@ -136,12 +136,17 @@ npx generate-registry --version           # prints package version
 - Default output: `src/testIds/registry.generated.ts`. Exclusions from the
   default scan: generated output, tests (`*.test.*`/`*.spec.*`), `*.d.ts`,
   node_modules, build artifacts. Monorepo: `--project <tsconfig>` per app;
-  several apps in one DOM can share one aggregate scan.
+  several apps in one DOM can share one aggregate scan. A solution-style root
+  tsconfig (`"files": []` + `references`) is followed automatically — no
+  explicit `--project` needed — and the flags may precede the command:
+  `generate-registry --project tsconfig.json --out registry.ts` runs generate.
 - generate/check keep stdout EMPTY on success; diagnostics go to stderr.
   Exit codes: `0` success · `1` check drift/missing (`OUT_OF_DATE`) · `2`
   arguments/declarations/incomplete migration, and any project file the
   compiler cannot read or parse (`TSCONFIG`) · `3` I/O or lock.
-- `migrate --from <file>`: parses a legacy `export const ids = {...} as const`
+- `migrate --from <file>`: parses ONLY that file (its own noResolve program), so
+  syntax errors in unrelated project sources never block it. It parses a legacy
+  `export const ids = {...} as const`
   via AST WITHOUT executing it — `sid` (multi-arg join), `factory` +
   `aliasPrefixes` → directed aliases, `bareFactory`, local `ns<K>()`,
   `unsafeId('literal')` (kept as externally-owned static with a note),
@@ -338,9 +343,14 @@ export default defineConfig({
   `title="data-testid is reserved"` is a value, a comment or a text node that
   mentions the attribute is not one, and the content of the raw-text elements
   (`textarea`, `title`, `style`, `script`, `xmp`, `iframe`, `noembed`,
-  `noframes`, `noscript`, `plaintext`) is never markup; HTML files in `public/`
-  are copied to the output verbatim after `generateBundle`, so they are scanned
-  as sources too and fail with `RETAINED_ATTRIBUTE` at `public/…:line:col`), the
+  `noframes`, `plaintext` - the last has no end tag) is never markup, while
+  `<noscript>` IS scanned (with scripting disabled its content is DOM); HTML and
+  SVG files in `public/` - through symlinks too - are copied to the output
+  verbatim after `generateBundle`, so they are scanned as sources and fail with
+  `RETAINED_ATTRIBUTE` at `public/…:line:col` (skipped when
+  `build.copyPublicDir: false`), and the emitted HTML file is scanned on disk in
+  `writeBundle`, so a `transformIndexHtml` hook with `order: 'post'` cannot add
+  the attribute after the source hook ran), the
   attribute name reaching a chunk through a
   spread the analysis could not read (`RETAINED_ATTRIBUTE`), stamp with
   mismatched attribute or with the attribute name
@@ -488,6 +498,10 @@ full index snapshot or rely on CI at the commit.
 - Runtime values: `defineTestId('weather.retry', { type: 'factory' })('w1') === 'weather-retry-w1'`;
   generated `ids.weather.retry('w1')` is byte-identical.
 - Selectors work without Playwright: `testIdSelector(ids.weather.hero('w1'))`.
+  Selector strings escape CSS-special bytes (`\`, `"`) and control characters
+  (U+0000–U+001F, U+007F as `\XX ` hex escapes), so an ID containing a newline
+  still produces a selector every engine parses; the ID value itself is never
+  changed.
 - DOM: `page.getByTestId(...)` (or `use.testIdAttribute`) in e2e; production
   strict build → attribute absent; `PE_TESTIDS=on` production → present.
 - Type safety: `TestId<'weather.hero'>` rejects `TestId<'weather.retry'>` and

@@ -457,11 +457,19 @@ Two consequences worth knowing before a release:
   position, so `title="data-testid is reserved"` is a value and a text node that
   mentions `data-testid` is text, while the content of the raw-text elements
   (`textarea`, `title`, `style`, `script`, `xmp`, `iframe`, `noembed`,
-  `noframes`, `noscript`, `plaintext`) is never markup (a sample inside one of
-  them is legal). A `DATA-TESTID` written in `index.html` still fails with
-  `index.html:line:col`, and so does one in an HTML file under `public/`, which
-  Vite copies to the output after `generateBundle` and which is scanned as a
-  source (`public/…:line:col`).
+  `noframes`, `plaintext`) is never markup (a sample inside one of them is
+  legal; `<plaintext>` has no end tag, so everything after it is text).
+  `<noscript>` is NOT raw text here: with scripting disabled the browser parses
+  its content as markup, so its attributes become real DOM and are scanned. A
+  `DATA-TESTID` written in `index.html` still fails with `index.html:line:col` -
+  and the emitted HTML file is scanned on disk too, so an attribute injected by
+  a `transformIndexHtml` hook with `order: 'post'` is caught as well. The same
+  holds for HTML and SVG files under `public/` (symlinked directories included),
+  which Vite copies to the output after `generateBundle` and which are scanned
+  as sources (`public/…:line:col`); `build.copyPublicDir: false` disables the
+  scan because nothing is copied. In a multi-page build the analysis starts at
+  the module scripts of every HTML input, so `<SCRIPT SRC=/src/x.tsx>` (any case,
+  quoted or not) is covered and a file no page imports is never analysed.
 - One statement is decided once. Two declarators in one `const` can leave through
   different passes (a `defineTestId` declaration and a stamp-only key): either
   every declarator goes and the statement goes with them, or the survivors keep a
