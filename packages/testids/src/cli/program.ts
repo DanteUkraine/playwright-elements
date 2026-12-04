@@ -66,27 +66,60 @@ export async function run(options: RunOptions): Promise<void> {
         2,
       );
     }
-    const program = ts.createProgram({ rootNames: project.files, options: project.options as never });
-    const syntaxErrors = program.getSyntacticDiagnostics();
-    if (syntaxErrors.length) {
-      throw new Failure(
-        syntaxErrors.map((error): Diagnostic => {
-          const file = error.file;
-          const pos = file && error.start !== undefined ? file.getLineAndCharacterOfPosition(error.start) : undefined;
-          return {
-            code: 'SYNTAX',
-            location: file ? `${file.fileName.replace(/\\/g, '/')}:${(pos?.line ?? 0) + 1}:${(pos?.character ?? 0) + 1}` : 'cli',
-            message: ts.flattenDiagnosticMessageText(error.messageText, '\n'),
-          };
-        }),
-        2,
-      );
+    // One program per project in the tree: a monorepo's subprojects can map the
+    // same alias to different modules, so each is analyzed with its own
+    // resolution context. A declarations file shared by several projects is
+    // deduplicated by declaration site, and syntax/analysis diagnostics by
+    // their coordinates, so the result does not depend on the reference order.
+    const programs: { program: import('typescript').Program; files: readonly string[] }[] = [];
+    const syntaxDiagnostics: Diagnostic[] = [];
+    const seenSyntax = new Set<string>();
+    const entries: import('./model').Entry[] = [];
+    const scopes: import('./model').Scope[] = [];
+    const analysisDiagnostics: Diagnostic[] = [];
+    const seenDeclarations = new Set<string>();
+    for (const sub of project.projects) {
+      if (!sub.files.length) continue;
+      const program = ts.createProgram({ rootNames: [...sub.files], options: sub.options as never });
+      for (const error of program.getSyntacticDiagnostics()) {
+        const file = error.file;
+        const pos = file && error.start !== undefined ? file.getLineAndCharacterOfPosition(error.start) : undefined;
+        const diagnostic: Diagnostic = {
+          code: 'SYNTAX',
+          location: file ? `${file.fileName.replace(/\\/g, '/')}:${(pos?.line ?? 0) + 1}:${(pos?.character ?? 0) + 1}` : 'cli',
+          message: ts.flattenDiagnosticMessageText(error.messageText, '\n'),
+        };
+        const key = `${diagnostic.location}|${diagnostic.message}`;
+        if (seenSyntax.has(key)) continue;
+        seenSyntax.add(key);
+        syntaxDiagnostics.push(diagnostic);
+      }
+      programs.push({ program, files: sub.files });
+      const analysis = analyzeProject(ts, program, project.root, sub.files, seenDeclarations);
+      entries.push(...analysis.entries);
+      scopes.push(...analysis.scopes);
+      analysisDiagnostics.push(...analysis.diagnostics);
     }
-    const { entries, scopes, diagnostics: analysisDiagnostics } = analyzeProject(ts, program, project.root, project.files);
+    if (syntaxDiagnostics.length) {
+      throw new Failure(syntaxDiagnostics, 2);
+    }
+    const uniqueDiagnostics = [
+      ...new Map(analysisDiagnostics.map((d) => [`${d.code}|${d.location}|${d.message}|${d.related ?? ''}`, d])).values(),
+    ];
     if (options.command === 'discover') {
-      if (analysisDiagnostics.length) throw new Failure(analysisDiagnostics, 2);
-      const records = discover(ts, program, project.root, project.files, [...entries].sort(byPath), out, attribute);
-      process.stdout.write(JSON.stringify({ entries: records }, null, 2) + '\n');
+      if (uniqueDiagnostics.length) throw new Failure(uniqueDiagnostics, 2);
+      const sortedEntries = [...entries].sort(byPath);
+      const records = [];
+      const seenRecords = new Set<string>();
+      for (const { program, files } of programs) {
+        for (const record of discover(ts, program, project.root, files, sortedEntries, out, attribute)) {
+          const key = `${record.location}|${record.element}|${record.status}|${record.path?.join('.') ?? ''}|${record.key ?? ''}|${record.reason ?? ''}`;
+          if (seenRecords.has(key)) continue;
+          seenRecords.add(key);
+          records.push(record);
+        }
+      }
+      process.stdout.write(JSON.stringify({ entries: records.sort((a, b) => (a.location < b.location ? -1 : a.location > b.location ? 1 : 0)) }, null, 2) + '\n');
       return;
     }
     const sortedEntries = [...entries].sort(byPath);
@@ -99,12 +132,12 @@ export async function run(options: RunOptions): Promise<void> {
       if (error instanceof Failure) validationDiagnostics.push(...error.diagnostics);
       else throw error;
     }
-    const allDiagnostics = [...analysisDiagnostics, ...validationDiagnostics];
+    const allDiagnostics = [...uniqueDiagnostics, ...validationDiagnostics];
     if (allDiagnostics.length) throw new Failure(allDiagnostics, 2);
     const contents = render(sortedEntries, sortedScopes, paths, { attribute, selectors: options.selectors });
     const inputs = new Set<string>([
       ...project.files.map((f) => `${statSync(f).dev}:${statSync(f).ino}`),
-      ...(project.tsconfig ? [`${statSync(project.tsconfig).dev}:${statSync(project.tsconfig).ino}`] : []),
+      ...project.projects.flatMap((sub) => (sub.tsconfig ? [`${statSync(sub.tsconfig).dev}:${statSync(sub.tsconfig).ino}`] : [])),
     ]);
     emit(project.root, out, inputs, contents, options.command === 'check');
   } catch (error) {

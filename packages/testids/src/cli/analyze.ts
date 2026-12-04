@@ -43,7 +43,21 @@ type SourceFile = import('typescript').SourceFile;
 
 const own = (value: object, key: string): boolean => Object.prototype.hasOwnProperty.call(value, key);
 
-export function analyzeProject(ts: Ts, program: import('typescript').Program, root: string, files: readonly string[]): Analysis {
+/**
+ * @param seen shared across the subprojects of one monorepo: a declarations
+ * file included by several referenced projects is analyzed in each project's
+ * own resolution context (its `paths` may resolve the helper import
+ * differently), but one declaration site must yield one entry — keyed by
+ * `file:start`, so two independent declarations of the same ID still collide
+ * in `validate`.
+ */
+export function analyzeProject(
+  ts: Ts,
+  program: import('typescript').Program,
+  root: string,
+  files: readonly string[],
+  seen?: Set<string>,
+): Analysis {
   const checker = program.getTypeChecker();
   const resolveHelper = makeHelperResolver(ts, checker);
   const unwrap = (node: Expression): Expression => unwrapped(ts, node);
@@ -317,9 +331,19 @@ export function analyzeProject(ts: Ts, program: import('typescript').Program, ro
       // in a supported JSX form.
       if (ts.isCallExpression(node) && !node.questionDotToken) {
         const helper = resolveHelper(node.expression);
-        const loc = location(source, node);
-        if (helper === 'defineTestId') analyzeTestId(node, loc);
-        else if (helper === 'defineTestIdScope') analyzeScope(node, loc);
+        if (helper === 'defineTestId' || helper === 'defineTestIdScope') {
+          if (seen) {
+            const key = `${resolve(source.fileName)}:${node.getStart(source)}`;
+            if (seen.has(key)) {
+              ts.forEachChild(node, visit);
+              return;
+            }
+            seen.add(key);
+          }
+          const loc = location(source, node);
+          if (helper === 'defineTestId') analyzeTestId(node, loc);
+          else analyzeScope(node, loc);
+        }
       }
       ts.forEachChild(node, visit);
     };

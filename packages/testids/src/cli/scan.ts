@@ -18,6 +18,22 @@ export interface ProjectSpec {
   readonly tsconfig?: string;
   readonly files: readonly string[];
   readonly options: unknown;
+  /**
+   * Every project config in the tree — the root config plus every referenced
+   * one, recursively — each with its own file list and compiler options. A
+   * monorepo's subprojects can map the same path alias (`@kit`) to different
+   * modules, so each must be analyzed with its own resolution context; merging
+   * the options into one program made the result depend on the reference order.
+   */
+  readonly projects: readonly SubProject[];
+}
+
+export interface SubProject {
+  /** Dirname of this project's tsconfig (the cwd for the fallback scan). */
+  readonly root: string;
+  readonly tsconfig?: string;
+  readonly files: readonly string[];
+  readonly options: unknown;
 }
 
 const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
@@ -76,19 +92,21 @@ export const compilerPathFor = (file: string, platform: string = process.platfor
 
 const compilerPath = (file: string): string => compilerPathFor(file);
 
+/** The config file a project reference names: `./app` means `./app/tsconfig.json`. */
+const referenceConfigPath = (baseDir: string, referencePath: string): string => {
+  const absolute = isAbsolute(referencePath) ? referencePath : resolve(baseDir, referencePath);
+  return /\.json$/i.test(absolute) ? absolute : join(absolute, 'tsconfig.json');
+};
+
 /**
- * Reads and parses the project file.
- *
- * The compiler is a third-party seam, and it is not guaranteed to answer with a
- * diagnostic: some builds throw on a malformed project file instead. A project
- * file we cannot read stays a project-file problem — TSCONFIG, exit 2, with the
+ * Reads and parses ONE project file (no references). The compiler is a
+ * third-party seam, and it is not guaranteed to answer with a diagnostic:
+ * some builds throw on a malformed project file instead. A project file we
+ * cannot read stays a project-file problem — TSCONFIG, exit 2, with the
  * compiler's own message — and never becomes an unanticipated exit 3.
  */
-function parseTsconfig(ts: Ts, tsconfig: string, seen: Set<string> = new Set()): { files: string[]; options: unknown } {
+function parseConfigFile(ts: Ts, tsconfig: string): { files: string[]; options: Record<string, unknown>; references: string[] } {
   const projectFile = compilerPath(tsconfig);
-  const canonical = resolve(tsconfig);
-  if (seen.has(canonical)) return { files: [], options: {} };
-  seen.add(canonical);
   let read: ReturnType<Ts['readConfigFile']>;
   try {
     read = ts.readConfigFile(projectFile, ts.sys.readFile);
@@ -119,19 +137,31 @@ function parseTsconfig(ts: Ts, tsconfig: string, seen: Set<string> = new Set()):
       })),
     );
   }
-  // A solution-style root config (`"files": []` + `references`) carries no
-  // sources of its own: the referenced projects supply both the file list and
-  // the compiler options, so a bare `generate-registry` works in a monorepo
-  // without an explicit --project.
-  const files = [...parsed.fileNames];
-  let options: Record<string, unknown> = { ...(parsed.options as Record<string, unknown>) };
-  for (const reference of parsed.projectReferences ?? []) {
-    const referencePath = resolve(dirname(projectFile), reference.path);
-    const referenced = parseTsconfig(ts, referencePath, seen);
-    files.push(...referenced.files);
-    options = { ...(referenced.options as Record<string, unknown>), ...options };
+  return {
+    files: parsed.fileNames.map((f) => resolve(f)),
+    options: { ...(parsed.options as Record<string, unknown>) },
+    references: (parsed.projectReferences ?? []).map((reference) => referenceConfigPath(dirname(projectFile), reference.path)),
+  };
+}
+
+/**
+ * The whole project tree: the config itself plus every reference, recursively.
+ * Each entry keeps its own file list and compiler options — a solution-style
+ * root config (`"files": []` + `references`) carries no sources of its own,
+ * the referenced projects supply them, and each subproject's `paths`/`baseUrl`
+ * apply only to its own files, so a bare `generate-registry` works in a
+ * monorepo without an explicit --project and without the reference order
+ * leaking one project's aliases into another.
+ */
+function collectProjects(ts: Ts, tsconfig: string, seen: Set<string>, acc: { root: string; tsconfig: string; files: string[]; options: Record<string, unknown> }[]): void {
+  const canonical = resolve(tsconfig);
+  if (seen.has(canonical)) return;
+  seen.add(canonical);
+  const parsed = parseConfigFile(ts, tsconfig);
+  acc.push({ root: dirname(tsconfig), tsconfig, files: parsed.files, options: parsed.options });
+  for (const reference of parsed.references) {
+    collectProjects(ts, reference, seen, acc);
   }
-  return { files: files.map((f) => resolve(f)), options };
 }
 
 /**
@@ -143,46 +173,50 @@ function parseTsconfig(ts: Ts, tsconfig: string, seen: Set<string> = new Set()):
  * @param outFile absolute path of the output module (excluded from the scan)
  */
 export function resolveProject(ts: Ts, cwd: string, projectFlag: string | undefined, outFile: string | undefined): ProjectSpec {
+  const build = (tsconfig: string): ProjectSpec => {
+    const collected: { root: string; tsconfig: string; files: string[]; options: Record<string, unknown> }[] = [];
+    collectProjects(ts, tsconfig, new Set(), collected);
+    const projects: SubProject[] = collected.map((project) => ({
+      root: project.root,
+      tsconfig: project.tsconfig,
+      files: project.files.filter((f) => isScannable(f, outFile)).sort(),
+      options: project.options,
+    }));
+    // The union drives the NO_SOURCES check, the input fingerprint and the
+    // scannable filter; analysis runs per subproject (see program.ts).
+    const files = [...new Set(projects.flatMap((project) => project.files))].sort();
+    // Merged options kept for callers that only need a coarse view; the root
+    // config wins over earlier references, as before.
+    let options: Record<string, unknown> = { ...collected[0].options };
+    for (const project of collected.slice(1)) {
+      options = { ...project.options, ...options };
+    }
+    return { root: dirname(tsconfig), tsconfig, files, options, projects };
+  };
   if (projectFlag) {
     const tsconfig = isAbsolute(projectFlag) ? projectFlag : resolve(cwd, projectFlag);
     if (!existsSync(tsconfig)) {
       throw new Failure([{ code: 'TSCONFIG', location: tsconfig, message: 'tsconfig not found' }]);
     }
-    const { files, options } = parseTsconfig(ts, tsconfig);
-    return {
-      root: dirname(tsconfig),
-      tsconfig,
-      files: files.filter((f) => isScannable(f, outFile)).sort(),
-      options,
-    };
+    return build(tsconfig);
   }
   const found = findTsconfig(cwd);
-  if (found) {
-    const { files, options } = parseTsconfig(ts, found);
-    return {
-      root: dirname(found),
-      tsconfig: found,
-      files: files.filter((f) => isScannable(f, outFile)).sort(),
-      options,
-    };
-  }
+  if (found) return build(found);
   // Fallback: deterministic scan of src/ for TS/TSX sources.
   const root = resolve(cwd);
   const acc: string[] = [];
   walk(join(root, 'src'), acc);
-  return {
-    root,
-    files: acc.map((f) => resolve(f)).filter((f) => isScannable(f, outFile)).sort(),
-    options: {
-      target: ts.ScriptTarget.ESNext,
-      module: ts.ModuleKind.ESNext,
-      moduleResolution: ts.ModuleResolutionKind.Bundler,
-      jsx: ts.JsxEmit.ReactJSX,
-      strict: true,
-      skipLibCheck: true,
-      allowJs: false,
-    },
+  const options = {
+    target: ts.ScriptTarget.ESNext,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    jsx: ts.JsxEmit.ReactJSX,
+    strict: true,
+    skipLibCheck: true,
+    allowJs: false,
   };
+  const files = acc.map((f) => resolve(f)).filter((f) => isScannable(f, outFile)).sort();
+  return { root, files, options, projects: [{ root, files, options }] };
 }
 
 /** True when the file is one of the project sources (not a lib file). */

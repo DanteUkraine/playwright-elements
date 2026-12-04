@@ -394,6 +394,103 @@ export const scope = defineTestIdScope({ name: 'weatherHeroLocation', parent: 'w
   });
 });
 
+test.describe('generate-registry: monorepo solution-style tsconfig', () => {
+  // Two subprojects import `defineTestId` from the same `@kit` alias: in one
+  // it re-exports the package helper, in the other it is an ordinary business
+  // function with the same name. Each subproject typechecks on its own.
+  const REAL_KIT = `export { defineTestId } from '@playwright-elements/testids'\n`;
+  const FAKE_KIT = `export function defineTestId(path: string, options?: { type?: string; prefix?: string }): string { return 'business:' + path }\n`;
+  const SUB_TSCONFIG = (kitFile: string, extraInclude = '../shared/*.ts'): string =>
+    JSON.stringify({
+      compilerOptions: {
+        paths: { '@kit': [`./${kitFile}`] },
+        jsx: 'react-jsx', module: 'esnext', moduleResolution: 'bundler', strict: true, skipLibCheck: true,
+      },
+      include: ['*.ts', extraInclude],
+    });
+  const SHARED_DECL = `import { defineTestId } from '@kit'\nexport const shared_id = defineTestId('app.shared', { type: 'factory', prefix: 'app-shared' })\n`;
+  const monorepoFiles = (realKit: string, fakeKit: string): Record<string, string> => ({
+    'packages/real/kit.ts': realKit,
+    'packages/real/decl.ts': `import { defineTestId } from '@kit'\nexport const real_id = defineTestId('app.real', { type: 'factory', prefix: 'app-real' })\n`,
+    'packages/real/tsconfig.json': SUB_TSCONFIG('kit.ts'),
+    'packages/fake/kit.ts': fakeKit,
+    'packages/fake/decl.ts': `import { defineTestId } from '@kit'\nexport const fake_id = defineTestId('app.fake')\n`,
+    'packages/fake/tsconfig.json': SUB_TSCONFIG('kit.ts'),
+    'packages/shared/ids.ts': SHARED_DECL,
+  });
+
+  test('each referenced project is analyzed with its own resolution context, independent of the reference order', () => {
+    const refs = (a: string, b: string): string =>
+      JSON.stringify({ files: [], references: [{ path: a }, { path: b }] });
+    const orderA = fixture({
+      ...monorepoFiles(REAL_KIT, FAKE_KIT),
+      'tsconfig.json': refs('./packages/real/tsconfig.json', './packages/fake/tsconfig.json'),
+    });
+    const first = orderA.run('generate', '--out', 'out-a.ts');
+    expect(first).toMatchObject({ status: 0, stderr: '' });
+    const registryA = orderA.read('out-a.ts');
+    // Only the real declaration lands in the registry: the business function
+    // with the same name is not a declaration, and the shared file is counted once.
+    expect(registryA).toContain('real: factory<"app.real">("app-real")');
+    expect(registryA).toContain('shared: factory<"app.shared">("app-shared")');
+    expect(registryA).not.toContain('app.fake');
+    expect(registryA.match(/factory<"app\.shared">/g)).toHaveLength(1); // one entry, not one per referencing project
+
+    const orderB = fixture({
+      ...monorepoFiles(REAL_KIT, FAKE_KIT),
+      'tsconfig.json': refs('./packages/fake/tsconfig.json', './packages/real'),
+    });
+    const second = orderB.run('generate', '--out', 'out-b.ts');
+    expect(second).toMatchObject({ status: 0, stderr: '' });
+    // Swapping the references (and mixing the `./app` / `./app/tsconfig.json`
+    // forms) gives a byte-identical registry.
+    expect(orderB.read('out-b.ts')).toBe(registryA);
+  });
+
+  test('a declarations file shared by several projects does not produce duplicates when both resolve it to the real helper', () => {
+    const f = fixture({
+      ...monorepoFiles(REAL_KIT, REAL_KIT),
+      'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './packages/real' }, { path: './packages/fake/tsconfig.json' }] }),
+    });
+    const result = f.run('generate');
+    expect(result).toMatchObject({ status: 0, stderr: '' });
+    const out = f.read(OUT);
+    expect(out).toContain('shared: factory<"app.shared">("app-shared")');
+    expect(out.match(/factory<"app\.shared">/g)).toHaveLength(1);
+  });
+
+  test('two independent declarations of the same ID in different projects are still a DUPLICATE_PATH', () => {
+    const dup = `import { defineTestId } from '@kit'\nexport const dup_id = defineTestId('app.dup')\n`;
+    const f = fixture({
+      ...monorepoFiles(REAL_KIT, REAL_KIT),
+      'packages/real/decl.ts': dup,
+      'packages/fake/decl.ts': dup,
+      'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './packages/real/tsconfig.json' }, { path: './packages/fake/tsconfig.json' }] }),
+    });
+    const result = f.runJson('generate');
+    expect(result.status).toBe(2);
+    expect(result.diagnostics.some((d) => d.code === 'DUPLICATE_PATH' && d.message.includes('app.dup'))).toBe(true);
+  });
+
+  test('nested references (root -> mid -> leaf) are all analyzed', () => {
+    const f = fixture({
+      'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './mid' }] }),
+      'mid/tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './leaf/tsconfig.json' }],
+      }),
+      'mid/leaf/tsconfig.json': JSON.stringify({
+        compilerOptions: { jsx: 'react-jsx', module: 'esnext', moduleResolution: 'bundler', strict: true, skipLibCheck: true },
+        include: ['*.ts'],
+      }),
+      'mid/leaf/decl.ts': BASIC_TESTIDS,
+    });
+    const result = f.run('generate');
+    expect(result).toMatchObject({ status: 0, stderr: '' });
+    expect(f.read(OUT)).toContain('weather-hero');
+  });
+});
+
 test.describe('generate-registry as a scriptable command-line utility', () => {
   test('bin is declared in package.json and the built file is executable with a shebang', () => {
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as {
