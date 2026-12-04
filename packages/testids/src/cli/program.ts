@@ -18,7 +18,7 @@ import { discover } from './discover';
 import { emit } from './emit';
 import { migrate } from './migrate';
 import { render } from './render';
-import { resolveProject } from './scan';
+import { resolveProject, resolveProjectRoot } from './scan';
 import { loadTypescript } from './tsload';
 import { byPath, validate } from './validate';
 
@@ -43,6 +43,22 @@ export async function run(options: RunOptions): Promise<void> {
     }
     const ts = await loadTypescript();
     const out = resolve(cwd, options.out ?? 'src/testIds/registry.generated.ts');
+    if (options.command === 'migrate') {
+      // migrate parses exactly one legacy file on its own (noResolve): it must
+      // not be blocked by unrelated project files the compiler cannot read, by
+      // a project with no scannable sources, or by a root tsconfig whose include
+      // currently matches nothing - only the project root matters.
+      if (!options.from) throw new Failure([{ code: 'ARGUMENTS', location: 'cli', message: 'migrate requires --from <registry.ts>' }], 2);
+      const project = resolveProjectRoot(cwd, options.project);
+      const from = resolve(cwd, options.from);
+      const { result, issues } = migrate(ts, project.root, from);
+      process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+      if (issues.length) {
+        printDiagnostics(issues, options.format, cwd);
+        process.exitCode = 2;
+      }
+      return;
+    }
     const project = resolveProject(ts, cwd, options.project, out);
     if (!project.files.length) {
       throw new Failure(
@@ -65,17 +81,6 @@ export async function run(options: RunOptions): Promise<void> {
         }),
         2,
       );
-    }
-    if (options.command === 'migrate') {
-      if (!options.from) throw new Failure([{ code: 'ARGUMENTS', location: 'cli', message: 'migrate requires --from <registry.ts>' }], 2);
-      const from = resolve(cwd, options.from);
-      const { result, issues } = migrate(ts, project.root, from);
-      process.stdout.write(JSON.stringify(result, null, 2) + '\n');
-      if (issues.length) {
-        printDiagnostics(issues, options.format, cwd);
-        process.exitCode = 2;
-      }
-      return;
     }
     const { entries, scopes, diagnostics: analysisDiagnostics } = analyzeProject(ts, program, project.root, project.files);
     if (options.command === 'discover') {

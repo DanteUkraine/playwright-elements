@@ -97,8 +97,11 @@ export function validate(entries: readonly Entry[], scopes: readonly Scope[]): M
   const samples = new Map<string, Entry>();
   for (const entry of entries) {
     if (entry.type === 'static') continue;
-    const build = entry.type === 'bare' ? bareFactory() : factory(entry.prefix!);
     for (const key of entry.keySamples ?? []) {
+      // Built lazily: an entry without samples never constructs the builder, so
+      // a degenerate prefix surfaces as a diagnostic, not as a thrown TypeError
+      // escaping as an unanticipated I/O failure.
+      const build = entry.type === 'bare' ? bareFactory() : factory(entry.prefix!);
       let value: string;
       try {
         value = build(Array.isArray(key) ? encodeKeyV1(key as Key[], entry.keyCodec!) : (key as Key));

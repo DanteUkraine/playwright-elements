@@ -152,4 +152,53 @@ export const ids = { ...sid(prefix), computed: sid('a', 'b') } as const
     expect(result.status).toBe(2);
     expect(result.stderr).toContain('--from');
   });
+
+  test('migrate parses only the --from file: unrelated broken sources and an empty project do not block it', () => {
+    const f = fixture({
+      'src/a.testids.ts': BASIC_TESTIDS,
+      'src/broken.ts': 'const x = ;',
+      'legacy.ts': `import { sid } from '@playwright-elements/testids'\nexport const ids = { label: sid('market', 'label') } as const\n`,
+    });
+    const result = f.run('migrate', '--from', 'legacy.ts');
+    expect(result).toMatchObject({ status: 0, stderr: '' });
+    expect(JSON.parse(result.stdout).entries).toEqual([{ path: ['label'], type: 'static', value: 'market-label' }]);
+    // Same with no scannable sources at all: the root tsconfig includes an
+    // empty src/, which is a project-file problem for generate but must not
+    // block migrate.
+    const g = makeFixture({ 'legacy.ts': `import { sid } from '@playwright-elements/testids'\nexport const ids = { label: sid('a', 'b') } as const\n` });
+    fixtures.push(g);
+    const empty = g.run('migrate', '--from', 'legacy.ts');
+    expect(empty.status, `stderr: ${empty.stderr}`).toBe(0);
+  });
+
+  test('sid with a numeric first part migrates like the runtime: sid(0, "name") -> 0-name', () => {
+    const f = fixture({
+      'src/a.testids.ts': BASIC_TESTIDS,
+      'legacy.ts': `import { sid } from '@playwright-elements/testids'\nexport const ids = { num: sid(0, 'name') } as const\n`,
+    });
+    const result = f.run('migrate', '--from', 'legacy.ts');
+    expect(result).toMatchObject({ status: 0, stderr: '' });
+    expect(JSON.parse(result.stdout).entries).toEqual([{ path: ['num'], type: 'static', value: '0-name' }]);
+  });
+
+  test('a legacy shape generate would reject is diagnosed, not shipped as a clean result', () => {
+    const f = fixture({
+      'src/a.testids.ts': BASIC_TESTIDS,
+      'legacy.ts': `import { factory, unsafeId } from '@playwright-elements/testids'\nexport const ids = { card: factory('card-'), empty: factory(''), ext: unsafeId('') } as const\n`,
+    });
+    const result = f.run('migrate', '--from', 'legacy.ts');
+    expect(result.status).toBe(2);
+    expect(JSON.parse(result.stdout).incomplete).toBe(true);
+    // Every rejected shape names its location and says generate would refuse it.
+    for (const fragment of ['factory prefix "card-"', 'factory prefix ""', 'empty static value']) {
+      expect(result.stderr).toContain(fragment);
+    }
+    expect(result.stderr).toContain('[MIGRATE_UNSUPPORTED]');
+    expect(result.stderr).not.toContain('[IO]');
+    // The equivalent defineTestId declarations are rejected by generate with exit 2.
+    const g = fixture({
+      'src/a.testids.ts': `import { defineTestId } from '@playwright-elements/testids'\nexport const card = defineTestId('card.shell', { type: 'factory', prefix: 'card-' })\n`,
+    });
+    expect(g.run('generate').status).toBe(2);
+  });
 });

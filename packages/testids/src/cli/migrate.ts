@@ -135,11 +135,13 @@ export function migrate(ts: Ts, root: string, file: string): MigrateOutcome {
   const unsupported = (node: Node, message: string): void => {
     issues.push({ code: 'MIGRATE_UNSUPPORTED', location: location(node), message });
   };
+  // The PUBLIC builder's rules, not a local join: `sid(0, 'name')` is '0-name'
+  // at runtime, empty parts drop, and an empty/blank first part throws there.
   const sidValue = (parts: readonly (string | number)[]): string | undefined => {
     const head = parts[0];
-    if (typeof head !== 'string' || head.trim() === '') return undefined;
-    if (!parts.some((part) => part !== '')) return undefined;
-    return parts.filter((part) => part !== '').join('-');
+    if (head === '' || head === null || head === undefined || (typeof head === 'string' && !head.trim())) return undefined;
+    if (!parts.some((part) => part !== '' && part !== null && part !== undefined)) return undefined;
+    return parts.filter((part) => part !== '' && part !== null && part !== undefined).map(String).join('-');
   };
 
   const collect = (branch: import('typescript').ObjectLiteralExpression, parent: string[]): void => {
@@ -200,6 +202,24 @@ export function migrate(ts: Ts, root: string, file: string): MigrateOutcome {
       const comments = ts.getLeadingCommentRanges(source.text, prop.pos) ?? [];
       const notes = comments.map((range) => source.text.slice(range.pos, range.end).replace(/^\/\/ ?/gm, '').trim()).filter(Boolean);
       if (notes.length) entry.note = [entry.note, ...notes].filter(Boolean).join('\n');
+      // The migration result must be re-generable: generate rejects a factory
+      // prefix that is empty or ends in a hyphen and an empty static value, so a
+      // legacy registry carrying one is diagnosed here (incomplete, exit 2)
+      // instead of producing a module the next `generate` refuses.
+      if (entry.type === 'factory' && (entry.prefix === '' || entry.prefix?.endsWith('-'))) {
+        issues.push({
+          code: 'MIGRATE_UNSUPPORTED',
+          location: loc,
+          message: `factory prefix "${entry.prefix}" would be rejected by generate (a factory prefix cannot be empty or end in a hyphen); fix the legacy registry first`,
+        });
+      }
+      if (entry.type === 'static' && !entry.value) {
+        issues.push({
+          code: 'MIGRATE_UNSUPPORTED',
+          location: loc,
+          message: 'an empty static value would be rejected by generate; fix the legacy registry first',
+        });
+      }
       entries.push(entry);
     }
   };
