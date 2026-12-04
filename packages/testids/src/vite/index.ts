@@ -1111,7 +1111,230 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       visiting.add(file);
       try {
         const parsed = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+        /**
+         * Reads of built-in globals never run user code: their members are data
+         * or built-in functions, not accessors installed by the program.
+         */
+        const SAFE_GLOBAL_READS = new Set([
+          'Math', 'JSON', 'Object', 'Array', 'String', 'Number', 'Boolean', 'BigInt', 'Symbol', 'Date',
+          'RegExp', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'Promise', 'Map', 'Set', 'WeakMap',
+          'WeakSet', 'Reflect', 'Intl', 'console', 'process', 'undefined',
+        ]);
+        /** The top-level statement (or import binding) that declares this name in the parsed file. */
+        function statementNamed(
+          statements: readonly import('typescript').Node[],
+          name: string,
+        ): import('typescript').Node | undefined {
+          for (const statement of statements) {
+            if (
+              (ts.isClassDeclaration(statement) || ts.isModuleDeclaration(statement) ||
+                ts.isEnumDeclaration(statement) || ts.isFunctionDeclaration(statement)) &&
+              statement.name?.text === name
+            ) {
+              return statement;
+            }
+            if (ts.isVariableStatement(statement)) {
+              for (const declaration of statement.declarationList.declarations) {
+                if (ts.isIdentifier(declaration.name) && declaration.name.text === name) return declaration;
+              }
+            }
+            if (ts.isImportDeclaration(statement) && statement.importClause?.namedBindings) {
+              const bindings = statement.importClause.namedBindings;
+              if (ts.isNamespaceImport(bindings)) {
+                if (bindings.name.text === name) return statement;
+              } else {
+                for (const element of bindings.elements) {
+                  if (element.name.text === name) return element;
+                }
+              }
+            }
+            if (ts.isImportDeclaration(statement) && statement.importClause?.name?.text === name) return statement;
+          }
+          return undefined;
+        }
+        const moduleTextOf = (specifier: string, fromFile: string): { file: string; text: string } | undefined => {
+          const resolved = ts.resolveModuleName(specifier, fromFile, compilerOptions, ts.sys).resolvedModule
+            ?.resolvedFileName;
+          if (!resolved) return undefined;
+          const source = program.getSourceFile(resolved);
+          const text = source ? source.text : existsSync(resolved) ? readFileSync(resolved, 'utf8') : undefined;
+          return text === undefined ? undefined : { file: resolved, text };
+        };
+        /** The declaration an export name of another module resolves to, following re-export chains. */
+        function exportedDeclarationOf(
+          targetFile: string,
+          targetText: string,
+          exportName: string,
+          seen: Set<string>,
+        ): import('typescript').Node | undefined {
+          if (seen.has(targetFile)) return undefined;
+          seen.add(targetFile);
+          const moduleParsed = ts.createSourceFile(targetFile, targetText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+          const hasExport = (node: import('typescript').Node): boolean =>
+            ts.canHaveModifiers(node) &&
+            (ts.getModifiers(node) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+          for (const statement of moduleParsed.statements) {
+            if (
+              (ts.isClassDeclaration(statement) || ts.isModuleDeclaration(statement) ||
+                ts.isEnumDeclaration(statement) || ts.isFunctionDeclaration(statement)) &&
+              statement.name?.text === exportName && hasExport(statement)
+            ) {
+              return statement;
+            }
+            if (ts.isVariableStatement(statement) && hasExport(statement)) {
+              for (const declaration of statement.declarationList.declarations) {
+                if (ts.isIdentifier(declaration.name) && declaration.name.text === exportName) return declaration;
+              }
+            }
+            if (ts.isExportDeclaration(statement)) {
+              const clause = statement.exportClause;
+              if (statement.moduleSpecifier && ts.isStringLiteralLike(statement.moduleSpecifier)) {
+                const target = moduleTextOf(statement.moduleSpecifier.text, targetFile);
+                if (!target) continue;
+                if (clause && ts.isNamedExports(clause)) {
+                  for (const element of clause.elements) {
+                    if (element.name.text !== exportName) continue;
+                    const local = element.propertyName?.text ?? element.name.text;
+                    return exportedDeclarationOf(target.file, target.text, local, seen);
+                  }
+                } else if (!clause) {
+                  const found = exportedDeclarationOf(target.file, target.text, exportName, seen);
+                  if (found) return found;
+                }
+              } else if (clause && ts.isNamedExports(clause)) {
+                for (const element of clause.elements) {
+                  if (element.name.text !== exportName) continue;
+                  const local = element.propertyName?.text ?? element.name.text;
+                  return statementNamed(moduleParsed.statements, local);
+                }
+              }
+            }
+          }
+          return undefined;
+        }
+        const propertyNameText = (name: import('typescript').PropertyName | undefined): string | undefined =>
+          name && !ts.isComputedPropertyName(name) &&
+          (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name))
+            ? name.text
+            : undefined;
+        /** True when reading `propName` off an object literal can run user code. */
+        const literalMemberRunsCode = (
+          literal: import('typescript').ObjectLiteralExpression,
+          propName: string | undefined,
+        ): boolean => {
+          for (const property of literal.properties) {
+            const name = propertyNameText(property.name);
+            if (propName !== undefined && name !== propName) continue;
+            if (ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property)) return true;
+            // A spread or a computed key can carry an accessor under any name.
+            if (ts.isSpreadAssignment(property)) return true;
+            if (property.name && ts.isComputedPropertyName(property.name)) return true;
+            return false;
+          }
+          return false;
+        };
+        /** True when reading `propName` off the declared owner can run user code. */
+        function memberReadRunsCode(owner: import('typescript').Node, propName: string | undefined): boolean {
+          if (ts.isClassDeclaration(owner)) {
+            // A base class can hold the accessor on the class's own prototype chain.
+            if ((owner.heritageClauses ?? []).length > 0) return true;
+            for (const member of owner.members) {
+              if (propertyNameText((member as { name?: import('typescript').PropertyName }).name) !== propName) {
+                continue;
+              }
+              const isStatic =
+                ts.canHaveModifiers(member) &&
+                (ts.getModifiers(member) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword);
+              // An instance member read off the class itself is undefined and runs nothing.
+              if (!isStatic) return false;
+              if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) return true;
+              const initializer = (member as { initializer?: import('typescript').Expression }).initializer;
+              return !!initializer && runsCode(initializer);
+            }
+            return false;
+          }
+          // A namespace object holds data and function properties; reading one runs
+          // nothing, and an enum member is a plain value.
+          if (ts.isModuleDeclaration(owner) || ts.isEnumDeclaration(owner)) return false;
+          if (ts.isVariableDeclaration(owner) && owner.initializer) {
+            const initializer = unwrapped(ts, owner.initializer);
+            if (ts.isObjectLiteralExpression(initializer)) return literalMemberRunsCode(initializer, propName);
+            // Unknown shape (a call, an import, a class instance): it may be a
+            // Proxy or carry an accessor.
+            return true;
+          }
+          return true;
+        }
+        /** The statically known key of an element access inside the parsed file. */
+        function staticReadKey(expression: import('typescript').Expression | undefined): string | undefined {
+          if (!expression) return undefined;
+          const value = unwrapped(ts, expression);
+          if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value) || ts.isNumericLiteral(value)) {
+            return value.text;
+          }
+          if (ts.isIdentifier(value)) {
+            const declaration = statementNamed(parsed.statements, value.text);
+            if (
+              declaration && ts.isVariableDeclaration(declaration) && declaration.initializer &&
+              (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+            ) {
+              return staticReadKey(declaration.initializer);
+            }
+          }
+          return undefined;
+        }
+        /**
+         * True when this property/element read can run user code: the read
+         * executes an accessor (`const boot = Init.boot` runs a static getter
+         * at module evaluation) or a Proxy trap, and the module was counted as
+         * declaration-only, so the import vanished together with the effect.
+         */
+        function readRunsCode(
+          node: import('typescript').PropertyAccessExpression | import('typescript').ElementAccessExpression,
+        ): boolean {
+          if (ts.isElementAccessExpression(node) && node.argumentExpression && runsCode(node.argumentExpression)) {
+            return true;
+          }
+          const propName = ts.isPropertyAccessExpression(node) ? node.name.text : staticReadKey(node.argumentExpression);
+          if (propName === undefined) return true;
+          const base = unwrapped(ts, node.expression);
+          if (ts.isIdentifier(base)) {
+            if (SAFE_GLOBAL_READS.has(base.text)) return false;
+            const declaration = statementNamed(parsed.statements, base.text);
+            if (!declaration) return true;
+            if (ts.isImportDeclaration(declaration)) {
+              const bindings = declaration.importClause?.namedBindings;
+              // Only a namespace import reads a member off the module object; a
+              // default import's member is the default export's, which the
+              // conservative path refuses to clear.
+              if (!bindings || !ts.isNamespaceImport(bindings) || bindings.name.text !== base.text) return true;
+              if (!ts.isStringLiteralLike(declaration.moduleSpecifier)) return true;
+              const target = moduleTextOf(declaration.moduleSpecifier.text, file);
+              if (!target) return true;
+              const member = exportedDeclarationOf(target.file, target.text, propName, new Set());
+              return member ? memberReadRunsCode(member, propName) : true;
+            }
+            if (ts.isImportSpecifier(declaration)) {
+              const importDeclaration = declaration.parent.parent.parent;
+              if (!ts.isImportDeclaration(importDeclaration) || !ts.isStringLiteralLike(importDeclaration.moduleSpecifier)) {
+                return true;
+              }
+              const exported = declaration.propertyName?.text ?? declaration.name.text;
+              const target = moduleTextOf(importDeclaration.moduleSpecifier.text, file);
+              if (!target) return true;
+              const member = exportedDeclarationOf(target.file, target.text, exported, new Set());
+              return member ? memberReadRunsCode(member, propName) : true;
+            }
+            return memberReadRunsCode(declaration, propName);
+          }
+          if (ts.isObjectLiteralExpression(base)) return literalMemberRunsCode(base, propName);
+          // An array literal indexed by a static key reads a plain element.
+          if (ts.isArrayLiteralExpression(base)) return false;
+          return true;
+        }
         const runsCode = (node: import('typescript').Node): boolean => {
+          // A property read can run an accessor; a call or a write is checked below.
+          if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return readRunsCode(node);
           if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isAwaitExpression(node)) return true;
           if (ts.isTaggedTemplateExpression(node) || ts.isYieldExpression(node)) return true;
           // `static { state.value++ }` mutates at class definition; `delete x.y`
