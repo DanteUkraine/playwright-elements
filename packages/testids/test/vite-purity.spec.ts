@@ -126,6 +126,7 @@ test.describe('what may be deleted with a stamp', () => {
     'ns over a literal': "stamp(ns('card'));",
     'testIdPathToValue over a literal': "stamp(testIdPathToValue('card.shell'));",
     'string concatenation': "stamp('a' + 'b');",
+    'an unsigned shift of a number': 'const n = 1; stamp(n >>> 1);',
     'a property of a const object literal': "const card = { id: 'w1' }; stamp(card.id);",
     'an element of a literal array': "const ids = ['w1']; stamp(ids[0]);",
     'an element read of a const array': 'stamp(plainArray[1]);',
@@ -231,6 +232,12 @@ test.describe('what may be deleted with a stamp', () => {
     ['`instanceof` a class rewritten with defineProperty after its declaration', 'class C {} Object.defineProperty(C, Symbol.hasInstance, { value: (v: unknown) => true }); stamp({} instanceof C);', 'Symbol.hasInstance'],
     ['`instanceof` a class with hasInstance assigned after its declaration', 'class C {} C[Symbol.hasInstance] = ((v: unknown) => true) as never; stamp({} instanceof C);', 'Symbol.hasInstance'],
     // An unrelated post-declaration write on the class does not block instanceof.
+    // A computed key in an object literal is evaluated while the literal is
+    // built, so a write inside it leaves with the stamp.
+    ['a computed key that writes inside an object literal', "stamp({ [label += ' x']: 0 });", 'computes a key'],
+    ['string concatenation of an object', "declare const obj: object; stamp(obj + '');", 'converts'],
+    ['a plain literal mutated after declaration used in concatenation', "const v = { n: 1 }; v.n = 2; stamp(v + '');", 'converts'],
+    ['a getter read through a literal element access', "const row = { get id() { return 'x'; } }; stamp(row['id']);", 'may run a getter'],
   ];
 
   for (const [name, body, reason] of rejected) {

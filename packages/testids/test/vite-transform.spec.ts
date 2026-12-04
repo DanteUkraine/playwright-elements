@@ -90,9 +90,13 @@ interface Analysis {
 }
 
 /** Runs the strict analysis over a project and rewrites a module on demand. */
-const analyse = async (files: Record<string, string>, config: Record<string, unknown> = {}): Promise<Analysis> => {
+const analyse = async (
+  files: Record<string, string>,
+  config: Record<string, unknown> = {},
+  pluginOptions: Record<string, unknown> = { strip: 'strict' },
+): Promise<Analysis> => {
   const dir = project({ 'tsconfig.json': TSCONFIG, 'index.html': HTML, 'src/main.tsx': MAIN, ...files });
-  const plugin = testIdsPlugin({ strip: 'strict' });
+  const plugin = testIdsPlugin(pluginOptions as never);
   plugin.configResolved({ root: dir, command: 'build', ...config });
   let failure: string | undefined;
   try {
@@ -1456,5 +1460,173 @@ test.describe('JSX spreads: nested members and writes after the declaration', ()
         "const attrs = { 'aria-label': 'p' } as const;\nexport const App = () => <h1 {...attrs}>ready</h1>;\n",
     });
     expect(analysis.failure).toBeUndefined();
+  });
+});
+
+/**
+ * The spread shapes whose root the write tracker has to follow: a conditional,
+ * `&&`, `||`, `??` or comma expression can hand the element any of its operands,
+ * so a write into any of them is a write into the spread.
+ */
+test.describe('a write into an operand of a composed spread', () => {
+  const WRITE = "let key = 'data-safe';\nconst box = { attrs: { 'aria-label': 'p' } as Record<string, string> };\nbox.attrs = { [key]: 'runtime-marker' };\nkey = ['data', 'testid'].join('-');\n";
+
+  for (const [name, spread] of Object.entries({
+    'a conditional': '{...(cond ? box.attrs : {})}',
+    'a logical and': '{...(cond && box.attrs)}',
+    'a logical or': '{...(cond || box.attrs)}',
+    'a nullish coalescing': '{...(box.attrs ?? {})}',
+    'a comma expression': '{...(void cond, box.attrs)}',
+  })) {
+    test(`${name} spread is followed to the written object`, async () => {
+      const analysis = await analyse({
+        'src/App.tsx': `const cond = true;\n${WRITE}export const App = () => <h1 ${spread}>ready</h1>;\n`,
+      });
+      expect(analysis.failure).toContain('RAW_ATTRIBUTE');
+    });
+  }
+
+  test('the same shapes without a write pass', async () => {
+    const analysis = await analyse({
+      'src/App.tsx':
+        "const cond = true;\nconst box = { attrs: { 'aria-label': 'p' } as Record<string, string> };\nexport const App = () => (\n  <main>\n    <h1 {...(cond ? box.attrs : {})}>a</h1>\n    <h2 {...(cond && box.attrs)}>b</h2>\n    <h3 {...(cond || box.attrs)}>c</h3>\n    <h4 {...(box.attrs ?? {})}>d</h4>\n    <h5 {...(void cond, box.attrs)}>e</h5>\n  </main>\n);\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+});
+
+/**
+ * The `data-testid={testIdValue(...)}` form deletes the whole attribute with the
+ * binding, so it owes the same proof as the spread form - and the same guard
+ * rails for its attribute name and argument count.
+ */
+test.describe('the testIdValue attribute form', () => {
+  const DECL = "import { defineTestId } from '@playwright-elements/testids';\nexport const hero = defineTestId('app.hero', { value: 'app-hero' });\n";
+
+  test('a clean binding is removed with the attribute', async () => {
+    const code = await rewritten(
+      {
+        'src/testIds/declarations.ts': DECL,
+        'src/App.tsx': "import { testIdValue } from '@playwright-elements/testids';\nimport { hero } from './testIds/declarations';\n\nexport const App = () => <h1 data-testid={testIdValue(hero)}>Ready</h1>;\n",
+      },
+      'src/App.tsx',
+    );
+    expect(code).not.toContain('data-testid');
+    expect(code).toContain('<h1 >Ready</h1>');
+    assertParses(code);
+  });
+
+  test('a binding to another attribute is refused', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': DECL,
+      'src/App.tsx': "import { testIdValue } from '@playwright-elements/testids';\nimport { hero } from './testIds/declarations';\n\nexport const App = () => <h1 data-pw={testIdValue(hero)}>Ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('UNSAFE_STAMP');
+    expect(analysis.failure).toContain('data-testid');
+  });
+
+  test('more than one argument is refused', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': DECL,
+      'src/App.tsx': "import { testIdValue } from '@playwright-elements/testids';\nimport { hero } from './testIds/declarations';\n\nexport const App = () => <h1 data-testid={testIdValue(hero, 'x')}>Ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('exactly one argument');
+  });
+
+  test('an effect inside the binding is refused', async () => {
+    const analysis = await analyse({
+      'src/App.tsx': "import { testIdValue, defineTestId } from '@playwright-elements/testids';\n\nlet label = 'Before';\nconst hero = defineTestId('app.hero', { value: 'app-hero' });\nexport const App = () => <h1 data-testid={testIdValue(hero(label += ' After'))}>Ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+  });
+});
+
+/**
+ * Module evaluation the declaration shape hides: a static member initializer and
+ * a binding-pattern default both run at import time, so a barrel over such a
+ * module must keep executing.
+ */
+test.describe('module evaluation hidden in a declaration shape', () => {
+  const BARREL = "export { stamp } from './tick';\n";
+  const APP = "import { stamp } from './barrel';\n\nexport default function App() { return <h1 {...stamp('app-hero')}>Ready</h1>; }\n";
+
+  test('a static member initializer keeps the module running', async () => {
+    const tick = "export { testIdProps as stamp } from '@playwright-elements/testids';\nclass Boot { static value = (document.title = 'Initialized'); }\nvoid Boot;\n";
+    const code = await rewritten({ 'src/tick.ts': tick, 'src/barrel.ts': BARREL, 'src/App.tsx': APP }, 'src/App.tsx');
+    expect(code).toContain("import './barrel';");
+    expect(code).toContain('<h1 >Ready</h1>');
+  });
+
+  test('a binding-pattern default keeps the module running', async () => {
+    const tick = "export { testIdProps as stamp } from '@playwright-elements/testids';\nconst config = {} as Record<string, string>;\nconst { title = (document.title = 'Initialized') } = config;\nvoid title;\n";
+    const code = await rewritten({ 'src/tick.ts': tick, 'src/barrel.ts': BARREL, 'src/App.tsx': APP }, 'src/App.tsx');
+    expect(code).toContain("import './barrel';");
+    expect(code).toContain('<h1 >Ready</h1>');
+  });
+
+  test('a tick module without effects drops out', async () => {
+    const tick = "export { testIdProps as stamp } from '@playwright-elements/testids';\nexport const plain = 'x';\n";
+    const code = await rewritten({ 'src/tick.ts': tick, 'src/barrel.ts': BARREL, 'src/App.tsx': APP }, 'src/App.tsx');
+    expect(code).not.toContain("import './barrel';");
+    expect(code).toContain('<h1 >Ready</h1>');
+  });
+});
+
+/**
+ * The stamp call's own contract: one ID plus an optional attribute name that
+ * must match the policed attribute. Each violation is a build refusal with the
+ * offending call's coordinates.
+ */
+test.describe('the stamp call argument contract', () => {
+  const DECL = "import { defineTestId } from '@playwright-elements/testids';\nexport const hero = defineTestId('app.hero', { value: 'app-hero' });\n";
+
+  test('too many arguments are refused', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': DECL,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { hero } from './testIds/declarations';\n\nexport const App = () => <h1 {...testIdProps(hero, 'data-testid', 'extra')}>Ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('takes one ID and an optional attribute name');
+  });
+
+  test('a mismatched attribute name is refused', async () => {
+    const analysis = await analyse({
+      'src/testIds/declarations.ts': DECL,
+      'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { hero } from './testIds/declarations';\n\nexport const App = () => <h1 {...testIdProps(hero, 'data-pw')}>Ready</h1>;\n",
+    });
+    expect(analysis.failure).toContain('stamp attribute must be "data-testid"');
+  });
+
+  test('a stamp that omits the attribute under a custom policed attribute is refused', async () => {
+    const analysis = await analyse(
+      {
+        'src/testIds/declarations.ts': DECL,
+        'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { hero } from './testIds/declarations';\n\nexport const App = () => <h1 {...testIdProps(hero)}>Ready</h1>;\n",
+      },
+      { build: { lib: { entry: 'src/App.tsx' } } },
+    );
+    // Default attribute: fine.
+    expect(analysis.failure).toBeUndefined();
+    const custom = await analyse(
+      {
+        'src/testIds/declarations.ts': DECL,
+        'src/App.tsx': "import { testIdProps } from '@playwright-elements/testids';\nimport { hero } from './testIds/declarations';\n\nexport const App = () => <h1 {...testIdProps(hero)}>Ready</h1>;\n",
+      },
+      {},
+      { strip: 'strict', attribute: 'data-pw' },
+    );
+    expect(custom.failure ?? '').toContain('omits the attribute name');
+  });
+});
+
+test.describe('a re-export whose every name leaves keeps the module running', () => {
+  test('the barrel over a pure module disappears entirely', async () => {
+    const analysis = await analyse({
+      'src/tick.ts': "export { testIdProps as stamp } from '@playwright-elements/testids';\n",
+      'src/barrel.ts': "export { stamp } from './tick';\n",
+      'src/App.tsx': "import { stamp } from './barrel';\n\nexport default function App() { return <h1 {...stamp('app-hero')}>Ready</h1>; }\n",
+    });
+    expect(analysis.failure).toBeUndefined();
+    const barrel = await analysis.code('src/barrel.ts');
+    expect(barrel ?? '').not.toContain('export');
   });
 });

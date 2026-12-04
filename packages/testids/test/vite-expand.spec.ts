@@ -141,3 +141,22 @@ test.describe('expandBuildTimeImports', () => {
     expect(expand('src/App.tsx', code)).toEqual(['src/widgets/a.ts']);
   });
 });
+
+test.describe('expandBuildTimeImports — partially static specifiers', () => {
+  test('a concatenation with only one static side wildcards the other', () => {
+    root = project(['src/App.tsx', 'src/widgets/a.ts', 'src/widgets/b.ts']);
+    // `'./widgets/' + name`: the right operand is dynamic, so it becomes a `*` hole.
+    expect(expand('src/App.tsx', "export const load = (name: string) => import('./widgets/' + name);")).toEqual([
+      'src/widgets/a.ts',
+      'src/widgets/b.ts',
+    ]);
+  });
+
+  test('a glob with negation excludes its matches', () => {
+    root = project(['src/App.tsx', 'src/widgets/a.ts', 'src/widgets/b.ts', 'src/widgets/skip.ts']);
+    expect(expand('src/App.tsx', "export const all = import.meta.glob(['./widgets/*.ts', '!./widgets/skip.ts']);")).toEqual([
+      'src/widgets/a.ts',
+      'src/widgets/b.ts',
+    ]);
+  });
+});

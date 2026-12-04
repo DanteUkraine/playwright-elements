@@ -1,0 +1,24 @@
+{
+  "title": "stamp call contract violations (extra arg, wrong attribute binding, effectful testIdValue) and a written conditional spread are all refused",
+  "status": "fixed",
+  "reason": "testIdProps/testIdValue argument shapes and composed spreads are checked in the strict lane, not only in unit probes",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "UNSAFE_STAMP",
+        "SIDE_EFFECT",
+        "RAW_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "one",
+      "h2": "two",
+      "h4": "four",
+      "h5": "five"
+    }
+  }
+}
