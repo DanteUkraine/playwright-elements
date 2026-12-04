@@ -170,6 +170,46 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
     }
     expect(f.exists('src/testIds/registry.generated.ts')).toBe(false);
   });
+
+  test('TSCONFIG: the compiler receives the project path in the form it normalizes to', () => {
+    // TypeScript normalizes the name of the config file it parses and asserts
+    // that the name it was handed already matches. The assertion is reached only
+    // when there are parse diagnostics to attach, so a native Windows path turns
+    // a malformed project file into a `Debug Failure` instead of a message. The
+    // stub records what the CLI handed over; only Windows can violate it.
+    const f = makeFixture({ 'tsconfig.json': '{ "compilerOptions": ', 'src/a.testids.ts': BASIC_TESTIDS }, { tsconfig: false });
+    fixtures.push(f);
+    const copy = mkdtempSync(join(tmpdir(), 'pe-testids-path-form-'));
+    doomed.push(copy);
+    cpSync(join(PKG_ROOT, 'lib'), join(copy, 'lib'), { recursive: true });
+    cpSync(join(PKG_ROOT, 'package.json'), join(copy, 'package.json'));
+    const stub = join(copy, 'node_modules/typescript');
+    mkdirSync(stub, { recursive: true });
+    writeFileSync(join(stub, 'package.json'), JSON.stringify({ name: 'typescript', version: '0.0.0-stub', main: 'index.js' }));
+    writeFileSync(
+      join(stub, 'index.js'),
+      'const { dirname } = require("node:path");\n' +
+        'module.exports = { sys: { readFile: () => "" },\n' +
+        '  flattenDiagnosticMessageText: (text) => text,\n' +
+        '  readConfigFile(fileName) { console.log(JSON.stringify({ fileName, base: dirname(fileName) })); return { config: {} }; },\n' +
+        '  parseJsonConfigFileContent(_config, _sys, basePath) { console.log(JSON.stringify({ basePath }));\n' +
+        '    return { errors: [{ messageText: "the project file was not read" }], fileNames: [] }; } };\n',
+    );
+    const result = spawnSync(process.execPath, [join(copy, 'lib/cli/generate-registry.js'), 'generate', '--format', 'json'], {
+      cwd: f.cwd,
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    expectStatus(result, 2);
+    const [read, parsed] = result.stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { fileName?: string; base?: string; basePath?: string });
+    expect(read.fileName, result.stdout).not.toContain('\\');
+    expect(read.fileName?.endsWith('/tsconfig.json'), read.fileName).toBe(true);
+    expect(read.base, read.base).not.toContain('\\');
+    expect(parsed.basePath, parsed.basePath).not.toContain('\\');
+  });
 });
 
 test.describe('generate-registry: declaration diagnostics (exit 2)', () => {

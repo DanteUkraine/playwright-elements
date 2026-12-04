@@ -61,6 +61,17 @@ function findTsconfig(start: string): string | undefined {
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /**
+ * The project path in the form the compiler expects.
+ *
+ * TypeScript normalizes the name of the config file it parses and asserts that
+ * the name it was handed already matches — the assertion fires only when there
+ * are parse diagnostics to attach, i.e. exactly on a malformed project file. A
+ * Windows path arrives with backslashes and fails that assertion instead of
+ * reporting the parse error, so the compiler always gets forward slashes.
+ */
+const compilerPath = (file: string): string => file.replace(/\\/g, '/');
+
+/**
  * Reads and parses the project file.
  *
  * The compiler is a third-party seam, and it is not guaranteed to answer with a
@@ -69,9 +80,10 @@ const messageOf = (error: unknown): string => (error instanceof Error ? error.me
  * compiler's own message — and never becomes an unanticipated exit 3.
  */
 function parseTsconfig(ts: Ts, tsconfig: string): { files: string[]; options: unknown } {
+  const projectFile = compilerPath(tsconfig);
   let read: ReturnType<Ts['readConfigFile']>;
   try {
-    read = ts.readConfigFile(tsconfig, ts.sys.readFile);
+    read = ts.readConfigFile(projectFile, ts.sys.readFile);
   } catch (error) {
     fail('TSCONFIG', tsconfig, messageOf(error));
   }
@@ -86,7 +98,7 @@ function parseTsconfig(ts: Ts, tsconfig: string): { files: string[]; options: un
   }
   let parsed: ReturnType<Ts['parseJsonConfigFileContent']>;
   try {
-    parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, dirname(tsconfig));
+    parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, dirname(projectFile));
   } catch (error) {
     fail('TSCONFIG', tsconfig, messageOf(error));
   }
