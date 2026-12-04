@@ -14,7 +14,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -137,6 +137,31 @@ export interface FixtureApp {
 }
 
 /**
+ * Replaces the toolchain's live symlink to this package with a real copy inside
+ * a fixture's `node_modules`. Vite resolves the link to its real path, and when
+ * that path has no `node_modules` segment (a Windows runner checks the repo out
+ * on `D:` while the fixture temp dir lives on `C:`) Vite 5's CommonJS plugin -
+ * `include: [/node_modules/]` - never transforms the CJS entry, so rollup fails
+ * with `"defineTestId" is not exported by .../lib/index.js`. A real copy keeps
+ * the resolved module id under `node_modules` on every OS. The toolchain cache
+ * keeps the symlink so fixtures always test the current build; only the
+ * per-fixture copy is materialized.
+ */
+export const materializePackageLink = (dir: string): void => {
+  const link = join(dir, 'node_modules/@playwright-elements/testids');
+  let target: string;
+  try {
+    // readlink also answers for a Windows junction, which lstat may not report
+    // as a symbolic link; either way the fixture must own a real copy.
+    target = readlinkSync(link);
+  } catch {
+    return; // not a link: nothing to materialize
+  }
+  rmSync(link, { force: true });
+  cpSync(resolve(dirname(link), target), link, { recursive: true, dereference: true });
+};
+
+/**
  * Copies a fixture from `test/fixtures` into a temp directory and gives it the
  * shared `node_modules`. Each fixture gets its own copy so Vite's optimizer
  * cache and build output never cross between tests or workers.
@@ -151,6 +176,7 @@ export function prepareFixture(name: string): FixtureApp {
   cpSync(source, dir, { recursive: true });
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: `pe-${name}`, private: true, type: 'module' }));
   cpSync(shared, join(dir, 'node_modules'), { recursive: true, dereference: false });
+  materializePackageLink(dir);
   return {
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),

@@ -13,11 +13,11 @@
 import { test, expect } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { generate, scaffold } from './strict-lanes';
-import { prepareToolchain, type FixtureApp } from './toolchain';
+import { materializePackageLink, prepareToolchain, type FixtureApp } from './toolchain';
 
 const PKG_ROOT = resolve(__dirname, '..');
 const FIXTURES = join(__dirname, 'fixtures');
@@ -76,6 +76,7 @@ function prepareFixtureWith(modules: string, name: string): FixtureApp {
   cpSync(source, dir, { recursive: true });
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: `pe-${name}`, private: true, type: 'module' }));
   cpSync(modules, join(dir, 'node_modules'), { recursive: true, dereference: false });
+  materializePackageLink(dir);
   return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
@@ -147,4 +148,25 @@ test.describe('final HTML with build.write: false', () => {
       }
     });
   }
+});
+
+test.describe('fixture toolchain layout', () => {
+  test('the package under test is a real copy under the fixture node_modules, not a symlink', () => {
+    // Vite resolves a symlink to its real path; when that path has no
+    // `node_modules` segment (Windows runner: repo on D:, temp dir on C:),
+    // Vite 5's CommonJS plugin skips the CJS entry and rollup fails with
+    // `"defineTestId" is not exported by .../lib/index.js`. A real copy keeps
+    // the resolved id under node_modules on every OS.
+    for (const [label, toolchain] of toolchains) {
+      const app = prepareFixtureWith(toolchain(), 'html-multi-page');
+      try {
+        const link = join(app.dir, 'node_modules/@playwright-elements/testids');
+        expect(lstatSync(link).isSymbolicLink(), `${label}: the package link must be materialized`).toBe(false);
+        expect(existsSync(join(link, 'lib/index.js')), `${label}: the copy must contain the built entry`).toBe(true);
+        expect(existsSync(join(link, 'package.json')), `${label}: the copy must contain the manifest`).toBe(true);
+      } finally {
+        app.cleanup();
+      }
+    }
+  });
 });
