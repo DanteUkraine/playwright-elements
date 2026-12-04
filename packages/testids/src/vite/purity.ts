@@ -124,8 +124,9 @@ export const makePurityProver = (context: PurityContext) => {
   /**
    * Binary operators that convert an operand to a primitive: `+` runs
    * `ToPrimitive`, the arithmetic and relational ones run `ToNumber`. `===`,
-   * `&&`, `||`, `??`, `in` and `instanceof` run no user code on the operand, so
-   * they are not listed.
+   * `&&`, `||` and `??` run no user code on the operand, so they are not listed.
+   * `in` and `instanceof` are handled separately below: both can run user code
+   * without converting anything (`Proxy`'s `has` trap, `Symbol.hasInstance`).
    */
   const coercesOperands = (kind: import('typescript').SyntaxKind): boolean => {
     switch (kind) {
@@ -226,13 +227,43 @@ export const makePurityProver = (context: PurityContext) => {
   ]);
 
   const mutated = new Map<Symbol, boolean>();
+  const aliasSets = new Map<Symbol, Set<Symbol>>();
+
+  /**
+   * The bindings that hold the same object: `const alias = row` reads and writes
+   * through `alias` reach the object `row` is bound to, so a write the program
+   * makes through the alias (`Object.defineProperty(alias, 'id', { get })`) is a
+   * write into `row`'s object too.
+   */
+  const aliasesOf = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): Set<Symbol> => {
+    const cached = aliasSets.get(symbol);
+    if (cached) return cached;
+    const set = new Set<Symbol>([symbol]);
+    const walk = (node: Node): void => {
+      if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name)) {
+        const init = unwrapped(node.initializer);
+        if (ts.isIdentifier(init) && canonical(checker.getSymbolAtLocation(init)) === symbol) {
+          const aliasSymbol = canonical(checker.getSymbolAtLocation(node.name));
+          if (aliasSymbol) set.add(aliasSymbol);
+        }
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(declaration.getSourceFile());
+    aliasSets.set(symbol, set);
+    return set;
+  };
 
   /** True when the program writes into the object bound to this const. */
   const isMutated = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): boolean => {
     const cached = mutated.get(symbol);
     if (cached !== undefined) return cached;
-    const sameSymbol = (node: Expression): boolean =>
-      ts.isIdentifier(node) && canonical(checker.getSymbolAtLocation(node)) === symbol;
+    const aliases = aliasesOf(symbol, declaration);
+    const sameSymbol = (node: Expression): boolean => {
+      if (!ts.isIdentifier(node)) return false;
+      const nodeSymbol = canonical(checker.getSymbolAtLocation(node));
+      return nodeSymbol !== undefined && aliases.has(nodeSymbol);
+    };
     const writes = (node: Expression): boolean => {
       const target = unwrapped(node);
       return (
@@ -257,6 +288,14 @@ export const makePurityProver = (context: PurityContext) => {
         }
       }
       if (ts.isDeleteExpression(node) && writes(node.expression)) {
+        found = true;
+        return;
+      }
+      if (
+        (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+        (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
+        writes(node.operand)
+      ) {
         found = true;
         return;
       }
@@ -355,6 +394,31 @@ export const makePurityProver = (context: PurityContext) => {
   };
 
   /**
+   * The statically known key of an element access: a literal, or a const bound
+   * to a literal (`const key = 'id'; row[key]` reads the same member as
+   * `row.id`). Anything else is a computed index.
+   */
+  const staticAccessKey = (expression: Expression | undefined): string | undefined => {
+    if (!expression) return undefined;
+    const value = unwrapped(expression);
+    if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value) || ts.isNumericLiteral(value)) {
+      return value.text;
+    }
+    if (ts.isIdentifier(value)) {
+      const declaration = canonical(checker.getSymbolAtLocation(value))?.valueDeclaration;
+      if (
+        declaration &&
+        ts.isVariableDeclaration(declaration) &&
+        declaration.initializer &&
+        (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+      ) {
+        return staticAccessKey(declaration.initializer);
+      }
+    }
+    return undefined;
+  };
+
+  /**
    * True when reading `name` off `base` reaches a getter, a spread or a computed
    * key **in this program**. A structural type hides the implementation: `const
    * row: { id: string } = { get id() { mark() } }` reads like a plain field, so
@@ -362,12 +426,12 @@ export const makePurityProver = (context: PurityContext) => {
    * inspected, wherever it was built. A value that arrives from elsewhere (an
    * import, an API result) is not constructed here and stays a data read.
    */
-  const hasHiddenAccessor = (base: Expression, name: import('typescript').PropertyName, depth = 0): boolean => {
+  const hasHiddenAccessor = (base: Expression, name: string | undefined, depth = 0): boolean => {
     const reach = objectValues(base, depth);
     // A binding that may have been reassigned cannot be cleared by the literal
     // it was initialised with.
     if (reach.reassignable) return true;
-    const wanted = memberName(name);
+    const wanted = name;
     for (const literal of reach.literals) {
       for (const property of literal.properties) {
         // Anything can arrive through a spread, and a computed key can be anything.
@@ -410,12 +474,16 @@ export const makePurityProver = (context: PurityContext) => {
       return node.elements.every((element) => !ts.isSpreadElement(element) && isPlainData(element, depth + 1));
     }
     if (ts.isIdentifier(node)) {
-      const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+      const symbol = readSymbol(ts, checker, canonical, node);
+      const declaration = symbol?.valueDeclaration;
       if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
-        // Only a const can be assumed to still hold this value at stamp time.
-        return (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
-          ? isPlainData(declaration.initializer, depth + 1)
-          : false;
+        // Only a const can be assumed to still hold this value at stamp time,
+        // and only while nothing in the program rewrites the object itself:
+        // `value.valueOf = ...` after the literal leaves it looking plain while
+        // the conversion runs user code.
+        if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0) return false;
+        if (isMutated(symbol, declaration)) return false;
+        return isPlainData(declaration.initializer, depth + 1);
       }
       return false;
     }
@@ -485,7 +553,7 @@ export const makePurityProver = (context: PurityContext) => {
       // A data field read is not an effect; only a real accessor can run code.
       const property = checker.getSymbolAtLocation(node.name);
       const accessor = (property?.declarations ?? []).some((decl) => ts.isGetAccessorDeclaration(decl));
-      if (accessor || hasHiddenAccessor(node.expression, node.name)) {
+      if (accessor || hasHiddenAccessor(node.expression, memberName(node.name))) {
         return reject(
           node,
           `"${sourceText(node)}" reads a getter that can run code; a strict build removes the stamp and the read with it - keep the value in code that survives (a rendered value, a prop, state) or pass a plain value`,
@@ -498,8 +566,18 @@ export const makePurityProver = (context: PurityContext) => {
         return reject(node, `"${sourceText(node)}" indexes a value that may run a getter`);
       }
       const index = node.argumentExpression;
-      if (!index || !isPlainData(unwrapped(index))) {
+      // `row[key]` with a statically known key reads the same member as
+      // `row.id`: the getter check has to run for it too, or switching the read
+      // to an element access would lose the accessor.
+      const keyName = staticAccessKey(index);
+      if (keyName === undefined || !isPlainData(unwrapped(index!))) {
         return reject(node, `"${sourceText(node)}" uses a computed index; pass a plain value instead`);
+      }
+      if (hasHiddenAccessor(node.expression, keyName)) {
+        return reject(
+          node,
+          `"${sourceText(node)}" reads a getter that can run code; a strict build removes the stamp and the read with it - keep the value in code that survives (a rendered value, a prop, state) or pass a plain value`,
+        );
       }
       return { ok: true };
     }
@@ -537,6 +615,58 @@ export const makePurityProver = (context: PurityContext) => {
           node,
           `"${sourceText(node)}" assigns inside the stamp and would disappear with it; move it before the element`,
         );
+      }
+      // `in` calls [[HasProperty]] on the right operand: a Proxy runs its has
+      // trap, which is user code removed with the stamp. The left operand is
+      // converted to a property key, so an object's own toString() runs too.
+      if (node.operatorToken.kind === ts.SyntaxKind.InKeyword) {
+        if (!isPlainData(unwrapped(node.right))) {
+          return reject(
+            node.right,
+            `"${sourceText(node)}" applies \`in\` to a value that may be a Proxy, whose has trap runs user code inside the stamp; move it before the element`,
+          );
+        }
+        if (!convertsToPrimitiveOnly(node.left)) {
+          return reject(
+            node.left,
+            `"${sourceText(node)}" converts the left operand of \`in\` to a property key and may run its own toString(); pass a plain value instead`,
+          );
+        }
+      }
+      // `instanceof` reads Symbol.hasInstance off the right operand and may call
+      // it, and walks the left operand's prototype chain, where a Proxy's
+      // getPrototypeOf trap runs. Only a local class without a custom
+      // Symbol.hasInstance (and without a base class that could hold one) and a
+      // plain-data left operand are provably free of both.
+      if (node.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) {
+        const right = unwrapped(node.right);
+        const rightSymbol = ts.isIdentifier(right) ? canonical(checker.getSymbolAtLocation(right)) : undefined;
+        const rightClass = rightSymbol?.valueDeclaration;
+        const localClass = rightClass && ts.isClassDeclaration(rightClass) ? rightClass : undefined;
+        const customHasInstance =
+          localClass?.members.some((member) => {
+            const name = (member as { name?: import('typescript').PropertyName }).name;
+            if (!name || !ts.isComputedPropertyName(name)) return false;
+            const expr = unwrapped(name.expression);
+            return (
+              ts.isPropertyAccessExpression(expr) &&
+              expr.expression.getText() === 'Symbol' &&
+              expr.name.text === 'hasInstance'
+            );
+          }) ?? false;
+        const hasHeritage = (localClass?.heritageClauses ?? []).length > 0;
+        if (!localClass || customHasInstance || hasHeritage) {
+          return reject(
+            node.right,
+            `"${sourceText(node)}" applies \`instanceof\` to a right operand whose Symbol.hasInstance may be user code; move it before the element`,
+          );
+        }
+        if (!isPlainData(unwrapped(node.left))) {
+          return reject(
+            node.left,
+            `"${sourceText(node)}" walks the prototype chain of the left operand, which may be a Proxy; move it before the element`,
+          );
+        }
       }
       // `obj + ''` and `count * 2` are implicit conversions: the value's own
       // `toString`/`valueOf` runs inside the stamp and leaves with it. A primitive

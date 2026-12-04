@@ -137,6 +137,12 @@ test.describe('what may be deleted with a stamp', () => {
     'a field read on a destructured prop': 'const { id } = boardEntry; stamp(id);',
     'a template with two field interpolations': 'stamp(`${watchRow.symbol}-${sparkPoint.openTime}`);',
     'a field of a serialized record': 'stamp(article.url);',
+    // `in` over a plain object runs no user code: HasProperty on a plain object
+    // invokes no getter and no trap.
+    "'in' over a plain object literal": "const obj = { a: 1 }; stamp('a' in obj);",
+    // A local class without Symbol.hasInstance and without a base class uses
+    // OrdinaryHasInstance; a plain-data left operand has no trap in its chain.
+    'instanceof a local class without a custom hasInstance': 'class Plain {} const o = { a: 1 }; stamp(o instanceof Plain);',
   };
 
   for (const [name, body] of Object.entries(allowed)) {
@@ -174,6 +180,17 @@ test.describe('what may be deleted with a stamp', () => {
     ['an array spread', 'stamp([...plainArray]);', 'a spread element cannot be proven'],
     ['a declared binding whose source is user code', "const row = compute(); stamp((row as any)('k'));", 'calls code'],
     ['a template with an unproven substitution', 'stamp(`${compute()}`);', 'calls code'],
+    // Operator semantics: `in` and `instanceof` run traps/methods even though
+    // they convert nothing.
+    ['`in` on a value that may be a Proxy', "declare const maybe: object; stamp('a' in maybe);", 'Proxy'],
+    ['`in` whose left operand may run toString', "declare const key: unknown; const obj = { a: 1 }; stamp(key in obj);", 'property key'],
+    ['`instanceof` a class with a custom Symbol.hasInstance', 'class Gate { static [Symbol.hasInstance](v: unknown) { return true; } } stamp({} instanceof Gate);', 'Symbol.hasInstance'],
+    ['`instanceof` with a left operand that may be a Proxy', 'declare const maybe: object; class Plain {} stamp(maybe instanceof Plain);', 'prototype chain'],
+    // The current state of the object decides, not its initialiser: an accessor
+    // or a valueOf installed after the literal (even through an alias) still runs.
+    ['a getter installed through an alias', 'const row = { id: "w1" }; const alias = row; Object.defineProperty(alias, "id", { get() { return "w2"; } }); stamp(row.id);', 'getter'],
+    ['an element access after the object was mutated', 'const row = { id: "w1" }; const key = "id"; Object.defineProperty(row, "id", { get() { return "w2"; } }); stamp(row[key]);', 'getter'],
+    ['a valueOf installed after initialisation', 'const value = { n: 1 }; value.valueOf = () => 7; stamp(+value);', 'valueOf'],
   ];
 
   for (const [name, body, reason] of rejected) {
