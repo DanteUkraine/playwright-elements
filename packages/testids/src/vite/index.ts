@@ -28,7 +28,7 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { makeHelperResolver, unwrapped } from '../cli/resolve';
@@ -61,6 +61,7 @@ export interface TestIdsPluginOptions {
 interface ViteConfigLike {
   root: string;
   command: 'build' | 'serve';
+  publicDir?: string | false;
   build?: {
     sourcemap?: boolean | string;
     lib?: { entry?: unknown };
@@ -257,7 +258,7 @@ const findHtmlAttribute = (html: string, name: string): { index: number; spellin
    * sample, not a tree. `<textarea><div data-testid="x"></textarea>` renders a
    * string, so refusing it refused valid HTML.
    */
-  const rawText = new Set(['script', 'style', 'textarea', 'title']);
+  const rawText = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext']);
   /** Roots of foreign content, and the SVG elements where HTML parsing resumes. */
   const foreignRoots = new Set(['svg', 'math']);
   const integrationPoints = new Set(['foreignobject', 'desc', 'title']);
@@ -2434,6 +2435,45 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     return hits;
   };
 
+  /**
+   * Vite copies `public/` into the output directory verbatim and after
+   * `generateBundle`, so an HTML file there never reaches the bundle asset
+   * scan - yet the browser serves it with the attribute written in it. The
+   * public directory itself is scanned instead, with source coordinates.
+   */
+  const scanPublicHtml = (): void => {
+    const configured = resolvedConfig?.publicDir;
+    const dir = configured === false ? undefined : configured ?? join(root, 'public');
+    if (!dir || !existsSync(dir)) return;
+    const hits: string[] = [];
+    const walk = (current: string): void => {
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        const full = join(current, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+          continue;
+        }
+        if (!/\.html?$/i.test(entry.name)) continue;
+        const text = readFileSync(full, 'utf8');
+        const found = findHtmlAttribute(text, attribute);
+        if (!found) continue;
+        const before = text.slice(0, found.index);
+        const line = before.split('\n').length;
+        const column = found.index - before.lastIndexOf('\n');
+        const rel = relative(root, full).split('\\').join('/');
+        hits.push(
+          `  ${rel}:${line}:${column} RETAINED_ATTRIBUTE: "${found.spelling}" is written in a public HTML file, and a strict build serves no test attributes; remove it there, or set it from a stamp that the build strips`,
+        );
+      }
+    };
+    walk(dir);
+    if (hits.length) {
+      const err = new Error(`[playwright-elements/testids] strict build failed:\n${hits.join('\n')}`);
+      (err as { __testidsStrict?: boolean }).__testidsStrict = true;
+      throw err;
+    }
+  };
+
   const retainedIds = (bundle: Record<string, unknown>): string[] => {
     const hits: string[] = [];
     for (const [fileName, item] of Object.entries(bundle)) {
@@ -2489,6 +2529,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     },
     async buildStart() {
       await analyzeAll(root);
+      if (strict && verifyArtifacts) scanPublicHtml();
     },
     /**
      * The plan must reflect the file as it is now. In dev a module changes

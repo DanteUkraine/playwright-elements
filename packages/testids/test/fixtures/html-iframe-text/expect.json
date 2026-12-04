@@ -1,0 +1,19 @@
+{
+  "title": "markup inside iframe and xmp is text for the parser, not attributes: both lanes build",
+  "status": "fixed",
+  "reason": "the HTML parser reads iframe/xmp content as raw text, so a documentation sample there is not an attribute; the scanner refused it with RETAINED_ATTRIBUTE although Chromium saw no attribute",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

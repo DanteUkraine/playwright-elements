@@ -1205,6 +1205,58 @@ test.describe('the HTML entry follows parser namespaces and exact end tags', () 
     const doc = '<textarea>open <div data-testid="s">x</div>';
     expect(a.html(doc)).toBe(doc);
   });
+
+  test('markup inside an iframe is text, not attributes', async () => {
+    const a = await analysis();
+    const doc = '<iframe><div data-testid="frame-marker">sample</div></iframe><p>hi</p>';
+    expect(a.html(doc)).toBe(doc);
+  });
+
+  test('markup inside an xmp is text, not attributes', async () => {
+    const a = await analysis();
+    const doc = '<xmp><span data-testid="xmp-marker">sample</span></xmp>';
+    expect(a.html(doc)).toBe(doc);
+  });
+
+  test('an attribute after a closed iframe still counts', async () => {
+    const a = await analysis();
+    expect(() => a.html('<iframe><div data-testid="s"></div></iframe><div data-testid="real">x</div>')).toThrow(
+      /RETAINED_ATTRIBUTE/,
+    );
+  });
+});
+
+test.describe('the public directory ships HTML verbatim', () => {
+  test('a public HTML file carrying the attribute fails the build with its coordinates', async () => {
+    const analysis = await analyse({
+      'public/legacy.html': '<!doctype html>\n<html><body><div data-testid="public-marker">legacy</div></body></html>\n',
+    });
+    expect(analysis.failure).toContain('RETAINED_ATTRIBUTE');
+    expect(analysis.failure).toContain('public/legacy.html:2:');
+  });
+
+  test('a public HTML file without the attribute passes', async () => {
+    const analysis = await analyse({
+      'public/legacy.html': '<!doctype html>\n<html><body><div class="legacy">ok</div></body></html>\n',
+    });
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a publicDir disabled in the config skips the scan', async () => {
+    const analysis = await analyse(
+      { 'public/legacy.html': '<div data-testid="public-marker">legacy</div>\n' },
+      { publicDir: false },
+    );
+    expect(analysis.failure).toBeUndefined();
+  });
+
+  test('a nested public HTML file is scanned too', async () => {
+    const analysis = await analyse({
+      'public/docs/guide.html': '<div data-testid="nested-marker">x</div>\n',
+    });
+    expect(analysis.failure).toContain('RETAINED_ATTRIBUTE');
+    expect(analysis.failure).toContain('public/docs/guide.html:1:');
+  });
 });
 
 test.describe('JSX spreads: nested members and writes after the declaration', () => {
