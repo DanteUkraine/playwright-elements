@@ -139,7 +139,8 @@ npx generate-registry --version           # prints package version
   several apps in one DOM can share one aggregate scan.
 - generate/check keep stdout EMPTY on success; diagnostics go to stderr.
   Exit codes: `0` success · `1` check drift/missing (`OUT_OF_DATE`) · `2`
-  arguments/declarations/incomplete migration · `3` I/O or lock.
+  arguments/declarations/incomplete migration, and any project file the
+  compiler cannot read or parse (`TSCONFIG`) · `3` I/O or lock.
 - `migrate --from <file>`: parses a legacy `export const ids = {...} as const`
   via AST WITHOUT executing it — `sid` (multi-arg join), `factory` +
   `aliasPrefixes` → directed aliases, `bareFactory`, local `ns<K>()`,

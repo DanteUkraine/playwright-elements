@@ -10,7 +10,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Ts } from './tsload';
-import { Failure, type Diagnostic } from './diagnostics';
+import { Failure, fail, type Diagnostic } from './diagnostics';
 
 export interface ProjectSpec {
   /** Project root: dirname of the tsconfig, or the cwd for the fallback scan. */
@@ -58,8 +58,23 @@ function findTsconfig(start: string): string | undefined {
   }
 }
 
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/**
+ * Reads and parses the project file.
+ *
+ * The compiler is a third-party seam, and it is not guaranteed to answer with a
+ * diagnostic: some builds throw on a malformed project file instead. A project
+ * file we cannot read stays a project-file problem — TSCONFIG, exit 2, with the
+ * compiler's own message — and never becomes an unanticipated exit 3.
+ */
 function parseTsconfig(ts: Ts, tsconfig: string): { files: string[]; options: unknown } {
-  const read = ts.readConfigFile(tsconfig, ts.sys.readFile);
+  let read: ReturnType<Ts['readConfigFile']>;
+  try {
+    read = ts.readConfigFile(tsconfig, ts.sys.readFile);
+  } catch (error) {
+    fail('TSCONFIG', tsconfig, messageOf(error));
+  }
   if (read.error) {
     throw new Failure([
       {
@@ -69,7 +84,12 @@ function parseTsconfig(ts: Ts, tsconfig: string): { files: string[]; options: un
       },
     ]);
   }
-  const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, dirname(tsconfig));
+  let parsed: ReturnType<Ts['parseJsonConfigFileContent']>;
+  try {
+    parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, dirname(tsconfig));
+  } catch (error) {
+    fail('TSCONFIG', tsconfig, messageOf(error));
+  }
   if (parsed.errors.length) {
     throw new Failure(
       parsed.errors.map((error): Diagnostic => ({

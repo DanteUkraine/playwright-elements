@@ -7,7 +7,7 @@
 
 import { test, expect } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { makeFixture, BASIC_TESTIDS, type Fixture } from './cli-fixture';
@@ -126,6 +126,49 @@ test.describe('generate-registry: argument diagnostics (exit 2, no artifact)', (
     const diagnostics = JSON.parse(result.stderr) as { code: string; message: string }[];
     expect(diagnostics.map((d) => d.code)).toEqual(['TYPESCRIPT_MISSING']);
     expect(diagnostics[0].message).toContain('npm install -D typescript');
+  });
+
+  test('TSCONFIG: a compiler that throws on the project file is still a project-file diagnostic', () => {
+    // Some compiler builds throw instead of answering with a diagnostic for a
+    // file they cannot read. The compiler is the seam, so the stub has to sit
+    // where the CLI resolves `typescript`: a copy of the built package that
+    // brings its own node_modules.
+    const f = makeFixture({ 'tsconfig.json': '{ "compilerOptions": ', 'src/a.testids.ts': BASIC_TESTIDS }, { tsconfig: false });
+    fixtures.push(f);
+    const copy = mkdtempSync(join(tmpdir(), 'pe-testids-throwing-ts-'));
+    doomed.push(copy);
+    cpSync(join(PKG_ROOT, 'lib'), join(copy, 'lib'), { recursive: true });
+    cpSync(join(PKG_ROOT, 'package.json'), join(copy, 'package.json'));
+    const stub = join(copy, 'node_modules/typescript');
+    mkdirSync(stub, { recursive: true });
+    writeFileSync(join(stub, 'package.json'), JSON.stringify({ name: 'typescript', version: '0.0.0-stub', main: 'index.js' }));
+    writeFileSync(
+      join(stub, 'index.js'),
+      'module.exports = { sys: { readFile: () => "" },' +
+        ' readConfigFile() {' +
+        '  if (process.env.STUB_SEAM === "parse") return { config: {} };' +
+        '  throw new Error("the compiler could not read the project file");' +
+        ' },' +
+        ' parseJsonConfigFileContent() { throw new Error("the compiler could not parse the project file"); } };\n',
+    );
+    const seams: [string, string][] = [
+      ['read', 'the compiler could not read the project file'],
+      ['parse', 'the compiler could not parse the project file'],
+    ];
+    for (const [seam, message] of seams) {
+      const result = spawnSync(process.execPath, [join(copy, 'lib/cli/generate-registry.js'), 'generate', '--format', 'json'], {
+        cwd: f.cwd,
+        encoding: 'utf8',
+        env: { ...process.env, STUB_SEAM: seam },
+        timeout: 60_000,
+      });
+      expectStatus(result, 2);
+      const diagnostics = JSON.parse(result.stderr) as { code: string; message: string; location?: string }[];
+      expect(diagnostics.map((d) => d.code), seam).toEqual(['TSCONFIG']);
+      expect(diagnostics[0].location).toContain('tsconfig.json');
+      expect(diagnostics[0].message, seam).toBe(message);
+    }
+    expect(f.exists('src/testIds/registry.generated.ts')).toBe(false);
   });
 });
 
