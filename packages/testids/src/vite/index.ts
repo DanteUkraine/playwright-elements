@@ -38,7 +38,7 @@ import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
 import { pathKey } from './paths';
 import { testIdPathToValue } from '../builder';
-import { createMutationTracker, KEYED_MUTATOR_CALLS, makePurityProver, MUTATOR_CALLS, readSymbol, returnedExpressions, type MutationFilter } from './purity';
+import { callArgIndexes, createMutationTracker, KEYED_MUTATOR_CALLS, makePurityProver, MUTATOR_CALLS, readSymbol, returnedExpressions, type MutationFilter } from './purity';
 import { makeCanonical } from './symbols';
 
 /** Options for {@link testIdsPlugin}. */
@@ -392,7 +392,13 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * object, so `closeBundle` (which always runs, also with `build.write:
    * false`) re-scans the final in-memory state and a late edit cannot slip past.
    */
-  let lastBundle: Record<string, unknown> | undefined;
+  /**
+   * Every bundle object a `generateBundle` hook handed over, one PER rollup
+   * output: with several `rollupOptions.output` entries the hook runs once per
+   * output, and the final `closeBundle` re-scan has to check them ALL — keeping
+   * only the last would miss a late mutation in an earlier output.
+   */
+  const lastBundles = new Set<Record<string, unknown>>();
   /** Test IDs the analysis planned to remove: value/prefix -> declaration site. */
   let scanTokens = new Map<string, { kind: 'exact' | 'prefix'; at: string }>();
   /**
@@ -422,31 +428,135 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * — is a value, not a `src` attribute, and `data-src` names a file no page
    * bundles.
    */
-  const htmlScriptSrcs = (text: string): string[] => {
-    const srcs: string[] = [];
-    // Comment ranges: a `<script>` inside `<!-- … -->` is commented out.
-    const comments = [...text.matchAll(/<!--[\s\S]*?-->/g)].map((m) => [m.index, m.index + m[0].length] as const);
-    const inComment = (index: number): boolean => comments.some(([start, end]) => index >= start && index < end);
-    // A quoted attribute value may contain `>`, so the tag body is matched with
-    // the quoted spans consumed.
-    for (const tag of text.matchAll(/<script\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi)) {
-      if (inComment(tag.index)) continue;
-      const attrs = new Map<string, string>();
-      const inner = tag[0].replace(/^<script\b/i, '');
-      for (const match of inner.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
-        const name = match[1].toLowerCase();
-        if (!attrs.has(name)) attrs.set(name, match[2] ?? match[3] ?? match[4] ?? '');
+  /**
+   * Elements whose content the HTML parser reads as TEXT: markup inside them is
+   * a sample, not a tree. `<textarea><script type="module" src="…"></script></textarea>`
+   * renders a string — the script never loads, so its file is not an entry.
+   * `<noscript>` is deliberately NOT here: with scripting disabled the browser
+   * parses its content as markup (the attribute scan agrees).
+   */
+  const HTML_RAW_TEXT = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
+
+  /** The `>` that closes the tag starting at `open`, honoring quoted values (`title="a>b"`). */
+  const tagEnd = (text: string, open: number): number => {
+    let quote = '';
+    for (let index = open + 1; index < text.length; index++) {
+      const char = text[index];
+      if (quote) {
+        if (char === quote) quote = '';
+        continue;
       }
-      const value = attrs.get('src') ?? '';
-      if (!value || /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(value)) continue;
-      const typeValue = (attrs.get('type') ?? '').toLowerCase();
-      // Only module scripts are bundled; a classic `text/javascript` script is
-      // not part of the module graph.
-      if (typeValue && typeValue !== 'module') continue;
-      srcs.push(value);
+      if (char === '"' || char === "'") {
+        quote = char;
+        continue;
+      }
+      if (char === '>') return index;
     }
-    return srcs;
+    return text.length;
   };
+
+  /** The lowercased tag name of the tag starting at `open`. */
+  const tagNameAt = (text: string, open: number): string => {
+    let index = open + 1;
+    const start = index;
+    while (index < text.length && !/[\s/>]/.test(text[index])) index++;
+    return text.slice(start, index).toLowerCase();
+  };
+
+  /** The attributes of the tag spanning [open, end]: name -> value (first wins), names lowercased. */
+  const tagAttrs = (text: string, open: number, end: number): Map<string, string> => {
+    const attrs = new Map<string, string>();
+    const inner = text.slice(open + 1, end).replace(/^[a-zA-Z][^\s/>]*/, '');
+    for (const match of inner.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
+      const name = match[1].toLowerCase();
+      if (!attrs.has(name)) attrs.set(name, match[2] ?? match[3] ?? match[4] ?? '');
+    }
+    return attrs;
+  };
+
+  /**
+   * The span of a raw-text element's content: `bodyEnd` is where the matching
+   * `</name` (terminated by space, `/` or `>`) starts, `next` is just past that
+   * close tag. `<plaintext>` never closes.
+   */
+  const rawTextSpan = (text: string, name: string, from: number): { bodyEnd: number; next: number } => {
+    if (name === 'plaintext') return { bodyEnd: text.length, next: text.length };
+    const re = new RegExp(`</${name}(?=[\\s/>]|$)`, 'gi');
+    re.lastIndex = from;
+    const match = re.exec(text);
+    if (!match) return { bodyEnd: text.length, next: text.length };
+    const end = tagEnd(text, match.index);
+    return { bodyEnd: match.index, next: end >= text.length ? text.length : end + 1 };
+  };
+
+  interface HtmlScripts {
+    /** The `src` of every module script in real markup. */
+    readonly srcs: string[];
+    /** The bodies of inline module scripts (`<script type="module">…</script>`): Vite bundles them as modules, so their imports join the graph. */
+    readonly inlineModules: string[];
+  }
+
+  /**
+   * The module scripts of an HTML file, read as HTML: a comment is not markup
+   * (a commented-out `<script>` never loads), the content of the raw-text
+   * elements is text (a `<script>` inside `<textarea>` is a sample, not a tag),
+   * and the tag's attributes are parsed as name/value pairs, so text inside a
+   * quoted value — `data-note='src="/src/unused.tsx"'` — is a value, not a
+   * `src`. Tag and attribute names are any case and the value may be unquoted
+   * (`<SCRIPT SRC=/src/main.tsx>` is legal HTML); external URLs are skipped.
+   */
+  const scanHtmlScripts = (text: string): HtmlScripts => {
+    const srcs: string[] = [];
+    const inlineModules: string[] = [];
+    let cursor = 0;
+    while (cursor < text.length) {
+      const open = text.indexOf('<', cursor);
+      if (open === -1) break;
+      if (text.startsWith('<!--', open)) {
+        const end = text.indexOf('-->', open + 4);
+        cursor = end === -1 ? text.length : end + 3;
+        continue;
+      }
+      if (text.startsWith('</', open) || text.startsWith('<!', open) || text.startsWith('<?', open)) {
+        cursor = tagEnd(text, open) + 1;
+        continue;
+      }
+      if (!/[a-zA-Z]/.test(text[open + 1] ?? '')) {
+        cursor = open + 1;
+        continue;
+      }
+      const name = tagNameAt(text, open);
+      const end = tagEnd(text, open);
+      const selfClosing = text[end - 1] === '/';
+      if (name === 'script' && !selfClosing) {
+        const attrs = tagAttrs(text, open, end);
+        const typeValue = (attrs.get('type') ?? '').toLowerCase();
+        // Only module scripts are bundled; a classic `text/javascript` script
+        // is not part of the module graph.
+        const isModule = !typeValue || typeValue === 'module';
+        const span = rawTextSpan(text, 'script', end + 1);
+        if (isModule) {
+          const src = attrs.get('src') ?? '';
+          if (src && !/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(src)) srcs.push(src);
+          else if (!src) inlineModules.push(text.slice(end + 1, span.bodyEnd));
+        }
+        cursor = span.next;
+        continue;
+      }
+      if (HTML_RAW_TEXT.has(name) && !selfClosing) {
+        cursor = rawTextSpan(text, name, end + 1).next;
+        continue;
+      }
+      cursor = end + 1;
+    }
+    return { srcs, inlineModules };
+  };
+
+  interface CollectedEntries {
+    readonly entries: string[];
+    /** Every HTML input read, so its inline module scripts' imports can join the walk. */
+    readonly htmlFiles: readonly { readonly path: string; readonly text: string }[];
+  }
 
   /**
    * Entries of the Vite module graph: explicit rollup input, a library entry, or
@@ -456,22 +566,25 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * file no page imports is never analysed and a page module outside the
    * tsconfig include is still reached.
    */
-  const collectEntries = (config: ViteConfigLike | undefined, viteRoot: string): string[] => {
+  const collectEntries = (config: ViteConfigLike | undefined, viteRoot: string): CollectedEntries => {
     const configured = [...inputPaths(config?.build?.rollupOptions?.input), ...inputPaths(config?.build?.lib?.entry)];
     const inputs = configured.length ? configured : ['index.html'];
     const entries: string[] = [];
+    const htmlFiles: { path: string; text: string }[] = [];
     for (const input of inputs) {
       if (/\.html?$/i.test(input)) {
         const htmlPath = pathKey(viteRoot, input);
         if (!existsSync(htmlPath)) continue;
-        for (const rawSrc of htmlScriptSrcs(readFileSync(htmlPath, 'utf8'))) {
+        const text = readFileSync(htmlPath, 'utf8');
+        htmlFiles.push({ path: htmlPath, text });
+        for (const rawSrc of scanHtmlScripts(text).srcs) {
           // A query or hash on the script URL (`/extra/main.tsx?v=1`) is not
           // part of the file path: Vite bundles the file itself, so the walk
           // starts at the file, exactly where buildEnd compares module ids.
           const src = rawSrc.replace(/[?#].*$/, '');
           if (!src) continue;
           // A relative `src` resolves against the page's own URL (admin/index.html
-          // with src="./main.tsx" loads admin/main.tsx); a root-relative `/…`
+          // with src="./main.tsx" loads admin/main.tsx); a root-relative `/...`
           // resolves against the Vite root.
           entries.push(src.startsWith('/') ? pathKey(viteRoot, src.replace(/^\//, '')) : pathKey(dirname(htmlPath), src));
         }
@@ -479,7 +592,48 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         entries.push(pathKey(viteRoot, input));
       }
     }
-    return entries;
+    return { entries, htmlFiles };
+  };
+
+  /**
+   * The static imports of an inline module script, resolved against the page
+   * that carries it: Vite bundles `<script type="module">import "/extra/side.ts"</script>`
+   * as a module of the page, so those files belong to the graph even when
+   * tsconfig `include` never mentions them.
+   */
+  const inlineModuleImports = (
+    ts: Ts,
+    htmlPath: string,
+    body: string,
+    options: import('typescript').CompilerOptions,
+    viteRoot: string,
+  ): string[] => {
+    const out: string[] = [];
+    const pre = ts.preProcessFile(body, true, true);
+    for (const imported of [...pre.importedFiles, ...pre.referencedFiles]) {
+      const specifier = (imported as { fileName?: string }).fileName;
+      if (!specifier) continue;
+      // A root-relative specifier (`/extra/side.ts`) resolves against the Vite
+      // root, exactly like a root-relative script src; TS alone would look for
+      // it in node_modules, so resolve it against the root directly.
+      if (specifier.startsWith('/')) {
+        const base = pathKey(viteRoot, specifier.replace(/^\//, '').replace(/[?#].*$/, ''));
+        for (const candidate of [
+          base,
+          ...['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'].map((ext) => base + ext),
+          ...['/index.ts', '/index.tsx', '/index.js', '/index.jsx'].map((suffix) => base + suffix),
+        ]) {
+          if (SOURCE_RE.test(candidate) && existsSync(candidate)) {
+            out.push(pathKey(candidate));
+            break;
+          }
+        }
+        continue;
+      }
+      const resolved = ts.resolveModuleName(specifier, htmlPath, options, ts.sys).resolvedModule?.resolvedFileName;
+      if (resolved && !resolved.includes('node_modules')) out.push(pathKey(resolved));
+    }
+    return out;
   };
 
   /**
@@ -562,7 +716,17 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       }
     }
 
-    const entries = collectEntries(resolvedConfig, viteRoot);
+    const collected = collectEntries(resolvedConfig, viteRoot);
+    const entries = [...collected.entries];
+    // Inline module scripts of an HTML input are bundled by Vite as modules of
+    // that page; their static imports join the entry set, so a module reached
+    // only through one (even outside tsconfig include) is analysed, not
+    // reported as UNANALYZED_MODULE.
+    for (const html of collected.htmlFiles) {
+      for (const body of scanHtmlScripts(html.text).inlineModules) {
+        entries.push(...inlineModuleImports(ts, html.path, body, compilerOptions, viteRoot));
+      }
+    }
     const entryFiles = new Set(entries.map((entry) => pathKey(entry)));
     let files = collectClosure(ts, entries, compilerOptions, viteRoot);
     if (files.length === 0) {
@@ -1978,7 +2142,6 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         }
         return false;
       };
-      const helperParams = mutationTracker.mutatingParamsOf(body.getSourceFile(), setterHelperFilter);
       const walk = (node: import('typescript').Node): void => {
         if (found) return;
         if (
@@ -2000,15 +2163,14 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           return;
         }
         if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-          // A local helper the setter passes `this` to runs on the object:
-          // `writeMarker(this)` can add the attribute inside the helper's body.
+          // A helper the setter passes `this` to runs on the object:
+          // `writeMarker(this)` can add the attribute inside the helper's body —
+          // local or IMPORTED, the callee resolves to its own module.
           const callee = canonical(checker.getSymbolAtLocation(node.expression));
-          const entry = callee ? helperParams.get(callee) : undefined;
+          const entry = mutationTracker.mutatingEntryOf(callee, setterHelperFilter);
           if (entry) {
             for (const index of entry.indexes) {
-              const candidates = entry.rest.has(index)
-                ? node.arguments.map((_, argIndex) => argIndex).filter((argIndex) => argIndex >= index)
-                : [index];
+              const candidates = callArgIndexes(entry, index, node.arguments.length);
               if (candidates.some((argIndex) => node.arguments[argIndex] && isThisArg(node.arguments[argIndex]))) {
                 found = true;
                 return;
@@ -2905,6 +3067,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       throw error;
     },
     async buildStart() {
+      lastBundles.clear();
       await analyzeAll(root);
       if (strict && verifyArtifacts) scanPublicHtml();
     },
@@ -2962,7 +3125,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     generateBundle: {
       order: 'post' as const,
       handler(_options: unknown, bundle: Record<string, unknown>) {
-        lastBundle = bundle;
+        lastBundles.add(bundle);
         // Never leak removed source text or identifier names through source maps.
         for (const item of Object.values(bundle)) {
           const chunk = item as { map?: MapLike | null };
@@ -3053,17 +3216,21 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     },
     /**
      * Final in-memory verification. Every `generateBundle` hook runs before
-     * `closeBundle`, and they all share one mutable bundle object, so a plugin
-     * with `enforce: 'post'` whose `generateBundle: { order: 'post' }` rewrites
-     * `bundle['index.html'].source` after our own scan is still caught here —
-     * also when `build.write: false` never touches the disk. `closeBundle` is
-     * the last hook with the bundle in hand, so this is the end of the API
-     * guarantee: a plugin that writes files directly in `writeBundle`, bypassing
-     * the bundle object, is outside it.
+     * `closeBundle`, and with several rollup outputs the hook runs once PER
+     * OUTPUT — each captured bundle is re-scanned here, so a plugin with
+     * `enforce: 'post'` whose `generateBundle: { order: 'post' }` rewrites
+     * `bundle['index.html'].source` in ANY output after our own scan is still
+     * caught — also when `build.write: false` never touches the disk.
+     * `closeBundle` is the last hook with the bundles in hand, so this is the
+     * end of the API guarantee: a plugin that writes files directly in
+     * `writeBundle`, bypassing the bundle object, is outside it.
      */
     closeBundle() {
-      if (!strict || !verifyArtifacts || !lastBundle) return;
-      const hits = [...retainedAttribute(lastBundle), ...retainedIds(lastBundle)];
+      if (!strict || !verifyArtifacts || !lastBundles.size) return;
+      // Every output's bundle, not only the last one: a post generateBundle
+      // rewrite of ANY output's HTML is refused here (where the bundle object
+      // is shared, rollup / Vite 5.4.21 — also with build.write: false).
+      const hits = [...new Set([...lastBundles].flatMap((bundle) => [...retainedAttribute(bundle), ...retainedIds(bundle)]))];
       if (hits.length) {
         this.error(
           `[playwright-elements/testids] strict build failed:\n${hits.join('\n')}\n  ` +
