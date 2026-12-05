@@ -1,0 +1,16 @@
+{
+  "title": "a closing tag with a longer name does not end a textarea: the sample stays text",
+  "status": "fixed",
+  "reason": "`</textarea-example>` only prefixed `</textarea`, so the scanner left text mode early and refused the sample markup after it as RETAINED_ATTRIBUTE, though the browser still reads it as text",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    }
+  }
+}

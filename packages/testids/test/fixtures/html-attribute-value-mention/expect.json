@@ -1,0 +1,16 @@
+{
+  "title": "an HTML value and a text node that spell the attribute name",
+  "status": "fixed",
+  "reason": "the scan tokenised inside quoted values, so `title=\"data-testid is reserved\"` was read as an attribute and a valid page was refused",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    }
+  }
+}

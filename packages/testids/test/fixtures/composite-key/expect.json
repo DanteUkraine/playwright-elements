@@ -1,0 +1,23 @@
+{
+  "title": "a composite key must not keep the generated registry in the production graph",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "items-row-v1s3:BTCn2:42"
+    },
+    "forbiddenInProd": [
+      "items-row",
+      "v1s3",
+      "data-testid"
+    ]
+  }
+}

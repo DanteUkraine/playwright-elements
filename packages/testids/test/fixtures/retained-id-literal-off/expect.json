@@ -1,0 +1,9 @@
+{
+  "title": "verify: 'off' is the documented escape hatch for a literal collision",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" }
+  }
+}

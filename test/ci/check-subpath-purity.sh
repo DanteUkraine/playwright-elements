@@ -110,6 +110,40 @@ node -e "
 "
 
 echo ""
+echo "4. Checking all browser entry points of the standalone package stay node-only-free..."
+
+# Every browser entry point (., /builder, /selectors, /strippable, /registry)
+# must not load the node-only CLI/Vite modules or the TypeScript compiler.
+node -e "
+  const entries = ['index', 'builder', 'selectors', 'strippable', 'registry'];
+  let failed = false;
+  for (const entry of entries) {
+    const before = new Set(Object.keys(require.cache));
+    require('./packages/testids/lib/' + entry);
+    const after = new Set(Object.keys(require.cache));
+    const loaded = [...after].filter(m => !before.has(m));
+    const bad = loaded.filter(m => {
+      const n = m.replace(/\\\\/g, '/');
+      return n.includes('/lib/cli/') ||
+             n.includes('/lib/vite/') ||
+             n.includes('node_modules/typescript') ||
+             n.includes('node_modules/vite') ||
+             n.includes('node_modules/playwright-core') ||
+             n.includes('node_modules/@playwright/test') ||
+             n.includes('node_modules/lodash');
+    });
+    if (bad.length > 0) {
+      console.error('FAIL: lib/' + entry + ' loaded node-only modules:');
+      bad.forEach(m => console.error('  -', m));
+      failed = true;
+    } else {
+      console.log('  PASS: lib/' + entry + ' (' + loaded.length + ' modules, all browser-safe)');
+    }
+  }
+  if (failed) process.exit(1);
+"
+
+echo ""
 echo "=========================================="
 echo "SUCCESS: all purity checks passed"
 echo "=========================================="

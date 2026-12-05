@@ -1,0 +1,15 @@
+{
+  "title": "a raw attribute spread into JSX is refused: computed key, const key and local object",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": {
+      "h1": "app-hero",
+      "#computed": "computed-marker",
+      "#const-key": "const-key-marker",
+      "#object": "object-marker"
+    }
+  }
+}

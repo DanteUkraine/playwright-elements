@@ -1,0 +1,14 @@
+{
+  "title": "safe spread writes — a plain named key, a safe local function, and replacing a holder member the spread does not read — keep the strict build green",
+  "status": "fixed",
+  "reason": "positive control: attrs.title = 'updated' and a local relabel() cannot add the policed attribute, and box.attrs = … does not touch the object {...attrs} reads",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "safe" },
+    "attributes": { "h1": "app-retry-w1" },
+    "parity": {
+      "h1": { "title": "b", "aria-label": "x", "class": "app-root" }
+    }
+  }
+}

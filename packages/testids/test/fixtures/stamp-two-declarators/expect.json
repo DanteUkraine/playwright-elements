@@ -1,0 +1,25 @@
+{
+  "title": "two stamp-only declarators in one statement leave together",
+  "status": "fixed",
+  "reason": "both declarators left and neither pass noticed the empty list, so the build shipped `const` glued to the next statement",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "First",
+      "h2": "Second"
+    },
+    "attributes": {
+      "h1": "app-retry-first",
+      "h2": "app-retry-second"
+    },
+    "forbiddenInProd": [
+      "app-retry-first",
+      "app-retry-second"
+    ]
+  }
+}

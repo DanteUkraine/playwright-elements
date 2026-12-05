@@ -1,2 +1,2 @@
-export * from "./response.validators";
-export * from "./waitFor";
+export * from './response.validators';
+export * from './waitFor';

@@ -1,0 +1,24 @@
+{
+  "title": "a statically known key in a JSX object spread is a raw test attribute",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "spread-marker"
+    },
+    "forbiddenInProd": [
+      "spread-marker"
+    ]
+  }
+}

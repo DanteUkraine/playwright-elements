@@ -1,0 +1,11 @@
+{
+  "title": "a write to a destructured parameter's binding mutates the object passed at that position",
+  "status": "fixed",
+  "reason": "`function install({ box }) { box.attrs = … }` binds through a binding element, which the mutating-parameter scan skipped, so install({ box }) looked like a no-op",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h2": "Stamped" },
+    "attributes": { "h2": "app-retry-w1" }
+  }
+}

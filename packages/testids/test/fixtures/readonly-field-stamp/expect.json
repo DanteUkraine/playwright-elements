@@ -1,0 +1,11 @@
+{
+  "title": "a read of a plain readonly class field off a local instance is a data read",
+  "status": "fixed",
+  "reason": "any `new …` was treated as trap-carrying, so `retryId(cfg.key)` with `class Cfg { readonly key = 'w1' }` was refused even though the member is a plain field",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

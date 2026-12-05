@@ -1,0 +1,22 @@
+{
+  "title": "an element access with a static key reads the same getter as a field read",
+  "status": "fixed",
+  "reason": "`row[key]` with `const key = 'id'` looked like an index into plain data while `Object.defineProperty` had replaced the field; production showed Before where E2E showed Read",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Read"
+    },
+    "attributes": {
+      "h1": "app-retry-w2"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "title": "`in` inside a stamp runs a Proxy has trap: strict refuses, the E2E lane keeps it",
+  "status": "fixed",
+  "reason": "the `in` operator calls [[HasProperty]], so a Proxy's has trap is user code that removing the stamp deletes; production showed Before where E2E showed Has",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Has"
+    },
+    "attributes": {
+      "h1": "app-retry-true"
+    }
+  }
+}

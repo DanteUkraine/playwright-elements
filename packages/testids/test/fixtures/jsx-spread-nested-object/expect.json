@@ -1,0 +1,29 @@
+{
+  "title": "a spread of a nested member is scanned and watched for writes like a direct one",
+  "status": "fixed",
+  "reason": "`{...box.attrs}` hid the object one level down: a computed key in the nested literal and a later `box.attrs[key] = ...` both passed, and Chromium found the attribute in production",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "h3": "Nested",
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h2": "app-retry-w1"
+    },
+    "parity": {
+      "h1": {
+        "aria-label": "panel"
+      }
+    }
+  }
+}

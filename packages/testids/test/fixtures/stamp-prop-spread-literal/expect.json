@@ -1,0 +1,22 @@
+{
+  "title": "a getter passed through a literal spread on the call site",
+  "status": "fixed",
+  "reason": "the spread literal was read as the props object instead of its `row` member, so the getter was never reached and production showed Before",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Read"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

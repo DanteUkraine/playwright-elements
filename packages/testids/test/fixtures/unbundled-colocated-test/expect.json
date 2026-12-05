@@ -1,0 +1,22 @@
+{
+  "title": "a co-located test file outside the Vite graph must not block the build",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "[data-testid=\"test-only-marker\"]": null
+    },
+    "attributes": {
+      "h1": "app-hero"
+    },
+    "forbiddenInProd": [
+      "test-only-marker"
+    ]
+  }
+}

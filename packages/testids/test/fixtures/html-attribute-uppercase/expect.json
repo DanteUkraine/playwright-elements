@@ -1,0 +1,22 @@
+{
+  "title": "an upper-case attribute in the HTML entry is refused, because HTML names are case-insensitive",
+  "status": "fixed",
+  "reason": "`DATA-TESTID` in index.html passed the entry check (a case-sensitive search) while Chromium reported `data-testid` in the built page",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    }
+  }
+}

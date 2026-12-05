@@ -1,0 +1,188 @@
+/**
+ * The dev server, end to end.
+ *
+ * A build-time test cannot prove that the editor loop works: Vite serves modules
+ * from its own graph, keeps them across requests and invalidates them on a file
+ * change. The plugin used to answer with the plan it built at startup, so a
+ * request after an edit returned the old text - green tests, stale browser.
+ *
+ * These tests drive a real `vite dev`: request the transformed module, edit the
+ * file (visible text and the stamp), request again, and check the flag matrix
+ * (`PE_TESTIDS=off` strips in dev, `PE_TESTIDS=on` keeps the attribute).
+ */
+
+import { test, expect } from '@playwright/test';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createServer } from 'node:net';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { scaffold } from './strict-lanes';
+import { prepareFixture, type FixtureApp } from './toolchain';
+
+/**
+ * The address this harness both binds and requests.
+ *
+ * Vite passes `host` straight to `listen()`, and its default is `localhost`, so
+ * the runner's resolver picked the address family: on a machine that resolves
+ * `localhost` to `::1` first, the server came up on `::1` while these tests
+ * requested `127.0.0.1` - ready banner, every request refused.
+ */
+const HOST = '127.0.0.1';
+
+const freePort = (): Promise<number> =>
+  new Promise((resolve, reject) => {
+    const server = createServer();
+    server.on('error', reject);
+    server.listen(0, HOST, () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+  });
+
+interface DevServer {
+  readonly port: number;
+  /** GETs a module; a refusal carries the server's own output. */
+  request(path: string): Promise<Response>;
+  stop(): Promise<void>;
+}
+
+/** What the child is doing right now, plus everything it said. */
+const describeChild = (child: ChildProcess, log: readonly string[]): string =>
+  `${child.exitCode === null ? 'is still running' : `exited with ${child.exitCode}`}:\n${log.join('')}`;
+
+/** Starts `vite dev` on HOST and resolves once it answers a request. */
+const startDev = async (dir: string, pe: 'on' | 'off'): Promise<DevServer> => {
+  const port = await freePort();
+  const env: NodeJS.ProcessEnv = { ...process.env, PE_TESTIDS: pe };
+  delete env.NODE_ENV;
+  const child: ChildProcess = spawn(
+    process.execPath,
+    [join(dir, 'node_modules/vite/bin/vite.js'), '--host', HOST, '--port', String(port), '--strictPort'],
+    { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  const log: string[] = [];
+  child.stdout?.on('data', (chunk: Buffer) => log.push(chunk.toString()));
+  child.stderr?.on('data', (chunk: Buffer) => log.push(chunk.toString()));
+
+  // Readiness is a request, never the banner: the banner is printed from the URL
+  // Vite meant to serve, which says nothing about whether this address answers.
+  const deadline = Date.now() + 30_000;
+  let refusal = 'no request completed';
+  for (;;) {
+    if (child.exitCode !== null) {
+      child.kill('SIGKILL');
+      throw new Error(`vite dev exited with ${child.exitCode} before answering a request:\n${log.join('')}`);
+    }
+    try {
+      const answer = await fetch(`http://${HOST}:${port}/`);
+      await answer.text();
+      break;
+    } catch (error) {
+      refusal = error instanceof Error ? error.message : String(error);
+    }
+    if (Date.now() >= deadline) {
+      child.kill('SIGKILL');
+      throw new Error(`vite dev did not answer http://${HOST}:${port}/ within 30s (${refusal}):\n${log.join('')}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+
+  return {
+    port,
+    request: async (path: string): Promise<Response> => {
+      try {
+        return await fetch(`http://${HOST}:${port}${path}`);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `GET ${path} on http://${HOST}:${port} failed (${detail}); the dev server ${describeChild(child, log)}`,
+        );
+      }
+    },
+    stop: () =>
+      new Promise<void>((resolve) => {
+        if (child.exitCode !== null) {
+          resolve();
+          return;
+        }
+        child.once('exit', () => resolve());
+        child.kill('SIGTERM');
+      }),
+  };
+};
+
+/** The module source Vite hands the browser. */
+const fetchModule = async (server: DevServer, path: string): Promise<string> => {
+  const response = await server.request(path);
+  expect(response.status, `GET ${path}`).toBe(200);
+  return response.text();
+};
+
+/**
+ * The module text after an edit has been picked up.
+ *
+ * The file is rewritten on disk, so Vite's watcher and our transform race: one
+ * request can still return the previous module. Poll a bounded number of times -
+ * a transform that never sees the edit still fails the caller's assertion, while
+ * a single request used to fail a different run in three.
+ */
+const waitForModuleText = async (server: DevServer, path: string, expected: string): Promise<string> => {
+  const deadline = Date.now() + 10_000;
+  let text = await fetchModule(server, path);
+  while (!text.includes(expected) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    text = await fetchModule(server, path);
+  }
+  return text;
+};
+
+let app: FixtureApp | undefined;
+let server: DevServer | undefined;
+
+test.afterEach(async () => {
+  await server?.stop();
+  server = undefined;
+  app?.cleanup();
+  app = undefined;
+});
+
+test('PE_TESTIDS=off strips in dev and never serves a stale module after an edit', async () => {
+  test.setTimeout(90_000);
+  app = prepareFixture('dev-edit');
+  // The plugin reaches the dev server through the fixture's own vite config.
+  scaffold(app.dir);
+  server = await startDev(app.dir, 'off');
+  const file = join(app.dir, 'src', 'App.tsx');
+
+  const before = await fetchModule(server, '/src/App.tsx');
+  // The helper is reached through a local re-export, and the stamp is gone.
+  expect(before).not.toContain('app-hero');
+  expect(before).not.toContain('data-testid');
+  expect(before).toContain('Ready');
+
+  writeFileSync(file, readFileSync(file, 'utf8').replace('Ready', 'Updated'));
+  const afterText = await waitForModuleText(server, '/src/App.tsx', 'Updated');
+  expect(afterText).toContain('Updated');
+  expect(afterText).not.toContain('Ready');
+  expect(afterText).not.toContain('app-hero');
+});
+
+test('PE_TESTIDS=on leaves the stamp untouched in dev and reflects a changed id', async () => {
+  test.setTimeout(90_000);
+  app = prepareFixture('dev-edit');
+  scaffold(app.dir);
+  server = await startDev(app.dir, 'on');
+  const file = join(app.dir, 'src', 'App.tsx');
+
+  const before = await fetchModule(server, '/src/App.tsx');
+  // `on` means the plugin steps aside, so the stamp the app wrote is still there.
+  // The attribute itself is emitted by the runtime, not by this module's text.
+  expect(before).toContain('app-hero');
+  expect(before).toContain('testIdProps');
+
+  writeFileSync(file, readFileSync(file, 'utf8').replace("'app-hero'", "'app-hero-2'"));
+  const afterStamp = await waitForModuleText(server, '/src/App.tsx', 'app-hero-2');
+  expect(afterStamp).toContain('app-hero-2');
+  expect(afterStamp).not.toMatch(/['"]app-hero['"]/);
+});

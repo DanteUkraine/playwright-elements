@@ -1,0 +1,11 @@
+{
+  "title": "a defineProperty on the spread member itself (accessor installed) is refused",
+  "status": "fixed",
+  "reason": "Object.defineProperty(box, 'attrs', { get }) names the very member the spread reads; the key-only filter treated 'attrs' as safe and the getter leaked into production",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h2": "Stamped" },
+    "attributes": { "h2": "app-retry-w1" }
+  }
+}

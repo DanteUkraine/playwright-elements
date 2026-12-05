@@ -223,12 +223,22 @@ export const ids = {
 import { testIdProps } from 'playwright-elements';
 import { ids } from './testIds';
 
+// Hoist every property read and every factory call into a const. Strict
+// stripping removes the stamp together with its argument, so it accepts only a
+// value it can prove free of side effects. A property read is not a binding
+// read: `testIdProps(ids.login.username)` fails the strict build with
+// SIDE_EFFECT ("reads a property that may run a getter"), and so does
+// `testIdProps(row(user.id))`. It holds for a local object literal too.
+const usernameId = ids.login.username;
+const passwordId = ids.login.password;
+const submitId = ids.login.submit;
+
 function LoginForm() {
   return (
     <form>
-      <input {...testIdProps(ids.login.username)} type="text" />
-      <input {...testIdProps(ids.login.password)} type="password" />
-      <button {...testIdProps(ids.login.submit)} type="submit">Login</button>
+      <input {...testIdProps(usernameId)} type="text" />
+      <input {...testIdProps(passwordId)} type="password" />
+      <button {...testIdProps(submitId)} type="submit">Login</button>
     </form>
   );
 }
@@ -244,7 +254,17 @@ await usernameField.fill('admin');
 - **Compile-time type checking** - Prevent selector typos
 - **Autocompletion** - IDE suggests available IDs
 - **Refactoring support** - Change IDs in one place
-- **Zero runtime overhead** - All types are erased at compile time
+- **No IDs in the production bundle** - brands are erased at compile time, and
+  with `testIdsPlugin({ strip: 'strict' })` the stamps, the registry that builds
+  them and the values they carry are removed from the build as well (see
+  [Test IDs](test_ids.md)). Without the strict plugin the values stay in the
+  bundle and only the DOM attribute follows `PE_TESTIDS`.
+
+Both styles work with the locators below: a declarative registry next to the
+component (`defineTestId('login.username')` plus `npx generate-registry`), and a
+hand-written `sid`/`factory` registry. Strict stripping removes either one once
+only stamps read it, and the build fails with `RETAINED_TEST_ID` if a value still
+reaches the artifact.
 
 ---
 
@@ -272,7 +292,8 @@ project/
 │   │   └── index.ts
 │   │
 │   ├── testIds/                # Test ID definitions
-│   │   └── index.ts
+│   │   ├── index.ts            # hand-written registry (test ID defs)
+│   │   └── registry.generated.ts  # output of `npx generate-registry`
 │   │
 │   ├── utils/                  # Test utilities
 │   │   └── helpers.ts

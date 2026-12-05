@@ -7,9 +7,24 @@ on:
     branches:
       - main
 concurrency:
-  group: TestsPipeline
+  group: TestsPipeline-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+
+  lint:
+    name: Lint (source + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.x'
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint source
+        run: npm run lint
+      - name: Lint test suites
+        run: npm run lint:tests
 
   test:
     strategy:
@@ -25,6 +40,11 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: Install dependencies
         run: npm ci
+      - name: Cache fixture toolchain
+        uses: actions/cache@v4
+        with:
+          path: node_modules/.cache/pe-testids-toolchain
+          key: pe-testids-toolchain-${{ runner.os }}-node${{ matrix.node }}-${{ hashFiles('packages/testids/test/toolchain.ts') }}
       - name: Install browsers
         run: npm run install:browsers
       - name: Build
@@ -40,25 +60,38 @@ jobs:
         timeout-minutes: 15
       - name: Run test ids package tests
         run: npm run test:unit --workspace @playwright-elements/testids
-        timeout-minutes: 5
+        timeout-minutes: 20
+      - name: Coverage gate (package)
+        if: matrix.platform == 'ubuntu-latest' && matrix.node == '22'
+        run: npm run ci:check-coverage
+        timeout-minutes: 10
       - name: Run integration tests
         run: npm run integration:test
         timeout-minutes: 15
+      - name: The suites must leave the tree clean
+        if: matrix.platform == 'ubuntu-latest' && matrix.node == '22'
+        run: npm run ci:check-tree-clean
+        timeout-minutes: 2
       - run: echo "🍏 This job's status is ${{ job.status }}."
 
   test-bun:
     strategy:
       matrix:
         platform: [ ubuntu-latest, macos-latest, windows-latest ]
-    name: ${{ matrix.platform }} - Bun 1.4.4
+    name: ${{ matrix.platform }} - Bun 1.4.5
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - name: Install dependencies
         run: bun install
+      - name: Cache fixture toolchain
+        uses: actions/cache@v4
+        with:
+          path: node_modules/.cache/pe-testids-toolchain
+          key: pe-testids-toolchain-${{ runner.os }}-bun-${{ hashFiles('packages/testids/test/toolchain.ts') }}
       - name: Install browsers
         run: npm run install:browsers
       - name: Build
@@ -74,7 +107,7 @@ jobs:
         timeout-minutes: 15
       - name: Run test ids package tests
         run: bun run --filter=@playwright-elements/testids test:unit
-        timeout-minutes: 5
+        timeout-minutes: 20
       - name: Run integration tests
         run: bun run integration:test
         timeout-minutes: 15

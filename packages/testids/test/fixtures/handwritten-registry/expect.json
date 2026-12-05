@@ -1,0 +1,23 @@
+{
+  "title": "a hand-written sid/factory registry leaves the production graph when only stamps read it",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "registry-hero-zzz",
+      "p": "registry-row-zzz-k1"
+    },
+    "forbiddenInProd": [
+      "registry-hero-zzz",
+      "registry-row-zzz"
+    ]
+  }
+}

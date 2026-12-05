@@ -59,11 +59,32 @@ export const TEST_IDS_ENABLED: boolean =
 const NOTHING: Readonly<Record<string, string>> = Object.freeze({});
 
 /**
- * Quote a value for a CSS attribute selector. Escapes backslashes and
- * double-quotes, then wraps in double quotes.
+ * Quote a value for a CSS attribute selector.
+ *
+ * A CSS string may not contain a raw control character: a literal newline in
+ * the value made `querySelector` throw a SyntaxError in every engine while the
+ * attribute itself was perfectly legal, so control characters (U+0001–U+001F,
+ * U+007F) are written as `\XX ` hex escapes. Backslashes and double-quotes are
+ * escaped as before. The ID's own bytes never change — only their CSS spelling —
+ * so the selector still matches the exact attribute value. U+0000 is the one
+ * exception: it has no CSS spelling at all (`\00` decodes to U+FFFD), so `quote`
+ * throws instead of emitting a selector that would match the wrong element.
  */
-export const quote = (value: string): string =>
-  `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+export const quote = (value: string): string => {
+  // U+0000 has no CSS spelling: a `\00` hex escape decodes to U+FFFD per the
+  // CSS spec, so the escaped selector would match a DIFFERENT attribute value
+  // (the one containing U+FFFD). No attribute selector can express NUL, so the
+  // value is rejected explicitly instead of producing a wrong selector.
+  if (value.includes('\x00')) {
+    throw new Error(
+      'a CSS attribute selector cannot express U+0000: a `\\00` hex escape decodes to U+FFFD, so the selector would match the wrong element; remove the NUL from the test ID',
+    );
+  }
+  return `"${value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/[\x01-\x1f\x7f]/g, (char) => `\\${char.charCodeAt(0).toString(16).padStart(2, '0')} `)}"`;
+};
 
 /**
  * A strippable attribute handler. Created by `createStrippableAttribute`.

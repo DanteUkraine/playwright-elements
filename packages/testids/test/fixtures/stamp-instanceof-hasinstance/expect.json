@@ -1,0 +1,22 @@
+{
+  "title": "`instanceof` inside a stamp can run Symbol.hasInstance: strict refuses, the E2E lane keeps it",
+  "status": "fixed",
+  "reason": "the right operand's own Symbol.hasInstance is user code that removing the stamp deletes; production showed Before where E2E showed HasInstance",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "HasInstance"
+    },
+    "attributes": {
+      "h1": "app-retry-true"
+    }
+  }
+}

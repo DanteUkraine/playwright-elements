@@ -1,0 +1,25 @@
+{
+  "title": "spread writes that can add the test attribute — a destructured-then-target parameter position, a named function expression, a shorthand holder member and a setter — fail the strict build",
+  "status": "fixed",
+  "reason": "the attribute name is composed at runtime, so only the write analysis can see it; each write shape must be traced to the object the spread reads",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": {
+      "h1": "one",
+      "h2": "two",
+      "h3": "three",
+      "h4": "four",
+      "h5": "five",
+      "h6": "six"
+    },
+    "attributes": {
+      "h1": "param-marker",
+      "h2": "empty-marker",
+      "h3": "named-marker",
+      "h4": "holder-marker",
+      "h5": "setter-marker",
+      "h6": "app-retry-w1"
+    }
+  }
+}

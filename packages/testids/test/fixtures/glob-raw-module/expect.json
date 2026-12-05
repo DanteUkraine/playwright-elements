@@ -1,0 +1,9 @@
+{
+  "title": "a module imported as raw text cannot be stripped, so the build refuses it",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["UNANALYZED_MODULE"] },
+    "e2e": { "build": "ok" },
+    "text": { "p": "1" }
+  }
+}

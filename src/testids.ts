@@ -14,6 +14,15 @@
 export type {
   TestId,
   IdFactory,
+  TestIdEntryType,
+  TestIdKeySegmentType,
+  TestIdKeySample,
+  TestIdAliasDeclaration,
+  DefineTestIdCommonOptions,
+  DefineTestIdKindOptions,
+  DefineTestIdStaticOptions,
+  DefineTestIdFactoryOptions,
+  DefineTestIdBareOptions,
 } from './testIds/builder';
 
 export {
@@ -26,7 +35,21 @@ export {
   isIdFactory,
   unsafeId,
   assertNoPrefixCollisions,
+  defineTestId,
+  testIdPathToValue,
 } from './testIds/builder';
+
+export {
+  defineTestIdScope,
+  isTestIdScope,
+} from './testIds/registry';
+
+export type {
+  TestIdScope,
+  TestIdScopeInput,
+  TestIdScopeMode,
+  TestIdScopePath,
+} from './testIds/registry';
 
 export {
   createStrippableAttribute,

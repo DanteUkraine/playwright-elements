@@ -1,0 +1,22 @@
+{
+  "title": "a getter that reaches a child through props: strict refuses at the read",
+  "status": "fixed",
+  "reason": "the parent builds the object, the child reads `row.id`; the child alone cannot see the accessor, so the read was deleted and production showed Before where E2E showed Read",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Read"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

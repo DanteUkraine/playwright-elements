@@ -1,0 +1,9 @@
+{
+  "title": "a write hoisted into a stamp-only const is refused instead of trusting the bundler",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["SIDE_EFFECT"] },
+    "e2e": { "build": "ok" },
+    "text": { "div": "Before After" }
+  }
+}

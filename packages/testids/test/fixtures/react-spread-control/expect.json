@@ -1,0 +1,16 @@
+{
+  "title": "ordinary React spreads, refs, keys and handlers survive stripping unchanged",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "actions": [{ "click": "button" }],
+    "text": { "span[data-clicks]": "1", "ul": "ab" },
+    "attributes": { "section": "app-hero" },
+    "parity": {
+      "section": { "class": "override", "aria-label": "hero", "data-ref": "ok" },
+      "span[data-clicks]": { "data-clicks": "1" }
+    },
+    "forbiddenInProd": ["app-hero", "testIdProps", "defineTestId"]
+  }
+}

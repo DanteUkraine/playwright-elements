@@ -1,0 +1,22 @@
+{
+  "title": "one statement emptied by two passes still leaves valid code",
+  "status": "fixed",
+  "reason": "the `defineTestId` declaration left through one pass and the stamp-only key through another; each removed its own half and the statement was left with no declarators",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-declared-k"
+    },
+    "forbiddenInProd": [
+      "app-declared"
+    ]
+  }
+}

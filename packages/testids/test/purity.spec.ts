@@ -16,7 +16,7 @@ test.describe('testids package purity', () => {
       encoding: 'utf-8',
     }).trim();
 
-    const expected = ['assertNoPrefixCollisions', 'bareFactory', 'factory', 'isIdFactory', 'ns', 'sid', 'testIdProps', 'testIdValue', 'unsafeId'].join(',');
+    const expected = ['assertNoPrefixCollisions', 'bareFactory', 'defineTestId', 'factory', 'isIdFactory', 'ns', 'sid', 'testIdPathToValue', 'testIdProps', 'testIdValue', 'unsafeId'].join(',');
     expect(result).toBe(expected);
   });
 });

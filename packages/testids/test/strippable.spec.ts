@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import {
   createStrippableAttribute,
   createTestIds,
+  quote,
   testIds,
   TEST_IDS_ENABLED,
 } from '../src/strippable';
@@ -141,5 +142,24 @@ test.describe('createStrippableAttribute', () => {
       const attr = createStrippableAttribute('data-testid', { enabled: true });
       expect(attr.selector('back\\slash')).toBe('[data-testid="back\\\\slash"]');
     });
+  });
+});
+
+test.describe('quote (CSS attribute selector value)', () => {
+  test('wraps the value in double quotes', () => {
+    expect(quote('plain')).toBe('"plain"');
+    expect(quote('')).toBe('""');
+  });
+
+  test('escapes backslashes before quotes, so the selector stays parseable', () => {
+    expect(quote('say "hi"')).toBe('"say \\"hi\\""');
+    // Backslash first: quoting 'a\"' must not leave a dangling escape.
+    expect(quote('back\\slash')).toBe('"back\\\\slash"');
+    expect(quote('mixed\\"x')).toBe('"mixed\\\\\\"x"');
+  });
+
+  test('matches the escaping used by a strippable selector', () => {
+    const attr = createStrippableAttribute('data-testid', { enabled: true });
+    expect(attr.selector('id"q')).toBe(`[data-testid=${quote('id"q')}]`);
   });
 });
