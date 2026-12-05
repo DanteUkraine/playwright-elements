@@ -157,8 +157,15 @@ export const materializePackageLink = (dir: string): void => {
   } catch {
     return; // not a link: nothing to materialize
   }
+  const pkg = resolve(dirname(link), target);
   rmSync(link, { force: true });
-  cpSync(resolve(dirname(link), target), link, { recursive: true, dereference: true });
+  // Only what the published package ships: the manifest and the built lib.
+  // The repo-only trees (src/, test/) are megabytes per fixture, nothing in a
+  // fixture resolves them, and copying them is what pushed the slow runners
+  // over the step timeout.
+  mkdirSync(link, { recursive: true });
+  cpSync(join(pkg, 'package.json'), join(link, 'package.json'));
+  cpSync(join(pkg, 'lib'), join(link, 'lib'), { recursive: true, dereference: true });
 };
 
 /**
