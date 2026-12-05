@@ -158,6 +158,7 @@ test.describe('what may be deleted with a stamp', () => {
     'a readonly field of a local class instance': 'class Cfg { readonly key = \'w1\'; } const cfg = new Cfg(); stamp(cfg.key);',
     'a constructor that only assigns plain fields': 'class Cfg { key = \'w1\'; constructor() { this.key = \'w2\'; } } const cfg = new Cfg(); stamp(cfg.key);',
     'a constructor that returns this explicitly': 'class Cfg { readonly key = \'w1\'; constructor() { return this; } } const cfg = new Cfg(); stamp(cfg.key);',
+    'a constructor handing this to a helper that only writes plain fields': 'class Cfg { key = \'w1\'; constructor() { touch(this); } } function touch(o: any) { o.key = \'w2\'; } const cfg = new Cfg(); stamp(cfg.key);',
     'instanceof a class with an unrelated post-declaration write': 'class C {} C.tag = 1 as never; const o = { a: 1 }; stamp(o instanceof C);',
   };
 
@@ -246,6 +247,9 @@ test.describe('what may be deleted with a stamp', () => {
     // plain readonly field.
     ['a read off an instance whose constructor returns a Proxy', 'class Row { readonly id = \'w1\'; constructor() { return new Proxy(this, { get(t, k) { return \'w2\'; } }) as Row; } } const row = new Row(); stamp(row.id);', 'getter'],
     ['a getter installed by the constructor via defineProperty on this', 'class Row { readonly id = \'w1\'; constructor() { Object.defineProperty(this, \'id\', { get() { return \'w2\'; } }); } } const row = new Row(); stamp(row.id);', 'getter'],
+    ['a getter installed by the constructor via defineProperty on an alias of this', 'class Row { readonly id = \'w1\'; constructor() { const instance = this; Object.defineProperty(instance, \'id\', { get() { return \'w2\'; } }); } } const row = new Row(); stamp(row.id);', 'getter'],
+    ['a getter installed by the constructor through a local helper passed this', 'class Row { readonly id = \'w1\'; constructor() { install(this); } } function install(o: any) { Object.defineProperty(o, \'id\', { get() { return \'w2\'; } }); } const row = new Row(); stamp(row.id);', 'getter'],
+    ['a getter installed by the constructor through a helper that aliases its parameter', 'class Row { readonly id = \'w1\'; constructor() { install(this); } } function install(o: any) { const inner = o; Object.defineProperty(inner, \'id\', { get() { return \'w2\'; } }); } const row = new Row(); stamp(row.id);', 'getter'],
     // Proxy statics spelled as an element access: Proxy['revocable'] is the
     // same call as Proxy.revocable and returns a proxy too.
     ['a read through Proxy[\'revocable\'] element access', "const p = Proxy['revocable']({ id: 'w1' }, { get(t, k) { return 'w2'; } }).proxy; stamp(p.id);", 'getter'],

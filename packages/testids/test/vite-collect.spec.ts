@@ -136,3 +136,60 @@ test('a module the walk never saw is reported by name', async () => {
   // The graph is the Vite truth: a file the walk never saw must fail by name.
   await expect(analyse(dir, ['src/App.tsx', 'src/extra.ts'])).rejects.toThrow(/UNANALYZED_MODULE.*extra\.ts/s);
 });
+
+test.describe('HTML entry scan reads HTML as HTML', () => {
+  const RAW = "export const Unused = () => <div data-testid=\"unused-marker\">unused</div>;\n";
+
+  test('a commented-out module script is not an entry', async () => {
+    const dir = project({
+      'index.html':
+        '<!doctype html><html><body><div id="root"></div>' +
+        '<!-- <script type="module" src="/src/unused.tsx"></script> -->' +
+        '<script type="module" src="/src/App.tsx"></script></body></html>',
+      'src/App.tsx': STAMPED,
+      // Not imported by the app and named only in the comment: the raw
+      // attribute in it must never reach the analysis.
+      'src/unused.tsx': RAW,
+      'tsconfig.json': TS_CONFIG,
+    });
+    await expect(analyse(dir, ['src/App.tsx'])).resolves.toBeUndefined();
+  });
+
+  test('text inside a quoted attribute value is not a src attribute', async () => {
+    const dir = project({
+      'index.html':
+        '<!doctype html><html><body><div id="root"></div>' +
+        `<script type="module" data-note='src="/src/unused.tsx"' src="/src/App.tsx"></script></body></html>`,
+      'src/App.tsx': STAMPED,
+      'src/unused.tsx': RAW,
+      'tsconfig.json': TS_CONFIG,
+    });
+    await expect(analyse(dir, ['src/App.tsx'])).resolves.toBeUndefined();
+  });
+
+  test('a query on the script src resolves to the file Vite bundles', async () => {
+    const dir = project({
+      'index.html': '<!doctype html><html><body><div id="root"></div><script type="module" src="/extra/main.tsx?v=1"></script></body></html>',
+      // Outside tsconfig include, but Vite builds it: the walk must see it.
+      'extra/main.tsx': "import { Hero } from '../src/App';\nexport const Main = Hero;\n",
+      'src/App.tsx': STAMPED,
+      'tsconfig.json': JSON.stringify({ compilerOptions: { jsx: 'preserve', module: 'esnext', moduleResolution: 'bundler' }, include: ['src'] }),
+    });
+    // buildEnd compares module ids with the query stripped, like Vite's ids.
+    await expect(analyse(dir, ['extra/main.tsx', 'src/App.tsx'])).resolves.toBeUndefined();
+  });
+
+  test('controls: relative src per page, root-relative against root, uppercase and unquoted, data-src ignored', async () => {
+    const dir = project({
+      'index.html': HTML,
+      'admin/index.html':
+        '<!doctype html><html><body><div id="root"></div><SCRIPT TYPE="module" SRC=./main.tsx></SCRIPT><script type="module" data-src="/src/never.tsx"></script></body></html>',
+      'src/App.tsx': STAMPED,
+      'admin/main.tsx': "import { Hero } from '../src/App';\nexport const Admin = Hero;\n",
+      'src/never.tsx': RAW,
+      'tsconfig.json': TS_CONFIG,
+    });
+    const config = { build: { rollupOptions: { input: { main: 'index.html', admin: 'admin/index.html' } } } };
+    await expect(analyse(dir, ['src/App.tsx', 'admin/main.tsx'], config)).resolves.toBeUndefined();
+  });
+});

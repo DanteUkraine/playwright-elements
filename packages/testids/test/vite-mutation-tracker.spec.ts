@@ -310,3 +310,62 @@ test.describe('statically known keys in other literal forms', () => {
     ).toBeUndefined();
   });
 });
+
+test.describe('rest parameters', () => {
+  /** The JSX-spread filter: a statically named, non-policed key is safe. */
+  const spreadLikeFilter: MutationFilter = { keyIsSafe: (key) => key !== undefined && key !== 'data-testid' };
+
+  test('a write into items[1] reaches the argument passed at index 1', () => {
+    const found = mutationOf(
+      "const key = ['data', 'testid'].join('-'); function decorate(...items: Record<string, string>[]) { items[1][key] = 'rest-marker'; } const attrs: Record<string, string> = { title: 'a' }; decorate({}, attrs);",
+      'attrs',
+      spreadLikeFilter,
+    );
+    expect(found?.getText()).toBe('decorate({}, attrs)');
+  });
+
+  test('a write into items[0] reaches the argument passed at index 0', () => {
+    const found = mutationOf(
+      "const key = 'data-testid'; function decorate(...items: Record<string, string>[]) { items[0][key] = 'm'; } const attrs: Record<string, string> = { title: 'a' }; decorate(attrs, {});",
+      'attrs',
+      spreadLikeFilter,
+    );
+    expect(found?.getText()).toBe('decorate(attrs, {})');
+  });
+
+  test('a write into items[1] with a static safe key does not count under the filter', () => {
+    expect(
+      mutationOf(
+        "function decorate(...items: Record<string, string>[]) { items[1].title = 'x'; } const attrs: Record<string, string> = { title: 'a' }; decorate({}, attrs);",
+        'attrs',
+        spreadLikeFilter,
+      ),
+    ).toBeUndefined();
+  });
+
+  test('a write into an element counts without a filter even for a safe key', () => {
+    const found = mutationOf(
+      "function decorate(...items: Record<string, string>[]) { items[1].title = 'x'; } const attrs: Record<string, string> = { title: 'a' }; decorate({}, attrs);",
+      'attrs',
+    );
+    expect(found?.getText()).toBe('decorate({}, attrs)');
+  });
+
+  test('replacing an element (items[1] = …) is not a write into the element object', () => {
+    expect(
+      mutationOf(
+        "function decorate(...items: Record<string, string>[]) { items[1] = { title: 'x' }; } const attrs: Record<string, string> = { title: 'a' }; decorate({}, attrs);",
+        'attrs',
+        spreadLikeFilter,
+      ),
+    ).toBeUndefined();
+  });
+
+  test('a mutator on items[1] reaches the second argument', () => {
+    const found = mutationOf(
+      "function decorate(...items: any[]) { Object.defineProperty(items[1], 'id', { get() { return 'w2'; } }); } const row = { id: 'w1' }; decorate({}, row);",
+      'row',
+    );
+    expect(found?.getText()).toBe('decorate({}, row)');
+  });
+});

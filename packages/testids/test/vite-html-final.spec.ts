@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { generate, scaffold } from './strict-lanes';
+import { buildLane, distText, generate, scaffold } from './strict-lanes';
 import { materializePackageLink, prepareToolchain, type FixtureApp } from './toolchain';
 
 const PKG_ROOT = resolve(__dirname, '..');
@@ -93,8 +93,11 @@ try {
   const outputs = Array.isArray(out) ? out : [out];
   let hit = 'no';
   for (const o of outputs) {
-    for (const [name, chunk] of Object.entries(o.output)) {
-      if (/\\.html?$/i.test(name) && typeof chunk.source === 'string' && attr.test(chunk.source)) hit = name;
+    // rolldown-vite returns output as an array; rollup as a name -> chunk map.
+    const entries = Array.isArray(o.output) ? o.output.map((c) => [c.fileName ?? '?', c]) : Object.entries(o.output);
+    for (const [name, chunk] of entries) {
+      const text = typeof chunk.source === 'string' ? chunk.source : typeof chunk.code === 'string' ? chunk.code : '';
+      if (/\\.html?$/i.test(String(name)) && attr.test(text)) hit = String(name);
     }
   }
   console.log('BUILD_OK attr=' + hit);
@@ -169,4 +172,122 @@ test.describe('fixture toolchain layout', () => {
       }
     }
   });
+});
+
+/** Attribute used as an attribute, not mentioned as a word (same rule as the lane suite). */
+const USES_ATTRIBUTE = /data-testid\s*[=:]|["'`]data-testid["'`]/;
+
+/**
+ * A plugin whose `generateBundle` runs after the strict plugin's own post scan
+ * can still rewrite `bundle['index.html'].source`. Where the bundle object is
+ * shared by all hooks (rollup, Vite 5), `closeBundle` re-scans it and refuses
+ * the build — also with `build.write: false`. On rolldown-vite (Vite 8) each
+ * hook gets its own bundle copy and no hook after the last one holds the final
+ * bundle, so the mutation reaches the RETURNED output but is invisible to
+ * earlier plugins: the documented boundary is that a programmatic consumer
+ * scans the returned `output` itself (proven below). Disk builds are verified
+ * on disk on both engines (writeBundle scans every emitted file).
+ */
+test.describe('a post generateBundle rewrite of the HTML asset', () => {
+  for (const [label, toolchain] of toolchains) {
+    const rolldown = label.includes('8.');
+
+    test(`in-memory (build.write: false) on ${label}: ${rolldown ? 'boundary — marker reaches the returned output, consumer scan detects it' : 'refused by closeBundle'}`, async () => {
+      test.setTimeout(300_000);
+      const app = prepareFixtureWith(toolchain(), 'html-late-bundle-marker');
+      try {
+        scaffold(app.dir);
+        generate(app.dir);
+        const result = runInMemoryBuild(app.dir);
+        if (rolldown) {
+          // The mutation is not visible to the plugin's hooks, so the build
+          // succeeds — but the returned HTML carries the marker, which is why
+          // the docs tell programmatic consumers to scan the returned output.
+          expect(result.status, `build output:\n${result.output}`).toBe(0);
+          expect(result.output).toContain('BUILD_OK attr=index.html');
+        } else {
+          expect(result.status, `build must fail:\n${result.output}`).toBe(1);
+          expect(result.output).toContain('BUILD_FAIL');
+          expect(result.output).toContain('RETAINED_ATTRIBUTE');
+          expect(result.output).toContain('index.html');
+        }
+        // write: false — nothing reached the disk.
+        expect(existsSync(join(app.dir, 'dist-mem'))).toBe(false);
+      } finally {
+        app.cleanup();
+      }
+    });
+
+    test(`a disk build refuses the late marker on ${label}`, async () => {
+      test.setTimeout(300_000);
+      const app = prepareFixtureWith(toolchain(), 'html-late-bundle-marker');
+      try {
+        scaffold(app.dir);
+        generate(app.dir);
+        const prod = buildLane(app.dir, 'prod', {});
+        expect(prod.status, `prod build must fail:\n${prod.output}`).not.toBe(0);
+        expect(prod.output).toContain('RETAINED_ATTRIBUTE');
+        expect(prod.output).toContain('index.html');
+      } finally {
+        app.cleanup();
+      }
+    });
+  }
+
+  test('the documented consumer-side scan of the returned output detects the late marker on vite 8.4.1', async () => {
+    test.setTimeout(300_000);
+    const app = prepareFixtureWith(toolchains[0][1](), 'html-late-bundle-marker');
+    try {
+      scaffold(app.dir);
+      generate(app.dir);
+      // The snippet published in docs/test_ids.md: scan every emitted HTML
+      // asset of the returned output for the attribute.
+      const CONSUMER = `
+import { build } from 'vite';
+const attr = /data-testid\\s*=/i;
+const out = await build({ build: { write: false, outDir: 'dist-mem' }, logLevel: 'silent' });
+const outputs = Array.isArray(out) ? out : [out];
+let hit = 'no';
+for (const o of outputs) {
+  const entries = Array.isArray(o.output) ? o.output.map((c) => [c.fileName ?? '?', c]) : Object.entries(o.output);
+  for (const [name, chunk] of entries) {
+    const text = typeof chunk.source === 'string' ? chunk.source : typeof chunk.code === 'string' ? chunk.code : '';
+    if (/\\.html?$/i.test(String(name)) && attr.test(text)) hit = String(name);
+  }
+}
+console.log('CONSUMER_SCAN attr=' + hit);
+`;
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', CONSUMER], { cwd: app.dir, encoding: 'utf8', timeout: 120_000 });
+      const output = (result.stderr ?? '') + (result.stdout ?? '');
+      expect(result.status, `consumer run failed:\n${output}`).toBe(0);
+      expect(output).toContain('CONSUMER_SCAN attr=index.html');
+    } finally {
+      app.cleanup();
+    }
+  });
+});
+
+test.describe('HTML entry scan agrees with the Vite module graph — real builds', () => {
+  const entryFixtures = ['html-commented-script', 'html-note-src-attribute', 'html-query-src-outside-include'];
+  for (const [label, toolchain] of toolchains) {
+    for (const name of entryFixtures) {
+      test(`${name} builds clean with a clean production artifact on ${label}`, async () => {
+        test.setTimeout(300_000);
+        const app = prepareFixtureWith(toolchain(), name);
+        try {
+          scaffold(app.dir);
+          generate(app.dir);
+          const prod = buildLane(app.dir, 'prod', {});
+          expect(prod.status, `prod build failed:\n${prod.output}`).toBe(0);
+          const e2e = buildLane(app.dir, 'e2e', { PE_TESTIDS: 'on' });
+          expect(e2e.status, `e2e build failed:\n${e2e.output}`).toBe(0);
+          const artifact = distText(app.dir, 'prod');
+          expect(USES_ATTRIBUTE.test(artifact), 'production artifact must carry no test attribute use').toBe(false);
+          expect(artifact).not.toContain('unused-marker');
+        } finally {
+          app.cleanup();
+        }
+      });
+    }
+  }
 });

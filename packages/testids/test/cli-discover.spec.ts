@@ -161,6 +161,55 @@ export const D = () => <button {...stamp(ids.weather.hero('w1'))} />
     expect(duplicated?.reason).toContain('Duplicate declaration path');
   });
 
+  test('different candidates on one JSX element are all reported', () => {
+    const f = fixture({
+      'src/testIds/declarations.ts': `import { defineTestId } from '@playwright-elements/testids'\nexport const retryId = defineTestId('weather.retry', { type: 'factory' })\n`,
+      'src/App.tsx': `import { testIdProps, sid } from '@playwright-elements/testids'\nexport const A = () => <button data-testid="first" {...testIdProps(sid('second'))} />\n`,
+    });
+    expect(f.run('generate').status).toBe(0);
+    const result = f.run('discover');
+    expect(result.status).toBe(0);
+    const { entries } = JSON.parse(result.stdout) as {
+      entries: { element: string; status: string; location: string; candidate?: { value: string } }[];
+    };
+    const buttons = entries.filter((e) => e.element === 'button');
+    // Both candidates of the one element survive: the raw literal AND the sid()
+    // stamp — in the browser the later spread wins and sets "second".
+    expect(buttons.map((e) => e.status)).toEqual(['candidate', 'candidate']);
+    expect(buttons.map((e) => e.candidate?.value).sort()).toEqual(['first', 'second']);
+    expect(new Set(buttons.map((e) => e.location)).size).toBe(1);
+  });
+
+  test('an identical record from a file shared by two subprojects deduplicates, a different value does not', () => {
+    const sub = (extraInclude: string): string =>
+      JSON.stringify({
+        compilerOptions: { jsx: 'react-jsx', module: 'esnext', moduleResolution: 'bundler', strict: true, skipLibCheck: true },
+        include: ['*.tsx', extraInclude],
+      });
+    const f = fixture({
+      'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './app-a' }, { path: './app-b' }] }),
+      'app-a/tsconfig.json': sub('../shared/*.tsx'),
+      'app-b/tsconfig.json': sub('../shared/*.tsx'),
+      // One shared source file analyzed by BOTH subprojects: its record must
+      // appear once.
+      'shared/Widget.tsx': `import { testIdProps, sid } from '@playwright-elements/testids'\nexport const Widget = () => <button data-testid="shared-first" {...testIdProps(sid('shared-second'))} />\n`,
+      'app-a/App.tsx': `export const A = () => <div />\n`,
+      'app-b/App.tsx': `export const B = () => <div />\n`,
+      'src/testIds/declarations.ts': `import { defineTestId } from '@playwright-elements/testids'\nexport const retryId = defineTestId('weather.retry', { type: 'factory' })\n`,
+    });
+    // The root tsconfig is the solution file, so discover runs against the
+    // whole tree: each subproject analyzes the shared file once.
+    const whole = f.run('discover');
+    expect(whole.status).toBe(0);
+    const { entries } = JSON.parse(whole.stdout) as {
+      entries: { location: string; status: string; candidate?: { value: string } }[];
+    };
+    const sharedRecords = entries.filter((e) => e.location.includes('shared/Widget.tsx'));
+    // The shared file was analyzed twice (once per subproject) yet each
+    // candidate value appears exactly once.
+    expect(sharedRecords.map((e) => e.candidate?.value).sort()).toEqual(['shared-first', 'shared-second']);
+  });
+
   test('a stamp written for another attribute is unresolved under the configured one', () => {
     const f = fixture({
       'src/testIds/declarations.ts': `import { defineTestId } from '@playwright-elements/testids'
