@@ -235,7 +235,9 @@ const locationId = defineTestId('weather.locationName');
   `sid('market', '', 'label')` becomes `market-label`, `aliasPrefixes` survive a
   comment above the declaration, and an argument the builder would reject
   (`sid('')`) is reported as unsupported instead of guessed. `discover`
-  inventories JSX stamps (`registered | candidate | missing | unresolved`).
+  inventories JSX stamps (`registered | candidate | missing | unresolved`); every
+  candidate of one element is reported, while identical records from a file
+  shared by two referenced subprojects are deduplicated.
 - Scopes: declare `defineTestIdScope({ name, parent, target, ... })` from
   `playwright-elements/testIds/registry` (or
   `@playwright-elements/testids/registry`); the generator emits
@@ -260,8 +262,13 @@ const locationId = defineTestId('weather.locationName');
   call to your own code is rejected. The proof follows the value, not its type: a
   getter is caught in a local literal, in what a local function returns, in an
   object the program rewrites after building it (`Object.defineProperty`,
-  `Object.assign`, `delete`, a property write), and in what a parent passes to a
-  child as a prop - the child may be a `function` or a `const` arrow, and the
+  `Object.assign`, `delete`, a property write), in what a parent passes to a
+  child as a prop, and off an instance of a local class whose constructor
+  returns anything but `this` or installs an accessor on it - directly
+  (`Object.defineProperty(this, 'id', { get })`), through an alias of `this`, or
+  through a local helper the constructor passes `this` to (`install(this)`);
+  a plain `readonly` field still reads as data. The child may be a `function`
+  or a `const` arrow, and the
   value is followed by name through an explicit attribute, a forwarded props
   object (`<View {...props} />`) and a literal spread (`<View {...{ row }} />`).
   Operators that convert count as conversions too: a unary `+`, `-`, `~` or an
@@ -272,8 +279,17 @@ const locationId = defineTestId('weather.locationName');
   (it could be the policed attribute), so is an object a local helper returns,
   one behind a conditional or a `&&`/`||`/`??` chain, a member with a computed
   accessor (`{ get [key]() {} }`), and a local `let`/`var` object whose initialiser
-  is not what the element renders; a numeric key is a known name. Property
-  forwarding (`{...props}`) stays legal. The HTML entry is read as HTML - names
+  is not what the element renders; a numeric key is a known name. A write into an
+  object a spread reads after its declaration is refused too (`RAW_ATTRIBUTE`
+  naming the write) - through a local function's parameter at its real position,
+  including a rest parameter (`decorate(...items)` with `items[1][key] = v` hits
+  the second argument of `decorate({}, attrs)`), and through a setter for the
+  written key whose body can add the attribute: every spelling of the write runs
+  the setter (`attrs.title = v`, `attrs['title'] = v`, `Reflect.set(attrs,
+  'title', v)`), the setter may be installed by a keyed mutator with either
+  descriptor spelling (`set: fn` or the shorthand method `set(v) { … }`), and its
+  effect may pass through a local helper it calls with `this`
+  (`writeMarker(this)`). Property forwarding (`{...props}`) stays legal. The HTML entry is read as HTML - names
   are case-insensitive and counted only in the name position, so
   `title="data-testid is reserved"` is a value; the content of the raw-text
   elements (`textarea`, `title`, `style`, `script`, `xmp`, `iframe`,
@@ -285,10 +301,38 @@ const locationId = defineTestId('weather.locationName');
   `generateBundle` and which is therefore scanned as a source
   (`public/…:line:col`); the final HTML asset is also scanned in memory in
   `generateBundle` (`order: 'post'`, after every `transformIndexHtml` hook ran),
-  so a post-order hook cannot smuggle one in even with `build.write: false`.
+  so a post-order hook cannot smuggle one in even with `build.write: false`. A
+  plugin whose own `generateBundle` runs after the strict plugin's scan
+  (`enforce: 'post'` + `order: 'post'`) and rewrites `bundle['index.html'].source`
+  is still refused by the `closeBundle` re-scan where all hooks share one mutable
+  bundle object (rollup, Vite 5.4.21 - also with `build.write: false`), and
+  `writeBundle` scans every emitted file on disk on both engines. API boundary:
+  on rolldown-vite (Vite 8) each `generateBundle` hook gets its own bundle copy
+  and no hook after the last one holds the final bundle, so with
+  `build.write: false` such a mutation reaches the returned `output` but is
+  invisible to earlier plugins — a programmatic consumer verifies the returned
+  output itself:
+
+  ```ts
+  const out = await build({ build: { write: false } });
+  const outputs = Array.isArray(out) ? out : [out];
+  for (const o of outputs) {
+    const entries = Array.isArray(o.output) ? o.output.map((c) => [c.fileName ?? '?', c]) : Object.entries(o.output);
+    for (const [name, chunk] of entries) {
+      const text = typeof chunk.source === 'string' ? chunk.source : typeof chunk.code === 'string' ? chunk.code : '';
+      if (/\.html?$/i.test(String(name)) && /data-testid\s*=/i.test(text)) throw new Error(`test attribute reached ${name}`);
+    }
+  }
+  ```
+
   Multi-page builds start the analysis at the module scripts of every HTML
   input — page-relative `src` resolves against the page, root-relative against
-  the Vite root, and `data-src` is not a `src`. The artifact scan is
+  the Vite root. The entry scan reads the file as HTML: a `<script>` inside a
+  comment never loads, attribute values are parsed as values (a `data-note`
+  value that mentions `src=...` is not a `src`, and `data-src` is not a `src`),
+  and a query on the `src` (`/extra/main.tsx?v=1`) is not part of the file path,
+  so a module Vite bundles outside `tsconfig.include` is still analysed instead
+  of failing as `UNANALYZED_MODULE`. The artifact scan is
   collision-aware: a value the application also uses as ordinary data (a CSS
   class that spells the same string) is not reported as residue, while the
   attribute name is refused unconditionally. Because production carries no

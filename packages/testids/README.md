@@ -378,8 +378,12 @@ result and not how it is produced: a getter is caught when the object is a local
 literal (`const row: { id: string } = { get id() { ... } }`), when a local
 function returns it (`getRow(): { id: string }`), when it is installed after the
 fact (`Object.defineProperty(row, 'id', { get })`, `Object.assign`, `delete
-row.id`, a property write - a `const` keeps its binding, not its contents), and
-when it reaches a child through props. A child is whatever its JSX tag resolves
+row.id`, a property write - a `const` keeps its binding, not its contents), when
+it reaches a child through props, and off an instance of a local class whose
+constructor returns anything but `this` or installs an accessor on it - directly
+(`Object.defineProperty(this, 'id', { get })`), through an alias of `this`, or
+through a local helper the constructor passes `this` to (`install(this)`) - while
+a plain `readonly` field still reads as data. A child is whatever its JSX tag resolves
 to, so `function View(…)` and `const View = (…) => …` share their call sites, and
 the value a prop carries is followed by name through an explicit attribute, a
 forwarded props object (`<View {...props} />`) and a literal spread
@@ -451,8 +455,16 @@ Two consequences worth knowing before a release:
   numeric key is known: `{ 0: 'Ready' }` is the name `"0"`, while `let key =
   'data-safe'` that is reassigned before the element is a computed key. A local
   `let`/`var` object is refused as a whole - its initialiser is not what the
-  element renders. An object the build cannot read (a parameter, an import, a
-  call into another module) stays legal here; the artifact scan is what covers it.
+  element renders. A write into an object a spread reads after its declaration is
+  refused too (`RAW_ATTRIBUTE` naming the write): through a local function's
+  parameter at its real position, including a rest parameter (`decorate(...items)`
+  with `items[1][key] = v` hits the second argument of `decorate({}, attrs)`), and
+  through a setter for the written key whose body can add the attribute - every
+  spelling of the write runs the setter (`attrs.title = v`, `attrs['title'] = v`,
+  `Reflect.set(attrs, 'title', v)`), and the setter's effect may pass through a
+  local helper it calls with `this`. An object the build cannot read (a
+  parameter, an import, a call into another module) stays legal here; the
+  artifact scan is what covers it.
 - Attribute names and object keys are compared the way the DOM compares them, so
   `DATA-TESTID` in JSX or `'DATA-TESTID'` in a spread key is the policed
   attribute, in any position or spelling.
@@ -467,8 +479,15 @@ Two consequences worth knowing before a release:
   `DATA-TESTID` written in `index.html` still fails with `index.html:line:col` -
   and the final HTML asset is scanned in memory in `generateBundle` (`order:
   'post'`, after every `transformIndexHtml` hook ran — so a post-order injection
-  is caught even with `build.write: false`; the on-disk file in `writeBundle`
-  stays as a backstop). The same
+  is caught even with `build.write: false`). A plugin whose own `generateBundle`
+  runs after ours and rewrites `bundle['index.html'].source` is still caught by
+  the `closeBundle` re-scan where all hooks share one bundle object (rollup, Vite
+  5.4.21), and `writeBundle` scans every emitted file on disk on both engines as
+  the backstop. Boundary: on rolldown-vite (Vite 8) with `build.write: false` a
+  later `generateBundle` hook mutates its own bundle copy, which reaches the
+  returned `output` but is invisible to earlier plugins - programmatic consumers
+  scan the returned `output` for the attribute themselves (see `docs/test_ids.md`).
+  The same
   holds for HTML and SVG files under `public/` (symlinked directories included),
   which Vite copies to the output after `generateBundle` and which are scanned
   as sources (`public/…:line:col`); `build.copyPublicDir: false` disables the
@@ -476,8 +495,13 @@ Two consequences worth knowing before a release:
   the module scripts of every HTML input, so `<SCRIPT SRC=/src/x.tsx>` (any case,
   quoted or not) is covered, a page-relative `src="./main.tsx"` in
   `admin/index.html` resolves to `admin/main.tsx` while `/src/x.tsx` resolves
-  against the Vite root, `data-src` is not a `src`, and a file no page imports is
-  never analysed.
+  against the Vite root, and a file no page imports is never analysed. The scan
+  reads the file as HTML: a `<script>` inside a comment never loads, attribute
+  values are parsed as values (a `data-note` value that mentions `src=...` is not
+  a `src`; `data-src` is not a `src` either), and a query on the `src`
+  (`/extra/main.tsx?v=1`) is not part of the file path, so a module Vite bundles
+  outside `tsconfig.include` is still analysed instead of failing as
+  `UNANALYZED_MODULE`.
 - One statement is decided once. Two declarators in one `const` can leave through
   different passes (a `defineTestId` declaration and a stamp-only key): either
   every declarator goes and the statement goes with them, or the survivors keep a

@@ -178,7 +178,10 @@ npx generate-registry --version           # prints package version
   another attribute, `testIdProps()` without an ID, a registry path that is not
   in the generated module, or a builder call that does not match the entry type.
   Depth-limited tracing; `.map()`/React `key` never define an ID. No mass codemod
-  in this version.
+  in this version. Every candidate of one element is reported
+  (`<button data-testid="first" {...testIdProps(sid('second'))} />` yields both
+  `first` and `second`), while a byte-identical record from a file shared by two
+  referenced subprojects is deduplicated.
 - Safe write: output must stay inside the project root, never a symlink or
   hardlink to an input (`UNSAFE_OUTPUT`/`PATH_OUTSIDE_ROOT`), existing files
   need the generator ownership header (`UNOWNED_OUTPUT`), exclusive `.lock`
@@ -260,9 +263,12 @@ export default defineConfig({
   prop. Proxies and effectful constructors are refused too: `new Proxy(…)`,
   `Proxy.revocable(…).proxy` and `Proxy['revocable'](…).proxy` run a get trap on
   every read, and a local class whose constructor `return`s anything but `this`
-  or calls a mutator on `this` (`Object.defineProperty(this, 'id', { get })`)
-  changes what `new` produced — a plain `readonly` field in the class body does
-  not clear that. Writes reach the stamped object through alias chains AND through
+  or calls a mutator on `this` changes what `new` produced — the mutator counts
+  spelled directly (`Object.defineProperty(this, 'id', { get })`), through an
+  alias of `this` (`const instance = this; Object.defineProperty(instance, …)`),
+  or through a local function the constructor passes `this` to
+  (`constructor() { install(this) }` with `install(o) { Object.defineProperty(o, …) }`),
+  while a plain `readonly` field in the class body still clears the read. Writes reach the stamped object through alias chains AND through
   shorthand members (`const holder = { row }; Object.defineProperty(holder.row,
   'id', …)` writes into row's object; `holder.attrs[key] = v` writes into the
   object `attrs` names, while `box.attrs = …` only replaces box's property).
@@ -355,10 +361,19 @@ export default defineConfig({
   object a spread reads after its declaration — through a local function's
   parameter at its real position (`decorate({ x, y }, attrs)`, `decorate({}, attrs)`,
   a named function expression called through its variable), through a shorthand
-  holder member (`holder.attrs[key] = v`), or through a SETTER for the written key
-  whose body can add the attribute (`attrs.title = 'updated'` is safe only when no
+  holder member (`holder.attrs[key] = v`), through a REST parameter at its real
+  argument position (`function decorate(...items) { items[1][key] = v }` called as
+  `decorate({}, attrs)` writes into the second argument), or through a SETTER for
+  the written key whose body can add the attribute — every spelling of the write
+  runs the setter (`attrs.title = v`, `attrs['title'] = v` and
+  `Reflect.set(attrs, 'title', v)` are the same operation), the setter may be
+  declared on the object or installed by a keyed mutator with either descriptor
+  spelling (`set: function (v) { … }` or the shorthand method `set(v) { … }`), and
+  its body may add the attribute directly or through a local helper it calls with
+  `this` (`writeMarker(this)`), so `attrs.title = 'updated'` is safe only when no
   `title` setter can write `data-testid`) — refused with `RAW_ATTRIBUTE` naming the
-  write (`fixtures/spread-write-forms`; the safe shapes in `fixtures/spread-safe-writes`), a local
+  write (`fixtures/spread-write-forms`, `fixtures/spread-setter-rest-forms`; the
+  safe shapes in `fixtures/spread-safe-writes`), a local
   `let`/`var` spread object (its initialiser is not what the element renders), a
   member of any kind whose name is computed — `{ get [key]() {} }` ships the
   attribute exactly like a written key — the attribute written in the HTML entry
@@ -377,10 +392,41 @@ export default defineConfig({
   in `generateBundle` with `order: 'post'` — after vite:build-html applied every
   `transformIndexHtml` hook, so an `order: 'post'` injection cannot add the
   attribute, and `build.write: false` is covered too because nothing needs to
-  reach the disk (the on-disk file in `writeBundle` stays as a backstop). Each
-  HTML input's module scripts resolve relative to that page (`admin/index.html`
-  with `src="./main.tsx"` loads `admin/main.tsx`; root-relative `/…` against the
-  Vite root; `data-src` is not a `src` and its file never enters the graph), the
+  reach the disk. A plugin whose own `generateBundle` runs AFTER ours
+  (`enforce: 'post'` + `order: 'post'`) and rewrites `bundle['index.html'].source`
+  is still refused where all hooks share one mutable bundle object (rollup, Vite
+  5.4.21): `closeBundle` — the last hook, running also with `build.write: false` —
+  re-scans that shared object and fails on the change. `writeBundle` then scans
+  every emitted file ON DISK (HTML with coordinates, every other text artifact
+  for the attribute name and for retained IDs), which is the final word on both
+  engines. The API boundary: on rolldown-vite (Vite 8) each `generateBundle` hook
+  gets its own bundle copy and no hook after the last one holds the final bundle,
+  so with `build.write: false` such a mutation reaches the RETURNED `output` but
+  is invisible to earlier plugins — a programmatic consumer verifies the returned
+  output itself:
+
+  ```ts
+  const out = await build({ build: { write: false } });
+  const outputs = Array.isArray(out) ? out : [out];
+  for (const o of outputs) {
+    const entries = Array.isArray(o.output) ? o.output.map((c) => [c.fileName ?? '?', c]) : Object.entries(o.output);
+    for (const [name, chunk] of entries) {
+      const text = typeof chunk.source === 'string' ? chunk.source : typeof chunk.code === 'string' ? chunk.code : '';
+      if (/\.html?$/i.test(String(name)) && /data-testid\s*=/i.test(text)) throw new Error(`test attribute reached ${name}`);
+    }
+  }
+  ```
+
+  Each HTML input's module scripts resolve relative to that page
+  (`admin/index.html` with `src="./main.tsx"` loads `admin/main.tsx`;
+  root-relative `/…` against the Vite root). The entry scan reads the file as
+  HTML: a `<script>` inside an HTML comment never loads, and the tag's
+  attributes are parsed as name/value pairs, so text inside a quoted value
+  (`data-note='src="/src/unused.tsx"'`) is a value, not a `src`, and `data-src`
+  is not a `src` — its file never enters the graph. A query or hash on the `src`
+  (`/extra/main.tsx?v=1`) is not part of the file path: the module Vite bundles
+  there (even outside `tsconfig.include`) is analyzed, so it never shows up as
+  `UNANALYZED_MODULE`. The
   attribute name reaching a chunk through a
   spread the analysis could not read (`RETAINED_ATTRIBUTE`), stamp with
   mismatched attribute or with the attribute name
