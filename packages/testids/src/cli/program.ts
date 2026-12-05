@@ -113,7 +113,11 @@ export async function run(options: RunOptions): Promise<void> {
       const seenRecords = new Set<string>();
       for (const { program, files } of programs) {
         for (const record of discover(ts, program, project.root, files, sortedEntries, out, attribute)) {
-          const key = `${record.location}|${record.element}|${record.status}|${record.path?.join('.') ?? ''}|${record.key ?? ''}|${record.reason ?? ''}`;
+          // The candidate VALUE is part of the identity: one element can carry
+          // several candidates (`data-testid="first" {...testIdProps(sid('second'))}`),
+          // and only a byte-identical record from a shared file analyzed in two
+          // subprojects deduplicates.
+          const key = `${record.location}|${record.element}|${record.status}|${record.path?.join('.') ?? ''}|${record.key ?? ''}|${record.candidate?.type ?? ''}|${record.candidate?.value ?? ''}|${record.reason ?? ''}`;
           if (seenRecords.has(key)) continue;
           seenRecords.add(key);
           records.push(record);
