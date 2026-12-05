@@ -38,7 +38,7 @@ import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
 import { pathKey } from './paths';
 import { testIdPathToValue } from '../builder';
-import { createMutationTracker, KEYED_MUTATOR_CALLS, makePurityProver, MUTATOR_CALLS, readSymbol, returnedExpressions } from './purity';
+import { createMutationTracker, KEYED_MUTATOR_CALLS, makePurityProver, MUTATOR_CALLS, readSymbol, returnedExpressions, type MutationFilter } from './purity';
 import { makeCanonical } from './symbols';
 
 /** Options for {@link testIdsPlugin}. */
@@ -95,6 +95,7 @@ export interface TestIdsVitePlugin {
     handler(this: HookContext, options: unknown, bundle: Record<string, unknown>): void;
   };
   writeBundle(this: HookContext, options: { dir?: string }, bundle: Record<string, unknown>): void;
+  closeBundle(this: HookContext): void;
 }
 
 const ATTRIBUTE_RE = /^data-[a-z][a-z0-9_-]*$/;
@@ -385,6 +386,13 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   let resolvedConfig: ViteConfigLike | undefined;
   let analyzedFiles = new Set<string>();
   let analyzedText = new Map<string, string>();
+  /**
+   * The bundle object our `generateBundle` saw. Every plugin's `generateBundle`
+   * hook — ours and a later `order: 'post'` one — receives the SAME mutable
+   * object, so `closeBundle` (which always runs, also with `build.write:
+   * false`) re-scans the final in-memory state and a late edit cannot slip past.
+   */
+  let lastBundle: Record<string, unknown> | undefined;
   /** Test IDs the analysis planned to remove: value/prefix -> declaration site. */
   let scanTokens = new Map<string, { kind: 'exact' | 'prefix'; at: string }>();
   /**
@@ -407,19 +415,31 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * src=...>` with the tag and attribute names in any case and the value quoted
    * or not (`<SCRIPT SRC=/src/main.tsx>` is legal HTML). External URLs are
    * skipped; absolute paths resolve against the Vite root.
+   *
+   * The scan reads HTML as HTML: a comment is not markup (a commented-out
+   * `<script>` never loads), and the tag's attributes are parsed as name/value
+   * pairs, so text inside a quoted value — `data-note='src="/src/unused.tsx"'`
+   * — is a value, not a `src` attribute, and `data-src` names a file no page
+   * bundles.
    */
   const htmlScriptSrcs = (text: string): string[] => {
     const srcs: string[] = [];
-    for (const tag of text.matchAll(/<script\b[^>]*>/gi)) {
-      const attrs = tag[0];
-      // The attribute NAME must be exactly `src`/`type`: a lookbehind rejects
-      // `data-src` and friends, whose value names a file no page bundles.
-      const src = /(?<![\w-])src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
-      if (!src) continue;
-      const value = src[1] ?? src[2] ?? src[3] ?? '';
+    // Comment ranges: a `<script>` inside `<!-- … -->` is commented out.
+    const comments = [...text.matchAll(/<!--[\s\S]*?-->/g)].map((m) => [m.index, m.index + m[0].length] as const);
+    const inComment = (index: number): boolean => comments.some(([start, end]) => index >= start && index < end);
+    // A quoted attribute value may contain `>`, so the tag body is matched with
+    // the quoted spans consumed.
+    for (const tag of text.matchAll(/<script\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi)) {
+      if (inComment(tag.index)) continue;
+      const attrs = new Map<string, string>();
+      const inner = tag[0].replace(/^<script\b/i, '');
+      for (const match of inner.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
+        const name = match[1].toLowerCase();
+        if (!attrs.has(name)) attrs.set(name, match[2] ?? match[3] ?? match[4] ?? '');
+      }
+      const value = attrs.get('src') ?? '';
       if (!value || /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(value)) continue;
-      const type = /(?<![\w-])type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
-      const typeValue = (type?.[1] ?? type?.[2] ?? type?.[3] ?? '').toLowerCase();
+      const typeValue = (attrs.get('type') ?? '').toLowerCase();
       // Only module scripts are bundled; a classic `text/javascript` script is
       // not part of the module graph.
       if (typeValue && typeValue !== 'module') continue;
@@ -444,7 +464,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (/\.html?$/i.test(input)) {
         const htmlPath = pathKey(viteRoot, input);
         if (!existsSync(htmlPath)) continue;
-        for (const src of htmlScriptSrcs(readFileSync(htmlPath, 'utf8'))) {
+        for (const rawSrc of htmlScriptSrcs(readFileSync(htmlPath, 'utf8'))) {
+          // A query or hash on the script URL (`/extra/main.tsx?v=1`) is not
+          // part of the file path: Vite bundles the file itself, so the walk
+          // starts at the file, exactly where buildEnd compares module ids.
+          const src = rawSrc.replace(/[?#].*$/, '');
+          if (!src) continue;
           // A relative `src` resolves against the page's own URL (admin/index.html
           // with src="./main.tsx" loads admin/main.tsx); a root-relative `/…`
           // resolves against the Vite root.
@@ -1837,6 +1862,22 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       a.length <= b.length && a.every((value, index) => value === b[index]);
 
     /**
+     * The `set` bodies a property descriptor installs, in both spellings:
+     * `set: function (v) { … }` (a property assignment) and the shorthand method
+     * `set(v) { … }` (a method declaration named `set`).
+     */
+    const descriptorSetterBodies = (descriptor: import('typescript').Node): import('typescript').Node[] => {
+      const bodies: import('typescript').Node[] = [];
+      if (!ts.isObjectLiteralExpression(descriptor)) return bodies;
+      for (const property of descriptor.properties) {
+        if (!property.name || staticKeyName(property.name) !== 'set') continue;
+        if (ts.isPropertyAssignment(property)) bodies.push(unwrapped(ts, property.initializer));
+        else if (ts.isMethodDeclaration(property)) bodies.push(property);
+      }
+      return bodies;
+    };
+
+    /**
      * Setter bodies installed by a keyed mutator (`Object.defineProperty(o, key,
      * { set(v) { … } })`), indexed per file, root symbol and key — so a write to
      * a statically named key can be checked for the setter it runs.
@@ -1858,15 +1899,14 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           const root = rootIdentifier(node.arguments[0]);
           const rootSymbol = root ? canonical(checker.getSymbolAtLocation(root)) : undefined;
           const descriptor = unwrapped(ts, node.arguments[2]);
-          if (key !== undefined && rootSymbol && ts.isObjectLiteralExpression(descriptor)) {
-            for (const property of descriptor.properties) {
-              if (ts.isPropertyAssignment(property) && staticKeyName(property.name) === 'set') {
-                let byKey = byRoot.get(rootSymbol);
-                if (!byKey) byRoot.set(rootSymbol, (byKey = new Map()));
-                const list = byKey.get(key) ?? [];
-                list.push(property.initializer);
-                byKey.set(key, list);
-              }
+          if (key !== undefined && rootSymbol) {
+            const setters = descriptorSetterBodies(descriptor);
+            if (setters.length) {
+              let byKey = byRoot.get(rootSymbol);
+              if (!byKey) byRoot.set(rootSymbol, (byKey = new Map()));
+              const list = byKey.get(key) ?? [];
+              list.push(...setters);
+              byKey.set(key, list);
             }
           }
         }
@@ -1886,12 +1926,59 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     };
 
     /**
+     * The filter for the helpers a setter body calls with `this`: inside the
+     * helper, a plain write to a statically named, non-policed key cannot add
+     * the attribute; a mutator call or a computed/policed write can — exactly
+     * what the direct walk below checks in the setter's own body.
+     */
+    const setterHelperFilter: MutationFilter = {
+      keyIsSafe: (key, write) => !ts.isCallExpression(write) && key !== undefined && !isPolicedName(key),
+    };
+
+    /**
      * Whether a setter body can add the policed attribute: any member write
      * whose key is the attribute or cannot be read statically (`this[key] = v`),
-     * or any mutator call (`Object.defineProperty(this, 'data-testid', …)`).
+     * any mutator call (`Object.defineProperty(this, 'data-testid', …)`), or a
+     * call to a local helper that receives `this` and does either inside its own
+     * body (`writeMarker(this)` runs `Object.defineProperty(target, key, …)`).
      */
     const setterBodyAddsAttribute = (body: import('typescript').Node): boolean => {
       let found = false;
+      // Aliases of `this` inside the body: `const self = this; writeMarker(self)`.
+      const thisAliases = new Set<import('typescript').Symbol>();
+      let aliasesChanged = true;
+      while (aliasesChanged) {
+        aliasesChanged = false;
+        const collectAliases = (node: import('typescript').Node): void => {
+          if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+            const init = unwrapped(ts, node.initializer);
+            let initIsThis = init.kind === ts.SyntaxKind.ThisKeyword;
+            if (!initIsThis && ts.isIdentifier(init)) {
+              const initSymbol = canonical(checker.getSymbolAtLocation(init));
+              initIsThis = initSymbol !== undefined && thisAliases.has(initSymbol);
+            }
+            if (initIsThis) {
+              const symbol = canonical(checker.getSymbolAtLocation(node.name));
+              if (symbol && !thisAliases.has(symbol)) {
+                thisAliases.add(symbol);
+                aliasesChanged = true;
+              }
+            }
+          }
+          ts.forEachChild(node, collectAliases);
+        };
+        collectAliases(body);
+      }
+      const isThisArg = (expression: import('typescript').Expression): boolean => {
+        const node = unwrapped(ts, expression);
+        if (node.kind === ts.SyntaxKind.ThisKeyword) return true;
+        if (ts.isIdentifier(node)) {
+          const symbol = canonical(checker.getSymbolAtLocation(node));
+          return symbol !== undefined && thisAliases.has(symbol);
+        }
+        return false;
+      };
+      const helperParams = mutationTracker.mutatingParamsOf(body.getSourceFile(), setterHelperFilter);
       const walk = (node: import('typescript').Node): void => {
         if (found) return;
         if (
@@ -1912,6 +1999,23 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           found = true;
           return;
         }
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+          // A local helper the setter passes `this` to runs on the object:
+          // `writeMarker(this)` can add the attribute inside the helper's body.
+          const callee = canonical(checker.getSymbolAtLocation(node.expression));
+          const entry = callee ? helperParams.get(callee) : undefined;
+          if (entry) {
+            for (const index of entry.indexes) {
+              const candidates = entry.rest.has(index)
+                ? node.arguments.map((_, argIndex) => argIndex).filter((argIndex) => argIndex >= index)
+                : [index];
+              if (candidates.some((argIndex) => node.arguments[argIndex] && isThisArg(node.arguments[argIndex]))) {
+                found = true;
+                return;
+              }
+            }
+          }
+        }
         ts.forEachChild(node, walk);
       };
       walk(body);
@@ -1920,10 +2024,13 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
 
     /**
      * The actual effect of writing `key` through `write`: a setter for that key
-     * (declared on the object, or installed by a keyed mutator elsewhere on the
-     * same root) runs, and its body may write the policed attribute even though
-     * `key` itself is an ordinary name. `attrs.title = 'updated'` is safe only
-     * when no such setter can add `data-testid`.
+     * runs — declared on the object, or installed by a keyed mutator elsewhere
+     * on the same root — and its body may write the policed attribute even
+     * though `key` itself is an ordinary name. Every spelling of the write runs
+     * the setter: `attrs.title = v`, `attrs['title'] = v` and
+     * `Reflect.set(attrs, 'title', v)` are the same operation.
+     * `attrs.title = 'updated'` is safe only when no such setter can add
+     * `data-testid`.
      */
     const writeRunsAttributeSetter = (write: import('typescript').Node, key: string): boolean => {
       const bodies: import('typescript').Node[] = [];
@@ -1931,42 +2038,53 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         const body = (fn as unknown as { body?: import('typescript').Node }).body;
         if (ts.isFunctionLike(fn) && body) bodies.push(body);
       };
-      if (ts.isCallExpression(write) && write.arguments.length >= 3) {
-        // The write is a keyed mutator: its own descriptor may install the setter.
-        const descriptor = unwrapped(ts, write.arguments[2]);
-        if (ts.isObjectLiteralExpression(descriptor)) {
-          for (const property of descriptor.properties) {
-            if (ts.isPropertyAssignment(property) && staticKeyName(property.name) === 'set') {
-              addBody(unwrapped(ts, property.initializer));
-            }
-          }
-        }
-      } else if (ts.isPropertyAccessExpression(write)) {
-        // A member write: the tracker hands over the assignment's left side.
-        // The property may be a setter declared on the object…
-        const property = checker.getSymbolAtLocation(write.name);
+      // The setters that can run for a write of `writeKey` on `rootExpr`.
+      const collectRootSetters = (rootExpr: import('typescript').Expression, writeKey: string): void => {
+        // …declared on the object's type, wherever the accessor sits (the
+        // property symbol of `attrs.title` and of `attrs['title']` alike)…
+        const property = checker.getPropertyOfType(checker.getTypeAtLocation(rootExpr), writeKey);
         for (const declaration of property?.declarations ?? []) {
           if (ts.isSetAccessorDeclaration(declaration)) addBody(declaration);
         }
-        const root = rootIdentifier(write.expression);
+        const root = rootIdentifier(rootExpr);
         const rootSymbol = root ? canonical(checker.getSymbolAtLocation(root)) : undefined;
         if (rootSymbol) {
-          // …or installed by a keyed mutator on the same root elsewhere in the file…
-          const byRoot = collectDefinePropertySetters(write.getSourceFile());
-          for (const fn of byRoot.get(rootSymbol)?.get(key) ?? []) addBody(fn);
+          // …installed by a keyed mutator on the same root elsewhere in the file…
+          const byRoot = collectDefinePropertySetters(rootExpr.getSourceFile());
+          for (const fn of byRoot.get(rootSymbol)?.get(writeKey) ?? []) addBody(fn);
           // …or declared in the root's object literal when an annotation hides
           // the accessor from the property symbol (`Record<string, string>`).
           const declared = rootSymbol.valueDeclaration;
           const initializer = declared && ts.isVariableDeclaration(declared) && declared.initializer ? unwrapped(ts, declared.initializer) : undefined;
           if (initializer && ts.isObjectLiteralExpression(initializer)) {
             for (const member of initializer.properties) {
-              if (ts.isSetAccessorDeclaration(member) && staticKeyName(member.name) === key) addBody(member);
+              if (ts.isSetAccessorDeclaration(member) && staticKeyName(member.name) === writeKey) addBody(member);
             }
           }
         }
+      };
+      if (ts.isCallExpression(write)) {
+        if (write.expression.getText() === 'Reflect.set' && write.arguments.length >= 3) {
+          // `Reflect.set(o, key, v)` runs the setter for `key` on `o`; its third
+          // argument is the value, not a descriptor.
+          collectRootSetters(write.arguments[0], staticAccessKey(write.arguments[1]) ?? key);
+        } else if (write.arguments.length >= 3) {
+          // A keyed mutator installing a descriptor: its own `set` may add the attribute.
+          for (const setter of descriptorSetterBodies(unwrapped(ts, write.arguments[2]))) addBody(setter);
+        }
+      } else if (ts.isPropertyAccessExpression(write) || ts.isElementAccessExpression(write)) {
+        // A member write: the tracker hands over the assignment's left side.
+        if (ts.isPropertyAccessExpression(write)) {
+          const property = checker.getSymbolAtLocation(write.name);
+          for (const declaration of property?.declarations ?? []) {
+            if (ts.isSetAccessorDeclaration(declaration)) addBody(declaration);
+          }
+        }
+        collectRootSetters(write.expression, key);
       }
       return bodies.some((body) => setterBodyAddsAttribute(body));
     };
+
 
     const writtenSpread = (expression: import('typescript').Expression): import('typescript').Node | undefined => {
       // The member chains of the spread value per root: `{...box.attrs}` records
@@ -2844,6 +2962,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     generateBundle: {
       order: 'post' as const,
       handler(_options: unknown, bundle: Record<string, unknown>) {
+        lastBundle = bundle;
         // Never leak removed source text or identifier names through source maps.
         for (const item of Object.values(bundle)) {
           const chunk = item as { map?: MapLike | null };
@@ -2888,6 +3007,26 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (htmlHits.length) {
         this.error(`[playwright-elements/testids] strict build failed:\n${htmlHits.join('\n')}`);
       }
+      // The emitted files on disk are the contract. On engines where a later
+      // `generateBundle` hook mutates its own bundle copy (rolldown-vite), the
+      // in-memory scans above cannot see the change, but the written file
+      // carries it — so every emitted text artifact is scanned here too.
+      if (strict && verifyArtifacts) {
+        const diskBundle: Record<string, unknown> = {};
+        for (const item of Object.values(bundle)) {
+          const chunk = item as { fileName?: string };
+          // HTML has its own coordinate-reporting scan above; maps are handled below.
+          if (!chunk.fileName || /\.map$/i.test(chunk.fileName) || /\.html?$/i.test(chunk.fileName)) continue;
+          const written = join(dir, chunk.fileName);
+          if (!existsSync(written)) continue;
+          const text = readFileSync(written, 'utf8');
+          diskBundle[chunk.fileName] = { code: text, source: text };
+        }
+        const diskHits = [...retainedAttribute(diskBundle), ...retainedIds(diskBundle)];
+        if (diskHits.length) {
+          this.error(`[playwright-elements/testids] strict build failed:\n${diskHits.join('\n')}`);
+        }
+      }
       for (const item of Object.values(bundle)) {
         const chunk = item as { fileName?: string; map?: unknown };
         if (!chunk.fileName) continue;
@@ -2910,6 +3049,27 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         } catch {
           // not a JSON map — leave it
         }
+      }
+    },
+    /**
+     * Final in-memory verification. Every `generateBundle` hook runs before
+     * `closeBundle`, and they all share one mutable bundle object, so a plugin
+     * with `enforce: 'post'` whose `generateBundle: { order: 'post' }` rewrites
+     * `bundle['index.html'].source` after our own scan is still caught here —
+     * also when `build.write: false` never touches the disk. `closeBundle` is
+     * the last hook with the bundle in hand, so this is the end of the API
+     * guarantee: a plugin that writes files directly in `writeBundle`, bypassing
+     * the bundle object, is outside it.
+     */
+    closeBundle() {
+      if (!strict || !verifyArtifacts || !lastBundle) return;
+      const hits = [...retainedAttribute(lastBundle), ...retainedIds(lastBundle)];
+      if (hits.length) {
+        this.error(
+          `[playwright-elements/testids] strict build failed:\n${hits.join('\n')}\n  ` +
+            'A test attribute or ID reached the final bundle after the last generateBundle hook. ' +
+            'Do not rewrite bundle assets in a post generateBundle; emit them earlier or set `verify: \'off\'` with a justification.',
+        );
       }
     },
   };
