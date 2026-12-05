@@ -29,13 +29,14 @@
 
 import { Buffer } from 'node:buffer';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import process from 'node:process';
 import { makeHelperResolver, unwrapped } from '../cli/resolve';
 import { GENERATOR_HEADER } from '../cli/model';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
+import { pathKey } from './paths';
 import { testIdPathToValue } from '../builder';
 import { createMutationTracker, KEYED_MUTATOR_CALLS, makePurityProver, MUTATOR_CALLS, readSymbol, returnedExpressions } from './purity';
 import { makeCanonical } from './symbols';
@@ -441,16 +442,16 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     const entries: string[] = [];
     for (const input of inputs) {
       if (/\.html?$/i.test(input)) {
-        const htmlPath = resolve(viteRoot, input);
+        const htmlPath = pathKey(viteRoot, input);
         if (!existsSync(htmlPath)) continue;
         for (const src of htmlScriptSrcs(readFileSync(htmlPath, 'utf8'))) {
           // A relative `src` resolves against the page's own URL (admin/index.html
           // with src="./main.tsx" loads admin/main.tsx); a root-relative `/…`
           // resolves against the Vite root.
-          entries.push(src.startsWith('/') ? resolve(viteRoot, src.replace(/^\//, '')) : resolve(dirname(htmlPath), src));
+          entries.push(src.startsWith('/') ? pathKey(viteRoot, src.replace(/^\//, '')) : pathKey(dirname(htmlPath), src));
         }
       } else {
-        entries.push(resolve(viteRoot, input));
+        entries.push(pathKey(viteRoot, input));
       }
     }
     return entries;
@@ -474,7 +475,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     const queue = [...entries];
     const limit = 5000;
     while (queue.length && seen.size < limit) {
-      const file = resolve(queue.shift() as string);
+      const file = pathKey(queue.shift() as string);
       if (seen.has(file) || !SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
       if (!existsSync(file)) continue;
       seen.add(file);
@@ -537,7 +538,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     }
 
     const entries = collectEntries(resolvedConfig, viteRoot);
-    const entryFiles = new Set(entries.map((entry) => resolve(entry)));
+    const entryFiles = new Set(entries.map((entry) => pathKey(entry)));
     let files = collectClosure(ts, entries, compilerOptions, viteRoot);
     if (files.length === 0) {
       // No entry found: fall back to the project's own sources, never to test
@@ -546,7 +547,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         ? configFiles
         : ts.sys.readDirectory(viteRoot, ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'], ['node_modules', 'dist', 'build', 'coverage'], ['**/*']);
       files = candidates
-        .map((file) => resolve(file))
+        .map((file) => pathKey(file))
         .filter((file) => SOURCE_RE.test(file) && !/\.d\.[cm]?ts$/.test(file) && !file.includes('node_modules') && !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file));
     }
 
@@ -1099,7 +1100,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     ): { node: import('typescript').Node; file: string; source: import('typescript').SourceFile }[] => {
       const refs: { node: import('typescript').Node; file: string; source: import('typescript').SourceFile }[] = [];
       for (const source of program.getSourceFiles()) {
-        const file = resolve(source.fileName);
+        const file = pathKey(source.fileName);
         if (!fileSet.has(file) || source.isDeclarationFile) continue;
         const visit = (node: import('typescript').Node): void => {
           if (ts.isIdentifier(node)) {
@@ -1135,8 +1136,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     ): 'stamp' | 'import' | 'export' | 'type' | 'removed' | 'runtime' => {
       if (ref.node === declarationName) return 'removed';
       const pos = ref.node.getStart(ref.source);
-      if (inRanges(consumedByFile.get(resolve(ref.source.fileName)) ?? [], pos)) return 'stamp';
-      if (inRanges(removedDeclRangesByFile.get(resolve(ref.source.fileName)) ?? [], pos)) return 'removed';
+      if (inRanges(consumedByFile.get(pathKey(ref.source.fileName)) ?? [], pos)) return 'stamp';
+      if (inRanges(removedDeclRangesByFile.get(pathKey(ref.source.fileName)) ?? [], pos)) return 'removed';
       const parent = ref.node.parent;
       if (ts.isImportSpecifier(parent) && (parent.name === ref.node || parent.propertyName === ref.node)) return 'import';
       if (ts.isNamespaceImport(parent) && parent.name === ref.node) return 'import';
@@ -2067,7 +2068,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
      * an empty package.
      */
     const isEntryExport = (file: string, declaration: import('typescript').VariableDeclaration): boolean =>
-      entryFiles.has(resolve(file)) && isExportedDeclaration(declaration);
+      entryFiles.has(pathKey(file)) && isExportedDeclaration(declaration);
 
     /**
      * What the package publishes, re-export chains followed.
@@ -2521,7 +2522,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           // A re-export of a removed declaration names something that no longer
           // exists, so it has to go with it - whether it is local or from a module.
           const removed: import('typescript').ExportSpecifier[] = [];
-          const publishesHere = entryFiles.has(resolve(file));
+          const publishesHere = entryFiles.has(pathKey(file));
           for (const spec of clause.elements) {
             const sym = checker.getSymbolAtLocation(spec.name);
             if (!sym) continue;
@@ -2793,7 +2794,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
      * plan handed Vite the old text; the on-disk content decides instead.
      */
     async transform(_code, id) {
-      const file = resolve(id.split('?')[0]);
+      const file = pathKey(id.split('?')[0]);
       if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file)) return null;
       if (file.includes('node_modules')) return null;
       if (existsSync(file) && analyzedText.get(file) !== readFileSync(file, 'utf8')) {
@@ -2812,7 +2813,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (!strict || typeof this.getModuleIds !== 'function') return;
       const orphans = new Set<string>();
       for (const id of this.getModuleIds()) {
-        const file = resolve(id.split('?')[0]);
+        const file = pathKey(id.split('?')[0]);
         if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
         // Only the application's own modules are this plugin's responsibility: a
         // dependency resolved outside the Vite root (a workspace link, a hoisted
