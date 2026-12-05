@@ -165,6 +165,17 @@ export interface MutationTracker {
     declaration: Node,
     filter?: MutationFilter,
   ) => Node | undefined;
+  /**
+   * The parameter positions each local function of `file` writes into, with
+   * whether the parameter is a rest parameter. A rest parameter (`...items`)
+   * collects every argument from its position on, so a write into `items[1]`
+   * can hit the argument passed at index `position + 1` — the element index
+   * selects the argument, not a member of the array.
+   */
+  readonly mutatingParamsOf: (
+    file: import('typescript').SourceFile,
+    filter?: MutationFilter,
+  ) => ReadonlyMap<Symbol, { readonly indexes: ReadonlySet<number>; readonly rest: ReadonlySet<number> }>;
 }
 
 /** Mutators whose second argument is the property key being written. */
@@ -178,7 +189,10 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
   // callers with different filters must not share a verdict.
   const mutatedByFilter = new Map<MutationFilter | undefined, Map<Symbol, Node | undefined>>();
   const aliasSets = new Map<Symbol, Set<Symbol>>();
-  const mutatingParamsByFilter = new Map<MutationFilter | undefined, Map<import('typescript').SourceFile, Map<Symbol, Set<number>>>>();
+  const mutatingParamsByFilter = new Map<
+    MutationFilter | undefined,
+    Map<import('typescript').SourceFile, Map<Symbol, { indexes: Set<number>; rest: Set<number> }>>
+  >();
 
   const mutatedCache = (filter: MutationFilter | undefined): Map<Symbol, Node | undefined> => {
     let cache = mutatedByFilter.get(filter);
@@ -458,7 +472,7 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
   const mutatingParams = (
     file: import('typescript').SourceFile,
     filter: MutationFilter | undefined,
-  ): Map<Symbol, Set<number>> => {
+  ): Map<Symbol, { indexes: Set<number>; rest: Set<number> }> => {
     let byFile = mutatingParamsByFilter.get(filter);
     if (!byFile) mutatingParamsByFilter.set(filter, (byFile = new Map()));
     const cached = byFile.get(file);
@@ -482,9 +496,9 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
       ts.forEachChild(node, collect);
     };
     collect(file);
-    const mutated = new Map<Symbol, Set<number>>();
+    const mutated = new Map<Symbol, { indexes: Set<number>; rest: Set<number> }>();
     for (const [fn, info] of functions) {
-      const indexes = new Set<number>();
+      const entry = { indexes: new Set<number>(), rest: new Set<number>() };
       // The index is the PARAMETER position, not a flattened binding index:
       // `function decorate({ x, y }, dst)` destructures two bindings out of
       // parameter 0, but the write into `dst` is argument position 1.
@@ -494,9 +508,25 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
         for (const symbol of group.symbols) {
           for (const alias of aliasesOf(symbol, group.decl)) targets.add(alias);
         }
-        if (info.body && writeInto(targets, info.body, filter)) indexes.add(index);
+        // A rest parameter (`...items`) collects the call's arguments from its
+        // position on: `items[1][key] = v` writes into the argument passed at
+        // index 1, so the element index selects the argument, not a member of
+        // the array — the filter sees the write's chain without it.
+        const isRest = group.decl.dotDotDotToken !== undefined;
+        const baseFilter = filter;
+        const groupFilter =
+          isRest && baseFilter
+            ? {
+                keyIsSafe: (key: string | undefined, write: Node, chain: readonly (string | undefined)[]) =>
+                  baseFilter.keyIsSafe!(key, write, chain.length > 1 ? chain.slice(1) : chain),
+              }
+            : filter;
+        if (info.body && writeInto(targets, info.body, groupFilter)) {
+          entry.indexes.add(index);
+          if (isRest) entry.rest.add(index);
+        }
       });
-      if (indexes.size) mutated.set(fn, indexes);
+      if (entry.indexes.size) mutated.set(fn, entry);
     }
     // Pass-through: F hands its parameter to G at an index G mutates.
     let changed = true;
@@ -504,17 +534,18 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
       changed = false;
       for (const [fn, info] of functions) {
         if (!info.body) continue;
-        const indexes = mutated.get(fn) ?? new Set<number>();
+        const entry = mutated.get(fn) ?? { indexes: new Set<number>(), rest: new Set<number>() };
         const passThrough = (node: Node): void => {
           if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
             const callee = canonical(checker.getSymbolAtLocation(node.expression));
             const calleeMutated = callee ? mutated.get(callee) : undefined;
             if (calleeMutated) {
               info.groups.forEach((group, index) => {
-                for (const mutatedIndex of calleeMutated) {
+                for (const mutatedIndex of calleeMutated.indexes) {
                   const arg = node.arguments[mutatedIndex];
-                  if (arg && group.symbols.some((param) => symbolOf(arg) === param) && !indexes.has(index)) {
-                    indexes.add(index);
+                  if (arg && group.symbols.some((param) => symbolOf(arg) === param) && !entry.indexes.has(index)) {
+                    entry.indexes.add(index);
+                    if (group.decl.dotDotDotToken) entry.rest.add(index);
                     changed = true;
                   }
                 }
@@ -524,7 +555,7 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
           ts.forEachChild(node, passThrough);
         };
         passThrough(info.body);
-        if (indexes.size) mutated.set(fn, indexes);
+        if (entry.indexes.size) mutated.set(fn, entry);
       }
     }
     byFile.set(file, mutated);
@@ -577,29 +608,36 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
         // A local function the object is passed to, at an index it writes into:
         // `install(row)` runs `Object.defineProperty(o, …)` on row's object.
         // A destructured parameter is fed by an object literal (`install({ box })`),
-        // so the argument's properties are checked for the target too.
+        // so the argument's properties are checked for the target too. A rest
+        // parameter collects every argument from its position on, so a write
+        // into `items[1]` can hit any argument passed from there.
         const callee = canonical(checker.getSymbolAtLocation(node.expression));
-        const indexes = callee ? functions.get(callee) : undefined;
-        if (indexes) {
-          for (const index of indexes) {
-            const arg = node.arguments[index];
-            if (!arg) continue;
-            if (rootsAt(arg)) {
-              found = node;
-              return;
-            }
-            const argNode = unwrapped(arg);
-            if (ts.isObjectLiteralExpression(argNode)) {
-              const carries = argNode.properties.some((property) => {
-                if (ts.isShorthandPropertyAssignment(property)) {
-                  const valueSymbol = checker.getShorthandAssignmentValueSymbol(property);
-                  return valueSymbol !== undefined && aliases.has(canonical(valueSymbol) ?? valueSymbol);
-                }
-                return ts.isPropertyAssignment(property) && rootsAt(property.initializer);
-              });
-              if (carries) {
+        const entry = callee ? functions.get(callee) : undefined;
+        if (entry) {
+          for (const index of entry.indexes) {
+            const candidates = entry.rest.has(index)
+              ? node.arguments.map((_, argIndex) => argIndex).filter((argIndex) => argIndex >= index)
+              : [index];
+            for (const argIndex of candidates) {
+              const arg = node.arguments[argIndex];
+              if (!arg) continue;
+              if (rootsAt(arg)) {
                 found = node;
                 return;
+              }
+              const argNode = unwrapped(arg);
+              if (ts.isObjectLiteralExpression(argNode)) {
+                const carries = argNode.properties.some((property) => {
+                  if (ts.isShorthandPropertyAssignment(property)) {
+                    const valueSymbol = checker.getShorthandAssignmentValueSymbol(property);
+                    return valueSymbol !== undefined && aliases.has(canonical(valueSymbol) ?? valueSymbol);
+                  }
+                  return ts.isPropertyAssignment(property) && rootsAt(property.initializer);
+                });
+                if (carries) {
+                  found = node;
+                  return;
+                }
               }
             }
           }
@@ -639,7 +677,10 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
     return found;
   };
 
-  return { mutationOf };
+  return {
+    mutationOf,
+    mutatingParamsOf: (file, filter) => mutatingParams(file, filter),
+  };
 };
 
 export const makePurityProver = (context: PurityContext) => {
@@ -757,13 +798,63 @@ export const makePurityProver = (context: PurityContext) => {
    * plain readonly field. Closures defined in the constructor run later, not
    * at construction, so they are not descended into.
    */
+  /**
+   * A helper the constructor passes `this` to counts only when it runs a
+   * mutator on the parameter (`install(this)` with `Object.defineProperty(o,
+   * 'id', …)` installs an accessor exactly like the inline form); a plain field
+   * write (`o.key = …`) changes no read semantics, which is why the direct
+   * check below ignores `this.key = …` too.
+   */
+  const constructorParamFilter: MutationFilter = {
+    keyIsSafe: (_key, write) => !ts.isCallExpression(write),
+  };
+
   const constructorEffectful = (cls: import('typescript').ClassDeclaration): boolean => {
     for (const member of cls.members) {
       if (!ts.isConstructorDeclaration(member) || !member.body) continue;
+      const body = member.body;
+      // Aliases of `this` inside the constructor: `const instance = this` makes
+      // a write through `instance` a write on the constructed object.
+      const thisAliases = new Set<Symbol>();
+      let aliasesChanged = true;
+      while (aliasesChanged) {
+        aliasesChanged = false;
+        const collectAliases = (node: Node): void => {
+          if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+            const init = unwrapped(node.initializer);
+            let initIsThis = init.kind === ts.SyntaxKind.ThisKeyword;
+            if (!initIsThis && ts.isIdentifier(init)) {
+              const initSymbol = canonical(checker.getSymbolAtLocation(init));
+              initIsThis = initSymbol !== undefined && thisAliases.has(initSymbol);
+            }
+            if (initIsThis) {
+              const symbol = canonical(checker.getSymbolAtLocation(node.name));
+              if (symbol && !thisAliases.has(symbol)) {
+                thisAliases.add(symbol);
+                aliasesChanged = true;
+              }
+            }
+          }
+          ts.forEachChild(node, collectAliases);
+        };
+        collectAliases(body);
+      }
+      const isThis = (expression: Expression): boolean => {
+        const node = unwrapped(expression);
+        if (node.kind === ts.SyntaxKind.ThisKeyword) return true;
+        if (ts.isIdentifier(node)) {
+          const symbol = canonical(checker.getSymbolAtLocation(node));
+          return symbol !== undefined && thisAliases.has(symbol);
+        }
+        return false;
+      };
+      // A local function the constructor passes `this` to runs its body on the
+      // constructed object: `install(this)` is the inline mutator with extra steps.
+      const mutatingParams = mutationTracker.mutatingParamsOf(cls.getSourceFile(), constructorParamFilter);
       let effectful = false;
       const walk = (node: Node): void => {
         if (effectful) return;
-        if (node !== member.body && ts.isFunctionLike(node)) return;
+        if (node !== body && ts.isFunctionLike(node)) return;
         if (
           ts.isReturnStatement(node) &&
           node.expression &&
@@ -776,14 +867,29 @@ export const makePurityProver = (context: PurityContext) => {
           ts.isCallExpression(node) &&
           node.arguments.length &&
           MUTATOR_CALLS.has(node.expression.getText()) &&
-          unwrapped(node.arguments[0]).kind === ts.SyntaxKind.ThisKeyword
+          isThis(node.arguments[0])
         ) {
           effectful = true;
           return;
         }
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+          const callee = canonical(checker.getSymbolAtLocation(node.expression));
+          const entry = callee ? mutatingParams.get(callee) : undefined;
+          if (entry) {
+            for (const index of entry.indexes) {
+              const candidates = entry.rest.has(index)
+                ? node.arguments.map((_, argIndex) => argIndex).filter((argIndex) => argIndex >= index)
+                : [index];
+              if (candidates.some((argIndex) => node.arguments[argIndex] && isThis(node.arguments[argIndex]))) {
+                effectful = true;
+                return;
+              }
+            }
+          }
+        }
         ts.forEachChild(node, walk);
       };
-      walk(member.body);
+      walk(body);
       if (effectful) return true;
     }
     return false;
