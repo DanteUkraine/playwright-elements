@@ -381,8 +381,11 @@ fact (`Object.defineProperty(row, 'id', { get })`, `Object.assign`, `delete
 row.id`, a property write - a `const` keeps its binding, not its contents), when
 it reaches a child through props, and off an instance of a local class whose
 constructor returns anything but `this` or installs an accessor on it - directly
-(`Object.defineProperty(this, 'id', { get })`), through an alias of `this`, or
-through a local helper the constructor passes `this` to (`install(this)`) - while
+(`Object.defineProperty(this, 'id', { get })`), through an alias of `this`,
+through a helper the constructor passes `this` to (`install(this)`, local OR
+imported), or through a function the constructor actually invokes at
+construction (an IIFE or a called local arrow; a merely declared closure runs
+later) - while
 a plain `readonly` field still reads as data. A child is whatever its JSX tag resolves
 to, so `function View(…)` and `const View = (…) => …` share their call sites, and
 the value a prop carries is followed by name through an explicit attribute, a
@@ -458,11 +461,13 @@ Two consequences worth knowing before a release:
   element renders. A write into an object a spread reads after its declaration is
   refused too (`RAW_ATTRIBUTE` naming the write): through a local function's
   parameter at its real position, including a rest parameter (`decorate(...items)`
-  with `items[1][key] = v` hits the second argument of `decorate({}, attrs)`), and
+  with `items[1][key] = v` hits only the SECOND argument of
+  `decorate(attrs, other)` - the static element index selects the argument, while
+  a runtime index keeps every argument from the rest position on suspect), and
   through a setter for the written key whose body can add the attribute - every
   spelling of the write runs the setter (`attrs.title = v`, `attrs['title'] = v`,
   `Reflect.set(attrs, 'title', v)`), and the setter's effect may pass through a
-  local helper it calls with `this`. An object the build cannot read (a
+  helper it calls with `this` (local or imported). An object the build cannot read (a
   parameter, an import, a call into another module) stays legal here; the
   artifact scan is what covers it.
 - Attribute names and object keys are compared the way the DOM compares them, so
@@ -482,8 +487,9 @@ Two consequences worth knowing before a release:
   is caught even with `build.write: false`). A plugin whose own `generateBundle`
   runs after ours and rewrites `bundle['index.html'].source` is still caught by
   the `closeBundle` re-scan where all hooks share one bundle object (rollup, Vite
-  5.4.21), and `writeBundle` scans every emitted file on disk on both engines as
-  the backstop. Boundary: on rolldown-vite (Vite 8) with `build.write: false` a
+  5.4.21; with several rollup outputs EVERY output's bundle is re-scanned, not
+  only the last one), and `writeBundle` scans every emitted file on disk on both
+  engines as the backstop. Boundary: on rolldown-vite (Vite 8) with `build.write: false` a
   later `generateBundle` hook mutates its own bundle copy, which reaches the
   returned `output` but is invisible to earlier plugins - programmatic consumers
   scan the returned `output` for the attribute themselves (see `docs/test_ids.md`).
@@ -496,12 +502,16 @@ Two consequences worth knowing before a release:
   quoted or not) is covered, a page-relative `src="./main.tsx"` in
   `admin/index.html` resolves to `admin/main.tsx` while `/src/x.tsx` resolves
   against the Vite root, and a file no page imports is never analysed. The scan
-  reads the file as HTML: a `<script>` inside a comment never loads, attribute
+  reads the file as HTML: a `<script>` inside a comment never loads, the content
+  of the raw-text elements is text (a `<script src=...>` inside a `<textarea>` is
+  a sample, not an entry), attribute
   values are parsed as values (a `data-note` value that mentions `src=...` is not
   a `src`; `data-src` is not a `src` either), and a query on the `src`
-  (`/extra/main.tsx?v=1`) is not part of the file path, so a module Vite bundles
-  outside `tsconfig.include` is still analysed instead of failing as
-  `UNANALYZED_MODULE`.
+  (`/extra/main.tsx?v=1`) is not part of the file path. An inline module script
+  (`<script type="module">import "/extra/side.ts"</script>`) is bundled by Vite
+  as a module of the page, so its static imports join the graph too: a module
+  Vite bundles outside `tsconfig.include` is still analysed instead of failing
+  as `UNANALYZED_MODULE`.
 - One statement is decided once. Two declarators in one `const` can leave through
   different passes (a `defineTestId` declaration and a stamp-only key): either
   every declarator goes and the statement goes with them, or the survivors keep a

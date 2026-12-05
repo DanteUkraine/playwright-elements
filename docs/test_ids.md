@@ -266,7 +266,10 @@ const locationId = defineTestId('weather.locationName');
   child as a prop, and off an instance of a local class whose constructor
   returns anything but `this` or installs an accessor on it - directly
   (`Object.defineProperty(this, 'id', { get })`), through an alias of `this`, or
-  through a local helper the constructor passes `this` to (`install(this)`);
+  through a helper the constructor passes `this` to (`install(this)`, local OR
+  imported), or through a function the constructor actually INVOKES at
+  construction (an IIFE or a called local arrow - a merely declared closure
+  runs later and is not descended into);
   a plain `readonly` field still reads as data. The child may be a `function`
   or a `const` arrow, and the
   value is followed by name through an explicit attribute, a forwarded props
@@ -283,13 +286,18 @@ const locationId = defineTestId('weather.locationName');
   object a spread reads after its declaration is refused too (`RAW_ATTRIBUTE`
   naming the write) - through a local function's parameter at its real position,
   including a rest parameter (`decorate(...items)` with `items[1][key] = v` hits
-  the second argument of `decorate({}, attrs)`), and through a setter for the
+  only the SECOND argument of `decorate(attrs, other)` - the static element
+  index selects the argument - while a runtime index keeps every argument from
+  the rest position on suspect), and through a setter for the
   written key whose body can add the attribute: every spelling of the write runs
   the setter (`attrs.title = v`, `attrs['title'] = v`, `Reflect.set(attrs,
   'title', v)`), the setter may be installed by a keyed mutator with either
   descriptor spelling (`set: fn` or the shorthand method `set(v) { … }`), and its
   effect may pass through a local helper it calls with `this`
-  (`writeMarker(this)`). Property forwarding (`{...props}`) stays legal. The HTML entry is read as HTML - names
+  (`writeMarker(this)`) - local OR imported, the import is resolved to the
+  helper's own module; the same cross-module resolution applies to a helper the
+  object is passed to directly (`decorate(attrs, key)` with the mutator in a
+  neighbouring file). Property forwarding (`{...props}`) stays legal. The HTML entry is read as HTML - names
   are case-insensitive and counted only in the name position, so
   `title="data-testid is reserved"` is a value; the content of the raw-text
   elements (`textarea`, `title`, `style`, `script`, `xmp`, `iframe`,
@@ -305,13 +313,16 @@ const locationId = defineTestId('weather.locationName');
   plugin whose own `generateBundle` runs after the strict plugin's scan
   (`enforce: 'post'` + `order: 'post'`) and rewrites `bundle['index.html'].source`
   is still refused by the `closeBundle` re-scan where all hooks share one mutable
-  bundle object (rollup, Vite 5.4.21 - also with `build.write: false`), and
-  `writeBundle` scans every emitted file on disk on both engines. API boundary:
+  bundle object (rollup, Vite 5.4.21 - also with `build.write: false`); with
+  several rollup outputs EVERY output's bundle is re-scanned, not only the last
+  one. `writeBundle` scans every emitted file on disk on both engines. API boundary:
   on rolldown-vite (Vite 8) each `generateBundle` hook gets its own bundle copy
   and no hook after the last one holds the final bundle, so with
   `build.write: false` such a mutation reaches the returned `output` but is
   invisible to earlier plugins — a programmatic consumer verifies the returned
-  output itself:
+  output itself. The check matches the attribute in NAME position inside a tag:
+  valueless (`<div data-testid id="root">`), valued, and any case all count, while
+  a longer name (`data-testid-other`) and a plain text mention do not:
 
   ```ts
   const out = await build({ build: { write: false } });
@@ -320,7 +331,7 @@ const locationId = defineTestId('weather.locationName');
     const entries = Array.isArray(o.output) ? o.output.map((c) => [c.fileName ?? '?', c]) : Object.entries(o.output);
     for (const [name, chunk] of entries) {
       const text = typeof chunk.source === 'string' ? chunk.source : typeof chunk.code === 'string' ? chunk.code : '';
-      if (/\.html?$/i.test(String(name)) && /data-testid\s*=/i.test(text)) throw new Error(`test attribute reached ${name}`);
+      if (/\.html?$/i.test(String(name)) && /<[a-zA-Z][^>]*?\sdata-testid(?=[\s=/>])/i.test(text)) throw new Error(`test attribute reached ${name}`);
     }
   }
   ```
@@ -328,11 +339,16 @@ const locationId = defineTestId('weather.locationName');
   Multi-page builds start the analysis at the module scripts of every HTML
   input — page-relative `src` resolves against the page, root-relative against
   the Vite root. The entry scan reads the file as HTML: a `<script>` inside a
-  comment never loads, attribute values are parsed as values (a `data-note`
+  comment never loads, the content of the raw-text elements (`textarea`,
+  `title`, `style`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`) is
+  text, so a `<script src=...>` inside a `<textarea>` is a sample, not an entry;
+  attribute values are parsed as values (a `data-note`
   value that mentions `src=...` is not a `src`, and `data-src` is not a `src`),
-  and a query on the `src` (`/extra/main.tsx?v=1`) is not part of the file path,
-  so a module Vite bundles outside `tsconfig.include` is still analysed instead
-  of failing as `UNANALYZED_MODULE`. The artifact scan is
+  and a query on the `src` (`/extra/main.tsx?v=1`) is not part of the file path.
+  An INLINE module script (`<script type="module">import "/extra/side.ts"</script>`)
+  is bundled by Vite as a module of the page, so its static imports join the
+  graph too — a module Vite bundles outside `tsconfig.include` is still
+  analysed instead of failing as `UNANALYZED_MODULE`. The artifact scan is
   collision-aware: a value the application also uses as ordinary data (a CSS
   class that spells the same string) is not reported as residue, while the
   attribute name is refused unconditionally. Because production carries no

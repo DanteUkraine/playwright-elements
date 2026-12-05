@@ -266,8 +266,12 @@ export default defineConfig({
   or calls a mutator on `this` changes what `new` produced — the mutator counts
   spelled directly (`Object.defineProperty(this, 'id', { get })`), through an
   alias of `this` (`const instance = this; Object.defineProperty(instance, …)`),
-  or through a local function the constructor passes `this` to
-  (`constructor() { install(this) }` with `install(o) { Object.defineProperty(o, …) }`),
+  or through a function the constructor passes `this` to
+  (`constructor() { install(this) }` with `install(o) { Object.defineProperty(o, …) }` —
+  local OR imported, the import resolves to the helper's own module), or through
+  a function the constructor actually INVOKES at construction (an IIFE or a
+  called local arrow; a merely declared closure runs later and is not descended
+  into),
   while a plain `readonly` field in the class body still clears the read. Writes reach the stamped object through alias chains AND through
   shorthand members (`const holder = { row }; Object.defineProperty(holder.row,
   'id', …)` writes into row's object; `holder.attrs[key] = v` writes into the
@@ -363,14 +367,17 @@ export default defineConfig({
   a named function expression called through its variable), through a shorthand
   holder member (`holder.attrs[key] = v`), through a REST parameter at its real
   argument position (`function decorate(...items) { items[1][key] = v }` called as
-  `decorate({}, attrs)` writes into the second argument), or through a SETTER for
+  `decorate(attrs, other)` writes into the SECOND argument only — the static
+  element index selects the argument; a runtime index keeps every argument from
+  the rest position on suspect), or through a SETTER for
   the written key whose body can add the attribute — every spelling of the write
   runs the setter (`attrs.title = v`, `attrs['title'] = v` and
   `Reflect.set(attrs, 'title', v)` are the same operation), the setter may be
   declared on the object or installed by a keyed mutator with either descriptor
   spelling (`set: function (v) { … }` or the shorthand method `set(v) { … }`), and
-  its body may add the attribute directly or through a local helper it calls with
-  `this` (`writeMarker(this)`), so `attrs.title = 'updated'` is safe only when no
+  its body may add the attribute directly or through a helper it calls with
+  `this` (`writeMarker(this)`, local OR imported), so `attrs.title = 'updated'`
+  is safe only when no
   `title` setter can write `data-testid`) — refused with `RAW_ATTRIBUTE` naming the
   write (`fixtures/spread-write-forms`, `fixtures/spread-setter-rest-forms`; the
   safe shapes in `fixtures/spread-safe-writes`), a local
@@ -396,14 +403,18 @@ export default defineConfig({
   (`enforce: 'post'` + `order: 'post'`) and rewrites `bundle['index.html'].source`
   is still refused where all hooks share one mutable bundle object (rollup, Vite
   5.4.21): `closeBundle` — the last hook, running also with `build.write: false` —
-  re-scans that shared object and fails on the change. `writeBundle` then scans
+  re-scans that shared object and fails on the change; with several rollup
+  outputs EVERY output's bundle is re-scanned, not only the last one.
+  `writeBundle` then scans
   every emitted file ON DISK (HTML with coordinates, every other text artifact
   for the attribute name and for retained IDs), which is the final word on both
   engines. The API boundary: on rolldown-vite (Vite 8) each `generateBundle` hook
   gets its own bundle copy and no hook after the last one holds the final bundle,
   so with `build.write: false` such a mutation reaches the RETURNED `output` but
   is invisible to earlier plugins — a programmatic consumer verifies the returned
-  output itself:
+  output itself. The check matches the attribute in NAME position inside a tag:
+  valueless (`<div data-testid id="root">`), valued, and any case all count, while
+  a longer name (`data-testid-other`) and a plain text mention do not:
 
   ```ts
   const out = await build({ build: { write: false } });
@@ -412,7 +423,7 @@ export default defineConfig({
     const entries = Array.isArray(o.output) ? o.output.map((c) => [c.fileName ?? '?', c]) : Object.entries(o.output);
     for (const [name, chunk] of entries) {
       const text = typeof chunk.source === 'string' ? chunk.source : typeof chunk.code === 'string' ? chunk.code : '';
-      if (/\.html?$/i.test(String(name)) && /data-testid\s*=/i.test(text)) throw new Error(`test attribute reached ${name}`);
+      if (/\.html?$/i.test(String(name)) && /<[a-zA-Z][^>]*?\sdata-testid(?=[\s=/>])/i.test(text)) throw new Error(`test attribute reached ${name}`);
     }
   }
   ```
@@ -420,13 +431,18 @@ export default defineConfig({
   Each HTML input's module scripts resolve relative to that page
   (`admin/index.html` with `src="./main.tsx"` loads `admin/main.tsx`;
   root-relative `/…` against the Vite root). The entry scan reads the file as
-  HTML: a `<script>` inside an HTML comment never loads, and the tag's
+  HTML: a `<script>` inside an HTML comment never loads, the content of the
+  raw-text elements (`textarea`, `title`, `style`, `xmp`, `iframe`, `noembed`,
+  `noframes`, `plaintext`) is text — a `<script src=...>` inside a `<textarea>`
+  is a sample, not an entry — and the tag's
   attributes are parsed as name/value pairs, so text inside a quoted value
   (`data-note='src="/src/unused.tsx"'`) is a value, not a `src`, and `data-src`
   is not a `src` — its file never enters the graph. A query or hash on the `src`
-  (`/extra/main.tsx?v=1`) is not part of the file path: the module Vite bundles
-  there (even outside `tsconfig.include`) is analyzed, so it never shows up as
-  `UNANALYZED_MODULE`. The
+  (`/extra/main.tsx?v=1`) is not part of the file path, and an INLINE module
+  script (`<script type="module">import "/extra/side.ts"</script>`) is bundled
+  as a module of the page, so its static imports join the graph too: the module
+  Vite bundles there (even outside `tsconfig.include`) is analyzed, so it never
+  shows up as `UNANALYZED_MODULE`. The
   attribute name reaching a chunk through a
   spread the analysis could not read (`RETAINED_ATTRIBUTE`), stamp with
   mismatched attribute or with the attribute name
