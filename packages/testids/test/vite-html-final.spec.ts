@@ -275,7 +275,7 @@ console.log('CONSUMER_SCAN attr=' + hit);
 });
 
 test.describe('HTML entry scan agrees with the Vite module graph — real builds', () => {
-  const entryFixtures = ['html-commented-script', 'html-note-src-attribute', 'html-query-src-outside-include'];
+  const entryFixtures = ['html-commented-script', 'html-note-src-attribute', 'html-query-src-outside-include', 'html-textarea-script', 'html-inline-module-import'];
   for (const [label, toolchain] of toolchains) {
     for (const name of entryFixtures) {
       test(`${name} builds clean with a clean production artifact on ${label}`, async () => {
@@ -291,6 +291,7 @@ test.describe('HTML entry scan agrees with the Vite module graph — real builds
           const artifact = distText(app.dir, 'prod');
           expect(USES_ATTRIBUTE.test(artifact), 'production artifact must carry no test attribute use').toBe(false);
           expect(artifact).not.toContain('unused-marker');
+          expect(artifact).not.toContain('data-testid="unused');
         } finally {
           app.cleanup();
         }
