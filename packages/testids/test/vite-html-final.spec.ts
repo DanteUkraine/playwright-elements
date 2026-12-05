@@ -436,9 +436,10 @@ test.describe('the documented consumer scan (hasTestIdAttr)', () => {
   test('the whole documented snippet compiles under tsc --strict against the installed vite types', async () => {
     test.setTimeout(300_000);
     const text = readFileSync(DOC, 'utf8');
-    const block = text.match(/```ts\n([\s\S]*?hasTestIdAttr[\s\S]*?)```/);
+    const block = text.match(/```ts\r?\n([\s\S]*?hasTestIdAttr[\s\S]*?)```/);
     expect(block !== null, 'docs/test_ids.md must publish the snippet').toBe(true);
     const snippet = block![1]
+      .replace(/\r\n/g, '\n')
       .split('\n')
       .map((line) => line.replace(/^ {2}/, ''))
       .join('\n');
