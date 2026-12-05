@@ -1538,7 +1538,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       if (resolved) {
         const source = program.getSourceFile(resolved);
         const text = source ? source.text : existsSync(resolved) ? readFileSync(resolved, 'utf8') : '';
-        const inside = !relative(root, resolved).startsWith('..');
+        const inside = !relative(root, pathKey(resolved)).startsWith('..');
         if (text.startsWith(GENERATOR_HEADER)) verdict = true;
         else if (inside) verdict = hasNoTopLevelEffect(resolved, text, source ?? undefined, visiting);
         else verdict = packageDeclaresNoSideEffects(resolved);
@@ -2762,7 +2762,9 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return env.command === 'build';
     },
     configResolved(config) {
-      root = config.root;
+      // Canonical, realpathed form: `relative(root, file)` in diagnostics must
+      // agree with the pathKey'd module ids on every OS (8.3 names on Windows).
+      root = pathKey(config.root);
       resolvedConfig = config;
     },
     /**
