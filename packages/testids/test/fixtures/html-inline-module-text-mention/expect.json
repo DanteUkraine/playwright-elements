@@ -1,0 +1,11 @@
+{
+  "title": "a plain TEXT mention of the attribute name inside an inline module's HTML string is not an attribute use: the build passes",
+  "status": "fixed",
+  "reason": "control for the HTML-string scan: the name in element text is not in name position of a tag",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

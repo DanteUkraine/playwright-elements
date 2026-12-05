@@ -1,0 +1,11 @@
+{
+  "title": "a static tuple spread at the call site (decorate(...args) with args = [other, attrs] as const) maps items[1] onto attrs: spreading attrs fails with RAW_ATTRIBUTE",
+  "status": "fixed",
+  "reason": "the call-argument resolution counted the spread as ONE argument, so the rest mapping never reached tuple element 1 and tuple-marker shipped in production",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "one", "h2": "two" },
+    "attributes": { "h1": "tuple-marker", "h2": "app-retry-w1" }
+  }
+}

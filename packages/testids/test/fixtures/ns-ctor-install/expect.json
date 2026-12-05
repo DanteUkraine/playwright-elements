@@ -1,0 +1,11 @@
+{
+  "title": "a constructor calling a NAMESPACE member helper with `this` (helpers.install(this, mark)) installs a getter: the stamp read is a SIDE_EFFECT",
+  "status": "fixed",
+  "reason": "the constructor's callee resolution handled only identifiers, so `helpers.install(this, …)` was not seen and production printed Before while E2E printed Installed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["SIDE_EFFECT"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Installed" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

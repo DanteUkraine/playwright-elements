@@ -1,0 +1,10 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" /><title>fixture</title></head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+    <!-- the ?v=1 query is cache busting, not part of the path: Vite bundles extra/side.ts -->
+    <script type="module">import "./extra/side.ts?v=1";</script>
+  </body>
+</html>

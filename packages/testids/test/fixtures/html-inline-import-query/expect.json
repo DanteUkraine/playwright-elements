@@ -1,0 +1,12 @@
+{
+  "title": "an inline module import with a plain query (`import \"./extra/side.ts?v=1\"`) resolves to the file: Vite bundles extra/side.ts and the analysis agrees (data-side=loaded, no UNANALYZED_MODULE)",
+  "status": "fixed",
+  "reason": "the inline-import resolver handed the query to the TS resolver, which never resolves `./extra/side.ts?v=1`, so buildEnd reported UNANALYZED_MODULE although Vite built the file",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" },
+    "parity": { "html": { "data-side": "loaded" } }
+  }
+}

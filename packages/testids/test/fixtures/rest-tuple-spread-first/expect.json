@@ -1,0 +1,11 @@
+{
+  "title": "mirror of the tuple spread: items[0] maps onto tuple element 0 (other), so spreading attrs (element 1) passes",
+  "status": "fixed",
+  "reason": "the tuple mapping must be exact: element 0 is `other`, so the spread of `attrs` stays legal",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "one", "h2": "two" },
+    "attributes": { "h2": "app-retry-w1" }
+  }
+}

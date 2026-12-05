@@ -1,0 +1,12 @@
+{
+  "title": "disk build with a late post-generateBundle re-adding sourcesContent to chunk maps and .map assets: writeBundle re-sanitizes the written maps, so the marker never lands on disk",
+  "status": "fixed",
+  "reason": "the map sanitizing ran only in generateBundle, so a later post hook could put removed source text back into the final maps; on disk the build now cleans them again in writeBundle and closeBundle",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" },
+    "forbiddenInProd": ["source-only-test-id"]
+  }
+}

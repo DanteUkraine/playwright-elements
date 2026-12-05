@@ -559,3 +559,106 @@ test.describe('helpers imported from another module', () => {
     expect(found?.getText()).toBe('outer(row)');
   });
 });
+
+test.describe('namespace imports, import cycles, forwarded rest and tuple spreads', () => {
+  const spreadLikeFilter: MutationFilter = { keyIsSafe: (key) => key !== undefined && key !== 'data-testid' };
+
+  test('a namespace member call (helpers.decorate(attrs, key)) resolves to the helper\'s own module', () => {
+    const found = mutationOfFiles(
+      {
+        '/virtual/app.ts': "import * as helpers from './markers'; const key = 'data-testid'; const attrs: Record<string, string> = { title: 'a' }; helpers.decorate(attrs, key);",
+        '/virtual/markers.ts': "export function decorate(target: Record<string, string>, name: string): void { target[name] = 'm'; }",
+      },
+      '/virtual/app.ts',
+      'attrs',
+      spreadLikeFilter,
+    );
+    expect(found?.getText()).toBe('helpers.decorate(attrs, key)');
+  });
+
+  test('a namespace member through a static computed key (helpers["decorate"]) resolves too', () => {
+    const found = mutationOfFiles(
+      {
+        '/virtual/app.ts': "import * as helpers from './markers'; const key = 'data-testid'; const attrs: Record<string, string> = { title: 'a' }; helpers['decorate'](attrs, key);",
+        '/virtual/markers.ts': "export function decorate(target: Record<string, string>, name: string): void { target[name] = 'm'; }",
+      },
+      '/virtual/app.ts',
+      'attrs',
+      spreadLikeFilter,
+    );
+    expect(found?.getText()).toBe("helpers['decorate'](attrs, key)");
+  });
+
+  test('a read-only namespace member does not count', () => {
+    expect(
+      mutationOfFiles(
+        {
+          '/virtual/app.ts': "import * as helpers from './markers'; const attrs: Record<string, string> = { title: 'a' }; helpers.read(attrs);",
+          '/virtual/markers.ts': "export function read(o: Record<string, string>): string { return o.title; }",
+        },
+        '/virtual/app.ts',
+        'attrs',
+        spreadLikeFilter,
+      ),
+    ).toBeUndefined();
+  });
+
+  test('an import cycle settles to a fixpoint: forwardA -> forwardB -> bridge -> write', () => {
+    const files = {
+      '/virtual/app.ts': "import { forwardA } from './a'; const key = 'data-testid'; const attrs: Record<string, string> = { title: 'a' }; forwardA(attrs, key);",
+      '/virtual/a.ts': "import { forwardB } from './b'; export function forwardA(o: Record<string, string>, k: string): void { forwardB(o, k); } export function bridge(o: Record<string, string>, k: string): void { write(o, k); } function write(o: Record<string, string>, k: string): void { o[k] = 'cycle'; }",
+      '/virtual/b.ts': "import { bridge } from './a'; export function forwardB(o: Record<string, string>, k: string): void { bridge(o, k); }",
+    };
+    const found = mutationOfFiles(files, '/virtual/app.ts', 'attrs', spreadLikeFilter);
+    expect(found?.getText()).toBe('forwardA(attrs, key)');
+  });
+
+  test('import-cycle mirror: the cycle writes only the other argument, so attrs stays clean', () => {
+    const files = {
+      '/virtual/app.ts': "import { forwardA } from './a'; const key = 'data-testid'; const attrs: Record<string, string> = { title: 'a' }; const other: Record<string, string> = { title: 'b' }; forwardA(other, key);",
+      '/virtual/a.ts': "import { forwardB } from './b'; export function forwardA(o: Record<string, string>, k: string): void { forwardB(o, k); } export function bridge(o: Record<string, string>, k: string): void { write(o, k); } function write(o: Record<string, string>, k: string): void { o[k] = 'cycle'; }",
+      '/virtual/b.ts': "import { bridge } from './a'; export function forwardB(o: Record<string, string>, k: string): void { bridge(o, k); }",
+    };
+    expect(mutationOfFiles(files, '/virtual/app.ts', 'attrs', spreadLikeFilter)).toBeUndefined();
+    expect(mutationOfFiles(files, '/virtual/app.ts', 'other', spreadLikeFilter)?.getText()).toBe('forwardA(other, key)');
+  });
+
+  test('a rest write forwarded through a nested call maps to the actual argument index', () => {
+    const files = {
+      '/virtual/app.ts': [
+        "const key = 'data-testid';",
+        'function inner(...items: Record<string, string>[]): void { items[1][key] = \'m\'; }',
+        'function decorate(first: Record<string, string>, second: Record<string, string>): void { inner(first, second); }',
+        "const attrs: Record<string, string> = { title: 'a' };",
+        "const other: Record<string, string> = { title: 'b' };",
+        'decorate(other, attrs);',
+      ].join('\n'),
+    };
+    expect(mutationOfFiles(files, '/virtual/app.ts', 'attrs', spreadLikeFilter)?.getText()).toBe('decorate(other, attrs)');
+    expect(mutationOfFiles(files, '/virtual/app.ts', 'other', spreadLikeFilter)).toBeUndefined();
+  });
+
+  test('a static tuple spread at the call site maps rest element indexes onto the tuple elements', () => {
+    const files = {
+      '/virtual/app.ts': [
+        "const key = 'data-testid';",
+        'function decorate(...items: Record<string, string>[]): void { items[1][key] = \'m\'; }',
+        "const attrs: Record<string, string> = { title: 'a' };",
+        "const other: Record<string, string> = { title: 'b' };",
+        'const args = [other, attrs] as const;',
+        'decorate(...args);',
+      ].join('\n'),
+    };
+    expect(mutationOfFiles(files, '/virtual/app.ts', 'attrs', spreadLikeFilter)?.getText()).toBe('decorate(...args)');
+    expect(mutationOfFiles(files, '/virtual/app.ts', 'other', spreadLikeFilter)).toBeUndefined();
+  });
+
+  test('a mutually recursive pair of pass-through functions terminates', () => {
+    const files = {
+      '/virtual/app.ts': "import { a } from './a'; const row = { id: 1 }; a(row);",
+      '/virtual/a.ts': "import { b } from './b'; export function a(o: any): void { o.id = 2; b(o); }",
+      '/virtual/b.ts': "import { a } from './a'; export function b(o: any): void { a(o); }",
+    };
+    expect(mutationOfFiles(files, '/virtual/app.ts', 'row')?.getText()).toBe('a(row)');
+  });
+});

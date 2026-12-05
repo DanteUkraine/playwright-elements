@@ -383,9 +383,12 @@ it reaches a child through props, and off an instance of a local class whose
 constructor returns anything but `this` or installs an accessor on it - directly
 (`Object.defineProperty(this, 'id', { get })`), through an alias of `this`,
 through a helper the constructor passes `this` to (`install(this)`, local OR
-imported), or through a function the constructor actually invokes at
+imported, or a namespace member `helpers.install(this)`), or through a
+function the constructor actually invokes at
 construction (an IIFE or a called local arrow; a merely declared closure runs
-later) - while
+later; a plain non-arrow function has its own receiver - `undefined` in a
+module - so its `this` is not the instance, while an arrow captures it; direct
+or mutual recursion terminates the walk instead of overflowing it) - while
 a plain `readonly` field still reads as data. A child is whatever its JSX tag resolves
 to, so `function View(…)` and `const View = (…) => …` share their call sites, and
 the value a prop carries is followed by name through an explicit attribute, a
@@ -463,7 +466,13 @@ Two consequences worth knowing before a release:
   parameter at its real position, including a rest parameter (`decorate(...items)`
   with `items[1][key] = v` hits only the SECOND argument of
   `decorate(attrs, other)` - the static element index selects the argument, while
-  a runtime index keeps every argument from the rest position on suspect), and
+  a runtime index keeps every argument from the rest position on suspect), a
+  rest write forwarded through a nested call maps to the actual argument index,
+  a static tuple spread at the call site (`decorate(...args)` with
+  `args = [other, attrs] as const`) maps the element index onto the tuple's
+  element, and namespace members (`helpers.decorate(...)`), re-export chains and
+  import cycles resolve the same as named imports (cycle summaries settle to a
+  fixpoint), and
   through a setter for the written key whose body can add the attribute - every
   spelling of the write runs the setter (`attrs.title = v`, `attrs['title'] = v`,
   `Reflect.set(attrs, 'title', v)`), and the setter's effect may pass through a
@@ -493,6 +502,13 @@ Two consequences worth knowing before a release:
   later `generateBundle` hook mutates its own bundle copy, which reaches the
   returned `output` but is invisible to earlier plugins - programmatic consumers
   scan the returned `output` for the attribute themselves (see `docs/test_ids.md`).
+  The same `closeBundle` pass re-sanitizes every captured bundle's source maps
+  (`chunk.map.sourcesContent`, the serialized `.map` asset, inline
+  `sourceMappingURL` payloads): on rollup (Vite 5.4.21) a late post-`generateBundle`
+  hook cannot put removed source text back into the returned output either (also
+  with `build.write: false`, in every one of several outputs); on rolldown-vite
+  (Vite 8) the returned output stays outside the API, while the files written to
+  disk are cleaned in `writeBundle` on both engines.
   The same
   holds for HTML and SVG files under `public/` (symlinked directories included),
   which Vite copies to the output after `generateBundle` and which are scanned
@@ -507,11 +523,21 @@ Two consequences worth knowing before a release:
   a sample, not an entry), attribute
   values are parsed as values (a `data-note` value that mentions `src=...` is not
   a `src`; `data-src` is not a `src` either), and a query on the `src`
-  (`/extra/main.tsx?v=1`) is not part of the file path. An inline module script
+  (`/extra/main.tsx?v=1`) is not part of the file path. Attribute values are
+  decoded as the browser decodes them (`/extra/side&#46;ts` loads
+  `/extra/side.ts`), and every `src` and inline-module import resolves the way
+  Vite resolves it: `resolve.alias` applies and a plain query is cache busting,
+  while Vite's special queries (`?raw`, `?inline`, `?url`, `?worker`) keep the
+  file OUT of the analysed graph on purpose - it ships verbatim and fails as
+  `UNANALYZED_MODULE`. An inline module script
   (`<script type="module">import "/extra/side.ts"</script>`) is bundled by Vite
   as a module of the page, so its static imports join the graph too: a module
   Vite bundles outside `tsconfig.include` is still analysed instead of failing
-  as `UNANALYZED_MODULE`.
+  as `UNANALYZED_MODULE`; but an inline module that writes a literal HTML tag
+  carrying the attribute (`innerHTML += '<p data-testid="…">'`) is refused with
+  `RETAINED_ATTRIBUTE` at `index.html:line:col` (every string literal of an
+  emitted chunk is read as HTML for the same reason), while a plain text mention
+  of the name is not an attribute use.
 - One statement is decided once. Two declarators in one `const` can leave through
   different passes (a `defineTestId` declaration and a stamp-only key): either
   every declarator goes and the statement goes with them, or the survivors keep a

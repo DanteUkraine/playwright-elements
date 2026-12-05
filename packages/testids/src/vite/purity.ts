@@ -191,6 +191,155 @@ export const callArgIndexes = (
   return paramIndex < argCount ? [paramIndex] : [];
 };
 
+/**
+ * The statically known key of a key expression: a literal, a const bound to
+ * one, or a `Symbol` member read. Shared by the tracker and the callee
+ * resolvers below.
+ */
+const staticKeyOf = (
+  ts: Ts,
+  checker: import('typescript').TypeChecker,
+  canonical: (symbol: Symbol | undefined) => Symbol | undefined,
+  unwrapped: (expression: Expression) => Expression,
+  node: Expression,
+): string | undefined => {
+  const key = unwrapped(node);
+  if (ts.isStringLiteralLike(key) || ts.isNoSubstitutionTemplateLiteral(key) || ts.isNumericLiteral(key)) {
+    return key.text;
+  }
+  // `Symbol.hasInstance` and `Symbol['hasInstance']` name the same well-known key.
+  if (ts.isPropertyAccessExpression(key) && !key.questionDotToken && key.expression.getText() === 'Symbol') {
+    return key.name.text;
+  }
+  if (ts.isElementAccessExpression(key) && key.expression.getText() === 'Symbol' && key.argumentExpression) {
+    return staticKeyOf(ts, checker, canonical, unwrapped, key.argumentExpression);
+  }
+  if (ts.isIdentifier(key)) {
+    const declaration = canonical(checker.getSymbolAtLocation(key))?.valueDeclaration;
+    if (
+      declaration &&
+      ts.isVariableDeclaration(declaration) &&
+      declaration.initializer &&
+      (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+    ) {
+      return staticKeyOf(ts, checker, canonical, unwrapped, declaration.initializer);
+    }
+  }
+  return undefined;
+};
+
+/**
+ * The function a call invokes, however the callee is spelled: a plain
+ * identifier (`decorate(...)`), a namespace member (`helpers.decorate(...)`
+ * with `import * as helpers` — the property symbol is an alias, so the
+ * canonical resolver lands on the declaration in the other module), or a
+ * computed member with a static key (`helpers['decorate'](...)`).
+ */
+export const makeCalleeResolver = (context: MutationTrackerContext) => {
+  const { ts, checker, canonical, unwrapped } = context;
+  /**
+   * A member of a namespace import (`import * as helpers`): the object's
+   * declaration is the NamespaceImport, whose module's export table holds the
+   * member under its name — `helpers.decorate` and `helpers['decorate']` both.
+   */
+  const namespaceMember = (object: Expression, key: string): Symbol | undefined => {
+    const obj = unwrapped(object);
+    if (!ts.isIdentifier(obj)) return undefined;
+    const declaration = checker.getSymbolAtLocation(obj)?.declarations?.[0];
+    if (!declaration || !ts.isNamespaceImport(declaration)) return undefined;
+    const moduleSpecifier = declaration.parent.parent.moduleSpecifier;
+    if (!ts.isStringLiteral(moduleSpecifier)) return undefined;
+    const moduleSymbol = checker.getSymbolAtLocation(moduleSpecifier);
+    const exported = moduleSymbol?.exports?.get(key as import('typescript').__String);
+    return canonical(exported);
+  };
+  return (expression: Expression): Symbol | undefined => {
+    const node = unwrapped(expression);
+    if (ts.isIdentifier(node)) return canonical(checker.getSymbolAtLocation(node));
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+      return canonical(checker.getSymbolAtLocation(node.name)) ?? namespaceMember(node.expression, node.name.text);
+    }
+    if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+      const key = staticKeyOf(ts, checker, canonical, unwrapped, node.argumentExpression);
+      if (key === undefined) return undefined;
+      return canonical(checker.getSymbolAtLocation(node)) ?? namespaceMember(node.expression, key);
+    }
+    return undefined;
+  };
+};
+
+/**
+ * The expressions the argument at `index` of a call can be. A spread argument
+ * (`f(...args)`) with a statically known tuple (`const args = [a, b] as
+ * const`) maps argument indexes onto the tuple's elements; an unknown spread
+ * yields `'any'` so the caller keeps the conservative verdict.
+ */
+export const makeCallArgsResolver = (context: MutationTrackerContext) => {
+  const { ts, checker, canonical, unwrapped } = context;
+  const tupleElementsOf = (expression: Expression, depth = 0): readonly Expression[] | undefined => {
+    if (depth > 4) return undefined;
+    const node = unwrapped(expression);
+    if (ts.isArrayLiteralExpression(node)) {
+      const out: Expression[] = [];
+      for (const element of node.elements) {
+        if (ts.isSpreadElement(element)) return undefined;
+        if (ts.isOmittedExpression(element)) continue;
+        out.push(element);
+      }
+      return out;
+    }
+    if (ts.isIdentifier(node)) {
+      const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+      if (
+        declaration &&
+        ts.isVariableDeclaration(declaration) &&
+        declaration.initializer &&
+        (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+      ) {
+        return tupleElementsOf(declaration.initializer, depth + 1);
+      }
+    }
+    return undefined;
+  };
+  const argumentAt = (call: CallExpression, index: number): readonly Expression[] | 'any' => {
+    const args = call.arguments;
+    for (let position = 0; position < args.length; position++) {
+      const argument = args[position];
+      if (ts.isSpreadElement(argument)) {
+        if (index < position) return [args[index]];
+        const tuple = tupleElementsOf(argument.expression);
+        if (tuple) {
+          const offset = index - position;
+          if (offset < tuple.length) return [tuple[offset]];
+          const rest = args.slice(position + 1);
+          const restIndex = index - position - tuple.length;
+          return restIndex >= 0 && restIndex < rest.length ? [rest[restIndex]] : [];
+        }
+        return 'any';
+      }
+    }
+    return index < args.length ? [args[index]] : [];
+  };
+  /**
+   * How many arguments the call passes at runtime: a spread of a known tuple
+   * contributes its elements, an unknown spread is unbounded (callers pass a
+   * large cap and treat an unmapped index conservatively).
+   */
+  const argCount = (call: CallExpression): number => {
+    const args = call.arguments;
+    for (let position = 0; position < args.length; position++) {
+      const argument = args[position];
+      if (ts.isSpreadElement(argument)) {
+        const tuple = tupleElementsOf(argument.expression);
+        if (!tuple) return Number.MAX_SAFE_INTEGER;
+        return position + tuple.length + (args.length - position - 1);
+      }
+    }
+    return args.length;
+  };
+  return { argumentAt, argCount };
+};
+
 export interface MutationTracker {
   /**
    * The write the program makes into the object bound to this symbol, if any:
@@ -234,14 +383,20 @@ export const KEYED_MUTATOR_CALLS: ReadonlySet<string> = new Set(['Object.defineP
 /** Tracks writes into a const's object across the whole source file, aliases included. */
 export const createMutationTracker = (context: MutationTrackerContext): MutationTracker => {
   const { ts, checker, canonical, unwrapped } = context;
+  const calleeResolver = makeCalleeResolver(context);
+  const { argumentAt, argCount } = makeCallArgsResolver(context);
   // Cached per filter: the keyed filter decides which writes count, so two
   // callers with different filters must not share a verdict.
   const mutatedByFilter = new Map<MutationFilter | undefined, Map<Symbol, Node | undefined>>();
   const aliasSets = new Map<Symbol, Set<Symbol>>();
-  const mutatingParamsByFilter = new Map<
-    MutationFilter | undefined,
-    Map<import('typescript').SourceFile, Map<Symbol, { indexes: Set<number>; rest: Set<number>; restArgs: Map<number, { args: Set<number>; any: boolean }> }>>
-  >();
+  type ParamState = {
+    byFile: Map<import('typescript').SourceFile, Map<Symbol, MutableEntry>>;
+    /** Files whose fixpoint is on the stack; a re-entrant read sees a partial map. */
+    computing: Set<import('typescript').SourceFile>;
+    /** Files whose cached map may rest on a partial read (an import cycle). */
+    dirty: Set<import('typescript').SourceFile>;
+  };
+  const paramStates = new Map<MutationFilter | undefined, ParamState>();
 
   const mutatedCache = (filter: MutationFilter | undefined): Map<Symbol, Node | undefined> => {
     let cache = mutatedByFilter.get(filter);
@@ -249,32 +404,23 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
     return cache;
   };
 
-  /** The statically known key of a key expression: a literal, a const bound to one, or a `Symbol` member read. */
-  const staticKeyArg = (node: Expression): string | undefined => {
-    const key = unwrapped(node);
-    if (ts.isStringLiteralLike(key) || ts.isNoSubstitutionTemplateLiteral(key) || ts.isNumericLiteral(key)) {
-      return key.text;
+  const paramState = (filter: MutationFilter | undefined): ParamState => {
+    let state = paramStates.get(filter);
+    if (!state) {
+      paramStates.set(
+        filter,
+        (state = {
+          byFile: new Map(),
+          computing: new Set(),
+          dirty: new Set(),
+        }),
+      );
     }
-    // `Symbol.hasInstance` and `Symbol['hasInstance']` name the same well-known key.
-    if (ts.isPropertyAccessExpression(key) && !key.questionDotToken && key.expression.getText() === 'Symbol') {
-      return key.name.text;
-    }
-    if (ts.isElementAccessExpression(key) && key.expression.getText() === 'Symbol' && key.argumentExpression) {
-      return staticKeyArg(key.argumentExpression);
-    }
-    if (ts.isIdentifier(key)) {
-      const declaration = canonical(checker.getSymbolAtLocation(key))?.valueDeclaration;
-      if (
-        declaration &&
-        ts.isVariableDeclaration(declaration) &&
-        declaration.initializer &&
-        (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
-      ) {
-        return staticKeyArg(declaration.initializer);
-      }
-    }
-    return undefined;
+    return state;
   };
+
+  /** The statically known key of a key expression: a literal, a const bound to one, or a `Symbol` member read. */
+  const staticKeyArg = (node: Expression): string | undefined => staticKeyOf(ts, checker, canonical, unwrapped, node);
 
   /** The statically known key of a member: `obj.name`, `obj['name']`, `obj[constKey]`. */
   const staticMemberKey = (node: Expression): string | undefined => {
@@ -552,21 +698,59 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
     visiting.add(target);
     let result: MutableEntry | undefined;
     for (const decl of target.declarations ?? []) {
-      const local = mutatingParams(decl.getSourceFile(), filter).get(target);
+      const declFile = decl.getSourceFile();
+      // Library and package declarations (lib.d.ts, node_modules) are never
+      // analysed: their bodies are not in the program as source.
+      if (declFile.isDeclarationFile || /node_modules/.test(declFile.fileName)) continue;
+      const local = mutatingParams(declFile, filter).get(target);
       if (local) result = result ? mergeEntries(result, local) : local;
     }
     visiting.delete(target);
     return result;
   };
 
+  /**
+   * Recomputes every file whose cached map may rest on a partial read until a
+   * full pass changes nothing. Import cycles make this necessary: while file A
+   * is still being computed, a re-entrant read of A (from B, which A imports)
+   * returns A's partial map, so B's cached result can be incomplete — the
+   * entries only grow, so the loop terminates.
+   */
+  const settle = (filter: MutationFilter | undefined): boolean => {
+    const state = paramState(filter);
+    let recomputed = false;
+    for (let guard = 0; state.dirty.size && guard < 100; guard++) {
+      const pending = [...state.dirty];
+      state.dirty.clear();
+      for (const file of pending) {
+        state.byFile.delete(file);
+        mutatingParams(file, filter);
+        recomputed = true;
+      }
+    }
+    return recomputed;
+  };
+
   const mutatingParams = (
     file: import('typescript').SourceFile,
     filter: MutationFilter | undefined,
   ): Map<Symbol, MutableEntry> => {
-    let byFile = mutatingParamsByFilter.get(filter);
-    if (!byFile) mutatingParamsByFilter.set(filter, (byFile = new Map()));
+    const state = paramState(filter);
+    const byFile = state.byFile;
+    if (state.computing.has(file)) {
+      // Re-entrant read inside an import cycle: hand over the partial map, but
+      // mark every file on the stack (they may have consumed the partial) for
+      // recomputation once the stack unwinds.
+      state.dirty.add(file);
+      for (const computing of state.computing) state.dirty.add(computing);
+      let partial = byFile.get(file);
+      if (!partial) byFile.set(file, (partial = new Map()));
+      return partial;
+    }
     const cached = byFile.get(file);
-    if (cached) return cached;
+    if (cached && !state.dirty.has(file)) return cached;
+    state.computing.add(file);
+    try {
     const functions = new Map<Symbol, { groups: { symbols: Symbol[]; decl: import('typescript').ParameterDeclaration }[]; body: Node | undefined }>();
     const collect = (node: Node): void => {
       if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
@@ -664,21 +848,31 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
         if (!info.body) continue;
         const entry = mutated.get(fn) ?? { indexes: new Set<number>(), rest: new Set<number>(), restArgs: new Map() };
         const passThrough = (node: Node): void => {
-          if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-            const callee = canonical(checker.getSymbolAtLocation(node.expression));
-            const calleeMutated = entryFor(callee, filter, new Set());
+          if (ts.isCallExpression(node)) {
+            const callee = calleeResolver(node.expression);
+            const calleeMutated = callee ? entryFor(callee, filter, new Set()) : undefined;
             if (calleeMutated) {
               info.groups.forEach((group, index) => {
                 for (const mutatedIndex of calleeMutated.indexes) {
-                  const arg = node.arguments[mutatedIndex];
-                  if (arg && group.symbols.some((param) => symbolOf(arg) === param) && !entry.indexes.has(index)) {
-                    entry.indexes.add(index);
-                    if (group.decl.dotDotDotToken) {
-                      entry.rest.add(index);
-                      // The forwarded rest arguments land wholesale in G.
-                      entry.restArgs.set(index, { args: new Set<number>(), any: true });
+                  // The callee's rest mapping picks the ARGUMENT indexes of this
+                  // call it writes into (`inner(...items)` writing `items[1]`
+                  // hits argument 1, whatever parameter position it is), and a
+                  // spread argument maps further onto its tuple's elements.
+                  for (const argIndex of callArgIndexes(calleeMutated, mutatedIndex, argCount(node))) {
+                    const resolved = argumentAt(node, argIndex);
+                    const args = resolved === 'any' ? [...node.arguments] : resolved;
+                    if (resolved === 'any' || args.some((arg) => group.symbols.some((param) => symbolOf(arg) === param))) {
+                      if (!entry.indexes.has(index)) {
+                        entry.indexes.add(index);
+                        if (group.decl.dotDotDotToken) {
+                          entry.rest.add(index);
+                          // The forwarded rest arguments land wholesale in G.
+                          entry.restArgs.set(index, { args: new Set<number>(), any: true });
+                        }
+                        changed = true;
+                      }
+                      break;
                     }
-                    changed = true;
                   }
                 }
               });
@@ -691,6 +885,9 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
       }
     }
     return mutated;
+    } finally {
+      state.computing.delete(file);
+    }
   };
 
   const mutationOf = (
@@ -736,37 +933,45 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
           }
         }
       }
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      if (ts.isCallExpression(node)) {
         // A function the object is passed to, at an index it writes into —
-        // local or IMPORTED (`install(row)` runs `Object.defineProperty(o, …)`
-        // on row's object, and the import resolves to the helper's own file).
-        // A destructured parameter is fed by an object literal (`install({ box })`),
-        // so the argument's properties are checked for the target too. A rest
-        // parameter maps a write into `items[1]` to the argument at index 1.
-        const callee = canonical(checker.getSymbolAtLocation(node.expression));
-        const entry = entryFor(callee, filter, new Set());
+        // local or IMPORTED, namespace member included (`install(row)` runs
+        // `Object.defineProperty(o, …)` on row's object, and the import or
+        // namespace resolves to the helper's own file). A destructured
+        // parameter is fed by an object literal (`install({ box })`), so the
+        // argument's properties are checked for the target too. A rest
+        // parameter maps a write into `items[1]` to the argument at index 1,
+        // and a spread argument (`f(...args)`) maps onto the tuple's elements.
+        const callee = calleeResolver(node.expression);
+        const entry = callee ? entryFor(callee, filter, new Set()) : undefined;
         if (entry) {
           for (const index of entry.indexes) {
-            const candidates = callArgIndexes(entry, index, node.arguments.length);
+            const candidates = callArgIndexes(entry, index, argCount(node));
             for (const argIndex of candidates) {
-              const arg = node.arguments[argIndex];
-              if (!arg) continue;
-              if (rootsAt(arg)) {
+              const resolved = argumentAt(node, argIndex);
+              // An unresolvable spread can carry the write into any argument.
+              if (resolved === 'any') {
                 found = node;
                 return;
               }
-              const argNode = unwrapped(arg);
-              if (ts.isObjectLiteralExpression(argNode)) {
-                const carries = argNode.properties.some((property) => {
-                  if (ts.isShorthandPropertyAssignment(property)) {
-                    const valueSymbol = checker.getShorthandAssignmentValueSymbol(property);
-                    return valueSymbol !== undefined && aliases.has(canonical(valueSymbol) ?? valueSymbol);
-                  }
-                  return ts.isPropertyAssignment(property) && rootsAt(property.initializer);
-                });
-                if (carries) {
+              for (const arg of resolved) {
+                if (rootsAt(arg)) {
                   found = node;
                   return;
+                }
+                const argNode = unwrapped(arg);
+                if (ts.isObjectLiteralExpression(argNode)) {
+                  const carries = argNode.properties.some((property) => {
+                    if (ts.isShorthandPropertyAssignment(property)) {
+                      const valueSymbol = checker.getShorthandAssignmentValueSymbol(property);
+                      return valueSymbol !== undefined && aliases.has(canonical(valueSymbol) ?? valueSymbol);
+                    }
+                    return ts.isPropertyAssignment(property) && rootsAt(property.initializer);
+                  });
+                  if (carries) {
+                    found = node;
+                    return;
+                  }
                 }
               }
             }
@@ -802,15 +1007,32 @@ export const createMutationTracker = (context: MutationTrackerContext): Mutation
       }
       ts.forEachChild(node, walk);
     };
-    walk(file);
+    // An import cycle can leave a callee's cached map partial while it was
+    // still being computed; `settle` recomputes those files, and a re-walk
+    // then sees the completed entries.
+    for (let round = 0; round < 5; round++) {
+      mutatingParams(file, filter);
+      const recomputed = settle(filter);
+      found = undefined;
+      walk(file);
+      if (found || !recomputed) break;
+    }
     cache.set(symbol, found);
     return found;
   };
 
   return {
     mutationOf,
-    mutatingParamsOf: (file, filter) => mutatingParams(file, filter),
-    mutatingEntryOf: (callee, filter) => entryFor(callee, filter, new Set()),
+    mutatingParamsOf: (file, filter) => {
+      const map = mutatingParams(file, filter);
+      settle(filter);
+      return paramState(filter).byFile.get(file) ?? map;
+    },
+    mutatingEntryOf: (callee, filter) => {
+      const entry = entryFor(callee, filter, new Set());
+      if (settle(filter)) return entryFor(callee, filter, new Set()) ?? entry;
+      return entry;
+    },
   };
 };
 
@@ -917,6 +1139,8 @@ export const makePurityProver = (context: PurityContext) => {
   const propValues = context.propValues ?? (() => []);
 
   const mutationTracker = createMutationTracker({ ts, checker, canonical, unwrapped });
+  const calleeResolver = makeCalleeResolver({ ts, checker, canonical, unwrapped });
+  const { argumentAt, argCount } = makeCallArgsResolver({ ts, checker, canonical, unwrapped });
   const isMutated = (symbol: Symbol, declaration: import('typescript').VariableDeclaration): boolean =>
     mutationTracker.mutationOf(symbol, declaration) !== undefined;
 
@@ -970,9 +1194,15 @@ export const makePurityProver = (context: PurityContext) => {
         };
         collectAliases(body);
       }
-      const isThis = (expression: Expression): boolean => {
+      const isThis = (expression: Expression, thisIsInstance: boolean): boolean => {
         const node = unwrapped(expression);
-        if (node.kind === ts.SyntaxKind.ThisKeyword) return true;
+        // A `this` keyword denotes the constructed object only where it still
+        // has the constructor's receiver: the constructor body or an arrow
+        // nested in it. A plain function called as `f()` (an IIFE included)
+        // has its own receiver — `undefined` in a module — so its `this` is
+        // not the instance. Aliases (`const instance = this`) are variables:
+        // a nested function closing over one still writes the instance.
+        if (node.kind === ts.SyntaxKind.ThisKeyword) return thisIsInstance;
         if (ts.isIdentifier(node)) {
           const symbol = canonical(checker.getSymbolAtLocation(node));
           return symbol !== undefined && thisAliases.has(symbol);
@@ -981,17 +1211,21 @@ export const makePurityProver = (context: PurityContext) => {
       };
       // A function the constructor passes `this` to runs its body on the
       // constructed object: `install(this)` is the inline mutator with extra
-      // steps — local or IMPORTED, the callee resolves to its own file.
+      // steps — local or IMPORTED, namespace member included, the callee
+      // resolves to its own file.
       let effectful = false;
+      /** Function bodies already descended into: recursion (direct or mutual) must not re-enter. */
+      const visited = new Set<Node>();
       /**
        * `walk` descends into a nested function body only when that function
        * RUNS at construction: an IIFE (`(() => { … })()`) or a call to a
        * function the constructor actually invokes (`const f = () => { … };
        * f()`). A merely DECLARED closure runs later, so it is not descended
        * into. `inCtor` marks the constructor's own body: only its `return`
-       * replaces the constructed object.
+       * replaces the constructed object. `thisIsInstance` tracks whether a
+       * `this` keyword at this point still denotes the constructed object.
        */
-      const walk = (node: Node, inCtor: boolean): void => {
+      const walk = (node: Node, inCtor: boolean, thisIsInstance: boolean): void => {
         if (effectful) return;
         if (node !== body && ts.isFunctionLike(node)) return;
         if (inCtor && ts.isReturnStatement(node) && node.expression && unwrapped(node.expression).kind !== ts.SyntaxKind.ThisKeyword) {
@@ -1002,28 +1236,32 @@ export const makePurityProver = (context: PurityContext) => {
           ts.isCallExpression(node) &&
           node.arguments.length &&
           MUTATOR_CALLS.has(node.expression.getText()) &&
-          isThis(node.arguments[0])
+          isThis(node.arguments[0], thisIsInstance)
         ) {
           effectful = true;
           return;
         }
         if (ts.isCallExpression(node)) {
           const calleeNode = unwrapped(node.expression);
-          if (ts.isIdentifier(calleeNode)) {
-            const callee = canonical(checker.getSymbolAtLocation(calleeNode));
-            const entry = mutationTracker.mutatingEntryOf(callee ?? undefined, constructorParamFilter);
+          const callee = calleeResolver(node.expression);
+          if (callee) {
+            const entry = mutationTracker.mutatingEntryOf(callee, constructorParamFilter);
             if (entry) {
               for (const index of entry.indexes) {
-                const candidates = callArgIndexes(entry, index, node.arguments.length);
-                if (candidates.some((argIndex) => node.arguments[argIndex] && isThis(node.arguments[argIndex]))) {
-                  effectful = true;
-                  return;
+                const candidates = callArgIndexes(entry, index, argCount(node));
+                for (const argIndex of candidates) {
+                  const resolved = argumentAt(node, argIndex);
+                  const args = resolved === 'any' ? node.arguments : resolved;
+                  if (args.some((arg) => isThis(arg, thisIsInstance))) {
+                    effectful = true;
+                    return;
+                  }
                 }
               }
             }
-            // The constructor CALLS this function, so its body runs now (an
-            // arrow captures the constructor's `this`): descend into the body.
-            for (const decl of callee?.declarations ?? []) {
+            // The constructor CALLS this function, so its body runs now: descend
+            // into it — once per body, so a recursive callee cannot overflow.
+            for (const decl of callee.declarations ?? []) {
               let fn: Node | undefined;
               if (ts.isFunctionDeclaration(decl)) fn = decl;
               else if (ts.isVariableDeclaration(decl) && decl.initializer) {
@@ -1031,23 +1269,27 @@ export const makePurityProver = (context: PurityContext) => {
                 if (ts.isFunctionLike(init)) fn = init;
               }
               const fnBody = fn ? (fn as unknown as { body?: Node }).body : undefined;
-              if (fnBody) {
-                walk(fnBody, false);
+              if (fnBody && !visited.has(fnBody)) {
+                visited.add(fnBody);
+                // Only an arrow captures the constructor's `this`.
+                const capturesThis = ts.isArrowFunction(fnBody.parent);
+                walk(fnBody, false, thisIsInstance && capturesThis);
                 if (effectful) return;
               }
             }
           } else if (ts.isFunctionLike(calleeNode)) {
             // An immediately invoked function expression.
             const iifeBody = (calleeNode as unknown as { body?: Node }).body;
-            if (iifeBody) {
-              walk(iifeBody, false);
+            if (iifeBody && !visited.has(iifeBody)) {
+              visited.add(iifeBody);
+              walk(iifeBody, false, thisIsInstance && ts.isArrowFunction(calleeNode));
               if (effectful) return;
             }
           }
         }
-        ts.forEachChild(node, (child) => walk(child, inCtor));
+        ts.forEachChild(node, (child) => walk(child, inCtor, thisIsInstance));
       };
-      walk(body, true);
+      walk(body, true, true);
       if (effectful) return true;
     }
     return false;

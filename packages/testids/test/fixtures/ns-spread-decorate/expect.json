@@ -1,0 +1,11 @@
+{
+  "title": "a NAMESPACE import (`import * as helpers`) resolves like a named import: helpers.decorate(attrs, key) before the spread fails with RAW_ATTRIBUTE",
+  "status": "fixed",
+  "reason": "the callee resolution only handled bare identifiers, so `helpers.decorate(...)` was invisible and the namespace-marker shipped in production",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "namespace-marker" }
+  }
+}

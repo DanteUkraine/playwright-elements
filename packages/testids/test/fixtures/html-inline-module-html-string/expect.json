@@ -1,0 +1,11 @@
+{
+  "title": "an inline module script writing a literal HTML tag with the policed attribute is refused with RETAINED_ATTRIBUTE at index.html coordinates",
+  "status": "fixed",
+  "reason": "the artifact scan looked for the attribute name as a quoted needle, so the name inside an HTML string of a chunk was missed and data-testid=inline-html shipped in production",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RETAINED_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

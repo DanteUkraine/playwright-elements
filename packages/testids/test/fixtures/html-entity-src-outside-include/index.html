@@ -1,0 +1,10 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" /><title>fixture</title></head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+    <!-- the browser decodes &#46; to `.` before loading: /extra/side.ts -->
+    <script type="module" src="/extra/side&#46;ts"></script>
+  </body>
+</html>

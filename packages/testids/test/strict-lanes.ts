@@ -183,6 +183,6 @@ export const distText = (dir: string, outDir: string): string => {
   return parts.join('\n');
 };
 
-/** A build error must name the diagnostic code and point at the source. */
+/** A build error must name the diagnostic code and point at the source (a module or an HTML entry). */
 export const namesDiagnostic = (output: string, codes: readonly string[]): boolean =>
-  codes.some((code) => output.includes(code)) && /[\w./-]+\.(?:tsx?|jsx?|mts|cts):\d+:\d+/.test(output);
+  codes.some((code) => output.includes(code)) && /[\w./-]+\.(?:tsx?|jsx?|mts|cts|html?):\d+:\d+/.test(output);

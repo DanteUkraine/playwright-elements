@@ -17,7 +17,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, re
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { buildLane, distText, generate, scaffold } from './strict-lanes';
-import { materializePackageLink, prepareToolchain, type FixtureApp } from './toolchain';
+import { materializePackageLink, prepareToolchain, realDir, type FixtureApp } from './toolchain';
 
 const PKG_ROOT = resolve(__dirname, '..');
 const FIXTURES = join(__dirname, 'fixtures');
@@ -72,7 +72,7 @@ function prepareVite5Toolchain(): string {
 function prepareFixtureWith(modules: string, name: string): FixtureApp {
   const source = join(FIXTURES, name);
   if (!existsSync(source)) throw new Error(`unknown fixture "${name}"`);
-  const dir = mkdtempSync(join(tmpdir(), `pe-${basename(name)}-`));
+  const dir = realDir(mkdtempSync(join(tmpdir(), `pe-${basename(name)}-`)));
   cpSync(source, dir, { recursive: true });
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: `pe-${name}`, private: true, type: 'module' }));
   cpSync(modules, join(dir, 'node_modules'), { recursive: true, dereference: false });
@@ -85,11 +85,28 @@ function prepareFixtureWith(modules: string, name: string): FixtureApp {
  * BUILD_OK plus which emitted HTML asset (if any) carries the attribute, or
  * BUILD_FAIL with the plugin's message.
  */
+const DOC = resolve(__dirname, '../../../docs/test_ids.md');
+
+/**
+ * The consumer-side attribute scan EXACTLY as published in docs/test_ids.md,
+ * read out of the doc so the runner and the documentation cannot drift apart.
+ */
+const documentedHasTestIdAttr = (): string => {
+  const text = readFileSync(DOC, 'utf8');
+  const start = text.indexOf('const hasTestIdAttr');
+  if (start === -1) throw new Error('docs/test_ids.md must publish the consumer-side scan (hasTestIdAttr)');
+  const end = text.indexOf('\n  };', start);
+  if (end <= start) throw new Error('the published scan must be a complete function');
+  // The published snippet is TypeScript (tsc --strict consumer); the runners
+  // below execute it as plain JS, so the one type annotation is stripped here.
+  return text.slice(start, end + 5).replace('(html: string): boolean', '(html)');
+};
+
 const RUNNER = `
 import { build } from 'vite';
 // The attribute in NAME position inside a tag — the exact check published in
 // docs/test_ids.md (valueless, valued, any case; not data-testid-other, not text).
-const attr = /<[a-zA-Z][^>]*?\\sdata-testid(?=[\\s=/>])/i;
+${documentedHasTestIdAttr()}
 try {
   const out = await build({ build: { write: false, outDir: 'dist-mem' }, logLevel: 'silent' });
   const outputs = Array.isArray(out) ? out : [out];
@@ -99,7 +116,7 @@ try {
     const entries = Array.isArray(o.output) ? o.output.map((c) => [c.fileName ?? '?', c]) : Object.entries(o.output);
     for (const [name, chunk] of entries) {
       const text = typeof chunk.source === 'string' ? chunk.source : typeof chunk.code === 'string' ? chunk.code : '';
-      if (/\\.html?$/i.test(String(name)) && attr.test(text)) hits.push(String(name));
+      if (/\\.html?$/i.test(String(name)) && hasTestIdAttr(text)) hits.push(String(name));
     }
   }
   console.log('BUILD_OK attr=' + (hits.join(',') || 'no'));
@@ -251,7 +268,7 @@ test.describe('a post generateBundle rewrite of the HTML asset', () => {
       // asset of the returned output for the attribute.
       const CONSUMER = `
 import { build } from 'vite';
-const attr = /<[a-zA-Z][^>]*?\\sdata-testid(?=[\\s=/>])/i;
+${documentedHasTestIdAttr()}
 const out = await build({ build: { write: false, outDir: 'dist-mem' }, logLevel: 'silent' });
 const outputs = Array.isArray(out) ? out : [out];
 let hit = 'no';
@@ -259,7 +276,7 @@ for (const o of outputs) {
   const entries = Array.isArray(o.output) ? o.output.map((c) => [c.fileName ?? '?', c]) : Object.entries(o.output);
   for (const [name, chunk] of entries) {
     const text = typeof chunk.source === 'string' ? chunk.source : typeof chunk.code === 'string' ? chunk.code : '';
-    if (/\\.html?$/i.test(String(name)) && attr.test(text)) hit = String(name);
+    if (/\\.html?$/i.test(String(name)) && hasTestIdAttr(text)) hit = String(name);
   }
 }
 console.log('CONSUMER_SCAN attr=' + hit);
@@ -275,8 +292,38 @@ console.log('CONSUMER_SCAN attr=' + hit);
 });
 
 test.describe('HTML entry scan agrees with the Vite module graph — real builds', () => {
-  const entryFixtures = ['html-commented-script', 'html-note-src-attribute', 'html-query-src-outside-include', 'html-textarea-script', 'html-inline-module-import'];
+  const entryFixtures = [
+    'html-commented-script',
+    'html-note-src-attribute',
+    'html-query-src-outside-include',
+    'html-textarea-script',
+    'html-inline-module-import',
+    'html-entity-src-outside-include',
+    'html-inline-import-query',
+    'html-inline-import-alias',
+    'html-inline-module-text-mention',
+  ];
+  // Entry fixtures whose contract is a refusal with HTML coordinates.
+  const refusedEntryFixtures = ['html-inline-module-html-string'];
   for (const [label, toolchain] of toolchains) {
+    for (const name of refusedEntryFixtures) {
+      test(`${name} is refused with RETAINED_ATTRIBUTE at index.html coordinates on ${label}`, async () => {
+        test.setTimeout(300_000);
+        const app = prepareFixtureWith(toolchain(), name);
+        try {
+          scaffold(app.dir);
+          generate(app.dir);
+          const prod = buildLane(app.dir, 'prod', {});
+          expect(prod.status, `prod build must fail:\n${prod.output}`).not.toBe(0);
+          expect(prod.output).toContain('RETAINED_ATTRIBUTE');
+          expect(prod.output).toMatch(/index\.html:\d+:\d+/);
+          const e2e = buildLane(app.dir, 'e2e', { PE_TESTIDS: 'on' });
+          expect(e2e.status, `e2e build failed:\n${e2e.output}`).toBe(0);
+        } finally {
+          app.cleanup();
+        }
+      });
+    }
     for (const name of entryFixtures) {
       test(`${name} builds clean with a clean production artifact on ${label}`, async () => {
         test.setTimeout(300_000);
@@ -345,46 +392,69 @@ test.describe('multi-output build.write: false — every output is re-scanned', 
 });
 
 /**
- * The consumer-side check published in docs/test_ids.md must detect the
- * attribute in NAME position: valueless (`<div data-testid id="root">`),
- * valued, and any case — while a longer name (`data-testid-other`) and a plain
- * text mention pass. The test reads the regex OUT of the doc, so the two can
- * never drift apart.
+ * The consumer-side check published in docs/test_ids.md must parse tags, not
+ * search text: the attribute in NAME position counts (valueless, valued, any
+ * case, also behind a quoted `>` in another attribute), while a longer name
+ * (`data-testid-other`), a text mention, a comment and a mention inside
+ * another attribute's value do not. The tests read the function OUT of the
+ * doc, so the two can never drift apart; the last test compiles the whole
+ * published snippet under `tsc --strict` against the real vite types.
  */
-test.describe('the documented consumer scan regex', () => {
-  const DOC = resolve(__dirname, '../../../docs/test_ids.md');
-
-  const documentedRegex = (): RegExp => {
-    const text = readFileSync(DOC, 'utf8');
-    const line = text.split('\n').find((l) => l.includes('test attribute reached'));
-    expect(line, 'docs/test_ids.md must publish the consumer-side scan').toBeDefined();
-    const match = line!.match(/&& (\/.*\/[a-z]*)\.test\(text\)/);
-    expect(match, `the scan line must carry the attribute regex: ${line}`).toBeDefined();
-    return eval(match![1]) as RegExp;
+test.describe('the documented consumer scan (hasTestIdAttr)', () => {
+  const scan = (): ((html: string) => boolean) => {
+    const source = documentedHasTestIdAttr();
+    const arrow = source.replace(/^const hasTestIdAttr = /, '').replace(/;$/, '');
+    return (0, eval)(`(${arrow})`) as (html: string) => boolean;
   };
 
   test('matches valueless, valued and mixed-case attribute uses', () => {
-    const re = documentedRegex();
-    expect(re.test('<div data-testid id="root">')).toBe(true);
-    expect(re.test('<div data-testid="x">')).toBe(true);
-    expect(re.test('<div DATA-TESTID>')).toBe(true);
-    expect(re.test('<span data-testid />')).toBe(true);
-    expect(re.test('<div class="a" data-testid="x" id="r">')).toBe(true);
+    const has = scan();
+    expect(has('<div data-testid id="root">')).toBe(true);
+    expect(has('<div data-testid="x">')).toBe(true);
+    expect(has('<div DATA-TESTID>')).toBe(true);
+    expect(has('<span data-testid />')).toBe(true);
+    expect(has('<div class="a" data-testid="x" id="r">')).toBe(true);
   });
 
-  test('ignores a longer attribute name, a text mention and an attribute value', () => {
-    const re = documentedRegex();
-    expect(re.test('<div data-testid-other="x">')).toBe(false);
-    expect(re.test('<p>the data-testid attribute is reserved</p>')).toBe(false);
-    expect(re.test('<div title="data-testid is reserved">')).toBe(false);
-    expect(re.test('<div data-note="data-testid">')).toBe(false);
+  test('detects the attribute behind a quoted `>` in another value, but not a mention inside one', () => {
+    const has = scan();
+    // DOM reports 1 element here; a substring search misses the tag end.
+    expect(has('<div title="a>b" data-testid id="root">')).toBe(true);
+    // DOM reports 0 elements here; a substring search finds the name.
+    expect(has('<div title="example data-testid = xyz" id="root">')).toBe(false);
   });
 
-  test('the OLD check (data-testid\\s*=) missed the valueless form the new one catches', () => {
-    const re = documentedRegex();
-    const html = '<div data-testid id="root">';
-    expect(/data-testid\s*=/i.test(html)).toBe(false);
-    expect(re.test(html)).toBe(true);
+  test('ignores a longer attribute name, a text mention, a comment and an attribute value', () => {
+    const has = scan();
+    expect(has('<div data-testid-other="x">')).toBe(false);
+    expect(has('<p>the data-testid attribute is reserved</p>')).toBe(false);
+    expect(has('<div title="data-testid is reserved">')).toBe(false);
+    expect(has('<div data-note="data-testid">')).toBe(false);
+    expect(has('<!-- <div data-testid="commented"> -->')).toBe(false);
+  });
+
+  test('the whole documented snippet compiles under tsc --strict against the installed vite types', async () => {
+    test.setTimeout(300_000);
+    const text = readFileSync(DOC, 'utf8');
+    const block = text.match(/```ts\n([\s\S]*?hasTestIdAttr[\s\S]*?)```/);
+    expect(block !== null, 'docs/test_ids.md must publish the snippet').toBe(true);
+    const snippet = block![1]
+      .split('\n')
+      .map((line) => line.replace(/^ {2}/, ''))
+      .join('\n');
+    const app = prepareFixtureWith(toolchains[0][1](), 'html-late-bundle-marker');
+    try {
+      writeFileSync(join(app.dir, 'consumer.mts'), `import { build } from 'vite';\n\n${snippet}\n`);
+      const tsc = join(app.dir, 'node_modules', 'typescript', 'bin', 'tsc');
+      const result = spawnSync(
+        process.execPath,
+        [tsc, '--strict', '--noEmit', '--skipLibCheck', '--target', 'es2022', '--module', 'nodenext', '--moduleResolution', 'nodenext', 'consumer.mts'],
+        { cwd: app.dir, encoding: 'utf8', timeout: 120_000 },
+      );
+      expect(result.status, `the documented snippet must compile:\n${(result.stderr ?? '') + (result.stdout ?? '')}`).toBe(0);
+    } finally {
+      app.cleanup();
+    }
   });
 });
 
@@ -432,4 +502,130 @@ test.describe('a valueless late marker', () => {
       }
     });
   }
+});
+
+/**
+ * A late post-generateBundle hook can put removed source text back into the
+ * final maps (chunk.map.sourcesContent and the serialized .map asset) after
+ * the strict plugin's own generateBundle sanitized them. closeBundle — the
+ * last hook with the bundles in hand — sanitizes them again in EVERY captured
+ * bundle: on rollup (Vite 5.4.21) the returned output shares those objects, so
+ * a write:false consumer also gets clean maps; on rolldown-vite (Vite 8) each
+ * hook gets its own bundle copy, so the returned output is outside the plugin
+ * API (documented boundary) while the files written to disk are still cleaned
+ * by writeBundle.
+ */
+test.describe('a late post-generateBundle re-adds sourcesContent to the final maps', () => {
+  const MAP_RUNNER = `
+import { build } from 'vite';
+try {
+  const out = await build({ build: { write: false, outDir: 'dist-mem' }, logLevel: 'silent' });
+  const outputs = Array.isArray(out) ? out : [out];
+  let maps = 0;
+  let marker = 0;
+  for (const o of outputs) {
+    if (!('output' in o)) continue;
+    for (const chunk of o.output) {
+      if (chunk.map && Array.isArray(chunk.map.sourcesContent)) {
+        maps++;
+        if (chunk.map.sourcesContent.some((c) => typeof c === 'string' && c.includes('source-only-test-id'))) marker++;
+      }
+      if (/\\.map$/i.test(chunk.fileName ?? '') && typeof chunk.source === 'string') {
+        maps++;
+        if (chunk.source.includes('source-only-test-id')) marker++;
+      }
+    }
+  }
+  console.log('MAPS maps=' + maps + ' marker=' + marker);
+} catch (e) {
+  console.log('BUILD_FAIL');
+  console.log(String((e && e.message) || e));
+  process.exit(1);
+}
+`;
+  const runMaps = (dir: string, env: Record<string, string> = {}): { status: number; output: string } => {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', MAP_RUNNER], {
+      cwd: dir,
+      encoding: 'utf8',
+      timeout: 120_000,
+      env: { ...process.env, ...env },
+    });
+    return { status: result.status ?? -1, output: (result.stderr ?? '') + (result.stdout ?? '') };
+  };
+
+  for (const [label, toolchain] of toolchains) {
+    const rolldown = label.includes('8.');
+
+    test(`write: false on ${label}: ${rolldown ? 'boundary — separate bundle copies per hook, the returned maps may carry the marker' : 'returned maps are cleaned by closeBundle'}`, async () => {
+      test.setTimeout(300_000);
+      const app = prepareFixtureWith(toolchain(), 'html-late-sourcemap-marker');
+      try {
+        scaffold(app.dir);
+        generate(app.dir);
+        const result = runMaps(app.dir);
+        expect(result.status, `build must succeed:\\n${result.output}`).toBe(0);
+        const m = result.output.match(/MAPS maps=(\d+) marker=(\d+)/);
+        expect(m !== null, `runner output:\\n${result.output}`).toBe(true);
+        expect(Number(m![1]), 'at least one map must be inspected').toBeGreaterThan(0);
+        if (rolldown) {
+          // Documented boundary: rolldown-vite hands each hook its own bundle
+          // copy, so the plugin cannot reach the returned output — the marker
+          // is visible to the programmatic consumer there.
+          expect(Number(m![2])).toBeGreaterThan(0);
+        } else {
+          // rollup shares the bundle object: closeBundle re-sanitizes it, and
+          // the returned output (same objects) is clean.
+          expect(Number(m![2]), `returned maps must be clean:\\n${result.output}`).toBe(0);
+        }
+      } finally {
+        app.cleanup();
+      }
+    });
+
+    test(`a disk build on ${label} leaves no marker in the written maps`, async () => {
+      test.setTimeout(300_000);
+      const app = prepareFixtureWith(toolchain(), 'html-late-sourcemap-marker');
+      try {
+        scaffold(app.dir);
+        generate(app.dir);
+        const prod = buildLane(app.dir, 'prod', {});
+        expect(prod.status, `prod build failed:\\n${prod.output}`).toBe(0);
+        const artifact = distText(app.dir, 'prod');
+        expect(artifact, 'the marker must not reach the written .map files').not.toContain('source-only-test-id');
+      } finally {
+        app.cleanup();
+      }
+    });
+  }
+
+  test('multi-output write: false on vite 5.4.21 with the marker only in the FIRST output: both outputs come back clean', async () => {
+    test.setTimeout(300_000);
+    const app = prepareFixtureWith(toolchains[1][1](), 'html-late-sourcemap-marker');
+    try {
+      scaffold(app.dir);
+      generate(app.dir);
+      const result = runMaps(app.dir, { MULTI_OUTPUT: '1', LATE_OUTPUT: 'one' });
+      expect(result.status, `build must succeed:\\n${result.output}`).toBe(0);
+      const m = result.output.match(/MAPS maps=(\d+) marker=(\d+)/);
+      expect(m !== null, `runner output:\\n${result.output}`).toBe(true);
+      expect(Number(m![1])).toBeGreaterThan(0);
+      expect(Number(m![2]), `every output's returned maps must be clean:\\n${result.output}`).toBe(0);
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('multi-output disk build on vite 5.4.21 with the marker only in the FIRST output: written maps are clean', async () => {
+    test.setTimeout(300_000);
+    const app = prepareFixtureWith(toolchains[1][1](), 'html-late-sourcemap-marker');
+    try {
+      scaffold(app.dir);
+      generate(app.dir);
+      const prod = buildLane(app.dir, 'prod', { MULTI_OUTPUT: '1', LATE_OUTPUT: 'one' });
+      expect(prod.status, `prod build failed:\\n${prod.output}`).toBe(0);
+      expect(distText(app.dir, 'prod')).not.toContain('source-only-test-id');
+    } finally {
+      app.cleanup();
+    }
+  });
 });

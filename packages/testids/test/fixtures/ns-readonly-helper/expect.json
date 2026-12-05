@@ -1,0 +1,11 @@
+{
+  "title": "a READ-ONLY helper reached through a namespace import passes: no write, so the spread stays provable",
+  "status": "fixed",
+  "reason": "positive control for the namespace resolution: `helpers.read(attrs)` writes nothing and must not block the build",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "ns", "h2": "stamp" },
+    "attributes": { "h2": "app-retry-w1" }
+  }
+}

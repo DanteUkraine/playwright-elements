@@ -38,7 +38,7 @@ import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
 import { pathKey } from './paths';
 import { testIdPathToValue } from '../builder';
-import { callArgIndexes, createMutationTracker, KEYED_MUTATOR_CALLS, makePurityProver, MUTATOR_CALLS, readSymbol, returnedExpressions, type MutationFilter } from './purity';
+import { callArgIndexes, createMutationTracker, KEYED_MUTATOR_CALLS, makeCalleeResolver, makeCallArgsResolver, makePurityProver, MUTATOR_CALLS, readSymbol, returnedExpressions, type MutationFilter } from './purity';
 import { makeCanonical } from './symbols';
 
 /** Options for {@link testIdsPlugin}. */
@@ -246,6 +246,31 @@ export const sanitizeInlineMaps = (code: string): string =>
   );
 
 /**
+ * Decodes the character references a browser decodes in an attribute name or
+ * value: numeric (`&#46;`, `&#x2E;`) and the common named ones. A `src` written
+ * as `/extra/side&#46;ts` loads `/extra/side.ts`, so the entry scan has to read
+ * the decoded value, and an attribute name spelled `data-test&#105;d` is still
+ * the policed attribute once decoded.
+ */
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: '\u00a0',
+};
+
+const decodeHtmlEntities = (text: string): string =>
+  text.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, (whole, ref: string) => {
+    if (ref[0] === '#') {
+      const code = ref[1] === 'x' || ref[1] === 'X' ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    }
+    return HTML_NAMED_ENTITIES[ref.toLowerCase()] ?? whole;
+  });
+
+/**
  * The attribute written in HTML, with the offset of its name.
  *
  * HTML attribute names are ASCII case-insensitive, and a comment or element text
@@ -331,7 +356,8 @@ const findHtmlAttribute = (html: string, name: string): { index: number; spellin
         index++;
       }
       const spelling = html.slice(attributeStart, index);
-      if (spelling && spelling.toLowerCase() === wanted) return { index: attributeStart, spelling };
+      // The browser decodes character references before comparing names.
+      if (spelling && decodeHtmlEntities(spelling).toLowerCase() === wanted) return { index: attributeStart, spelling };
       while (index < html.length && isSpace(html[index])) index++;
       if (html[index] !== '=') continue;
       index++;
@@ -408,6 +434,82 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    */
   let businessTokens = new Set<string>();
 
+  /** Vite's `resolve.alias` as rules, in config order (array or record form). */
+  const aliasRulesOf = (config: ViteConfigLike | undefined): { find: string | RegExp; replacement: string }[] => {
+    const alias = (config as { resolve?: { alias?: unknown } } | undefined)?.resolve?.alias;
+    if (!alias) return [];
+    if (Array.isArray(alias)) {
+      return alias
+        .filter(
+          (entry): entry is { find: string | RegExp; replacement: string } =>
+            !!entry && typeof entry === 'object' && 'find' in entry && 'replacement' in entry,
+        )
+        .map((entry) => ({ find: entry.find, replacement: String(entry.replacement) }));
+    }
+    return Object.entries(alias as Record<string, unknown>).map(([find, replacement]) => ({ find, replacement: String(replacement) }));
+  };
+
+  /**
+   * Applies Vite's `resolve.alias` to a specifier with Vite's matching rules: a
+   * string `find` matches the id itself or a `find/…` prefix, a RegExp replaces.
+   */
+  const applyAlias = (specifier: string, config: ViteConfigLike | undefined): string | undefined => {
+    for (const rule of aliasRulesOf(config)) {
+      if (typeof rule.find === 'string') {
+        if (specifier === rule.find || specifier.startsWith(`${rule.find}/`)) {
+          return rule.replacement + specifier.slice(rule.find.length);
+        }
+      } else if (rule.find.test(specifier)) {
+        return specifier.replace(rule.find, rule.replacement);
+      }
+    }
+    return undefined;
+  };
+
+  /** Vite queries whose payload ships verbatim instead of being transformed. */
+  const SPECIAL_QUERY_RE = /[?&](?:raw|inline|url|worker|sharedworker)\b/i;
+  const PROBE_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'];
+  const PROBE_INDEX_SUFFIXES = ['/index.ts', '/index.tsx', '/index.js', '/index.jsx'];
+
+  /**
+   * Resolves one static specifier to the file Vite loads for it, the way Vite
+   * resolves it: `resolve.alias` first, then a root-relative path against the
+   * Vite root (with extension probing), then the project's own TS resolution
+   * against the importing file. A plain query or hash (`?v=1`) is cache
+   * busting, not part of the path; Vite's special queries (`?raw`, `?inline`,
+   * `?url`, …) load the source verbatim, so the file stays OUT of the analysed
+   * graph and `buildEnd` reports it as UNANALYZED_MODULE.
+   */
+  const resolveSpecifierToFile = (
+    ts: Ts,
+    specifier: string,
+    containingFile: string,
+    options: import('typescript').CompilerOptions,
+    viteRoot: string,
+    config: ViteConfigLike | undefined,
+  ): string | undefined => {
+    if (SPECIAL_QUERY_RE.test(specifier)) return undefined;
+    const bare = specifier.replace(/[?#].*$/, '');
+    if (!bare) return undefined;
+    const aliased = applyAlias(bare, config);
+    if (aliased) {
+      const target = isAbsolute(aliased) ? aliased : pathKey(viteRoot, aliased);
+      for (const candidate of [target, ...PROBE_EXTENSIONS.map((ext) => target + ext), ...PROBE_INDEX_SUFFIXES.map((suffix) => target + suffix)]) {
+        if (SOURCE_RE.test(candidate) && existsSync(candidate)) return pathKey(candidate);
+      }
+    }
+    if (bare.startsWith('/')) {
+      const target = pathKey(viteRoot, bare.replace(/^\//, ''));
+      for (const candidate of [target, ...PROBE_EXTENSIONS.map((ext) => target + ext), ...PROBE_INDEX_SUFFIXES.map((suffix) => target + suffix)]) {
+        if (SOURCE_RE.test(candidate) && existsSync(candidate)) return pathKey(candidate);
+      }
+      return undefined;
+    }
+    const resolved = ts.resolveModuleName(bare, containingFile, options, ts.sys).resolvedModule?.resolvedFileName;
+    if (resolved && !resolved.includes('node_modules')) return pathKey(resolved);
+    return undefined;
+  };
+
   /** Every entry path a build can start from. */
   const inputPaths = (input: unknown): string[] => {
     if (typeof input === 'string') return [input];
@@ -468,8 +570,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     const attrs = new Map<string, string>();
     const inner = text.slice(open + 1, end).replace(/^[a-zA-Z][^\s/>]*/, '');
     for (const match of inner.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
-      const name = match[1].toLowerCase();
-      if (!attrs.has(name)) attrs.set(name, match[2] ?? match[3] ?? match[4] ?? '');
+      const name = decodeHtmlEntities(match[1]).toLowerCase();
+      if (!attrs.has(name)) attrs.set(name, decodeHtmlEntities(match[2] ?? match[3] ?? match[4] ?? ''));
     }
     return attrs;
   };
@@ -492,8 +594,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   interface HtmlScripts {
     /** The `src` of every module script in real markup. */
     readonly srcs: string[];
-    /** The bodies of inline module scripts (`<script type="module">…</script>`): Vite bundles them as modules, so their imports join the graph. */
-    readonly inlineModules: string[];
+    /**
+     * The bodies of inline module scripts (`<script type="module">…</script>`):
+     * Vite bundles them as modules, so their imports join the graph. `start` is
+     * the body's offset in the HTML text, for diagnostics with coordinates.
+     */
+    readonly inlineModules: readonly { body: string; start: number }[];
   }
 
   /**
@@ -507,7 +613,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    */
   const scanHtmlScripts = (text: string): HtmlScripts => {
     const srcs: string[] = [];
-    const inlineModules: string[] = [];
+    const inlineModules: { body: string; start: number }[] = [];
     let cursor = 0;
     while (cursor < text.length) {
       const open = text.indexOf('<', cursor);
@@ -538,7 +644,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         if (isModule) {
           const src = attrs.get('src') ?? '';
           if (src && !/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(src)) srcs.push(src);
-          else if (!src) inlineModules.push(text.slice(end + 1, span.bodyEnd));
+          else if (!src) inlineModules.push({ body: text.slice(end + 1, span.bodyEnd), start: end + 1 });
         }
         cursor = span.next;
         continue;
@@ -566,7 +672,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * file no page imports is never analysed and a page module outside the
    * tsconfig include is still reached.
    */
-  const collectEntries = (config: ViteConfigLike | undefined, viteRoot: string): CollectedEntries => {
+  const collectEntries = (
+    ts: Ts,
+    config: ViteConfigLike | undefined,
+    viteRoot: string,
+    options: import('typescript').CompilerOptions,
+  ): CollectedEntries => {
     const configured = [...inputPaths(config?.build?.rollupOptions?.input), ...inputPaths(config?.build?.lib?.entry)];
     const inputs = configured.length ? configured : ['index.html'];
     const entries: string[] = [];
@@ -577,16 +688,13 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         if (!existsSync(htmlPath)) continue;
         const text = readFileSync(htmlPath, 'utf8');
         htmlFiles.push({ path: htmlPath, text });
-        for (const rawSrc of scanHtmlScripts(text).srcs) {
-          // A query or hash on the script URL (`/extra/main.tsx?v=1`) is not
-          // part of the file path: Vite bundles the file itself, so the walk
-          // starts at the file, exactly where buildEnd compares module ids.
-          const src = rawSrc.replace(/[?#].*$/, '');
-          if (!src) continue;
-          // A relative `src` resolves against the page's own URL (admin/index.html
-          // with src="./main.tsx" loads admin/main.tsx); a root-relative `/...`
-          // resolves against the Vite root.
-          entries.push(src.startsWith('/') ? pathKey(viteRoot, src.replace(/^\//, '')) : pathKey(dirname(htmlPath), src));
+        for (const src of scanHtmlScripts(text).srcs) {
+          // The src resolves exactly like an import Vite makes for the page:
+          // alias, root-relative against the Vite root, page-relative against
+          // the page's own URL, with extension probing; a plain query (`?v=1`)
+          // is stripped because Vite bundles the file itself.
+          const file = resolveSpecifierToFile(ts, src, htmlPath, options, viteRoot, config);
+          if (file) entries.push(file);
         }
       } else {
         entries.push(pathKey(viteRoot, input));
@@ -607,31 +715,18 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     body: string,
     options: import('typescript').CompilerOptions,
     viteRoot: string,
+    config: ViteConfigLike | undefined,
   ): string[] => {
     const out: string[] = [];
     const pre = ts.preProcessFile(body, true, true);
     for (const imported of [...pre.importedFiles, ...pre.referencedFiles]) {
       const specifier = (imported as { fileName?: string }).fileName;
       if (!specifier) continue;
-      // A root-relative specifier (`/extra/side.ts`) resolves against the Vite
-      // root, exactly like a root-relative script src; TS alone would look for
-      // it in node_modules, so resolve it against the root directly.
-      if (specifier.startsWith('/')) {
-        const base = pathKey(viteRoot, specifier.replace(/^\//, '').replace(/[?#].*$/, ''));
-        for (const candidate of [
-          base,
-          ...['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'].map((ext) => base + ext),
-          ...['/index.ts', '/index.tsx', '/index.js', '/index.jsx'].map((suffix) => base + suffix),
-        ]) {
-          if (SOURCE_RE.test(candidate) && existsSync(candidate)) {
-            out.push(pathKey(candidate));
-            break;
-          }
-        }
-        continue;
-      }
-      const resolved = ts.resolveModuleName(specifier, htmlPath, options, ts.sys).resolvedModule?.resolvedFileName;
-      if (resolved && !resolved.includes('node_modules')) out.push(pathKey(resolved));
+      // Each import resolves the way Vite resolves it for this page: alias,
+      // root-relative against the Vite root, page-relative against the page,
+      // a plain query stripped; `?raw`/`?inline`/… stay out of the graph.
+      const file = resolveSpecifierToFile(ts, specifier, htmlPath, options, viteRoot, config);
+      if (file) out.push(file);
     }
     return out;
   };
@@ -649,6 +744,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     entries: readonly string[],
     options: import('typescript').CompilerOptions,
     viteRoot: string,
+    config: ViteConfigLike | undefined,
   ): string[] => {
     const seen = new Set<string>();
     const queue = [...entries];
@@ -675,8 +771,10 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       for (const imported of [...pre.importedFiles, ...pre.referencedFiles, ...pre.libReferenceDirectives]) {
         const specifier = (imported as { fileName?: string }).fileName;
         if (!specifier) continue;
-        const resolved = ts.resolveModuleName(specifier, file, options, ts.sys).resolvedModule?.resolvedFileName;
-        if (resolved && !resolved.includes('node_modules')) queue.push(resolved);
+        // Resolved like Vite resolves it: alias, root-relative, relative, with
+        // a plain query stripped; special queries (`?raw` & co) stay out.
+        const resolved = resolveSpecifierToFile(ts, specifier, file, options, viteRoot, config);
+        if (resolved) queue.push(resolved);
       }
     }
     return [...seen];
@@ -716,19 +814,21 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       }
     }
 
-    const collected = collectEntries(resolvedConfig, viteRoot);
+    const collected = collectEntries(ts, resolvedConfig, viteRoot, compilerOptions);
     const entries = [...collected.entries];
     // Inline module scripts of an HTML input are bundled by Vite as modules of
     // that page; their static imports join the entry set, so a module reached
     // only through one (even outside tsconfig include) is analysed, not
     // reported as UNANALYZED_MODULE.
+    const inlineScripts: { html: (typeof collected.htmlFiles)[number]; inline: { body: string; start: number } }[] = [];
     for (const html of collected.htmlFiles) {
-      for (const body of scanHtmlScripts(html.text).inlineModules) {
-        entries.push(...inlineModuleImports(ts, html.path, body, compilerOptions, viteRoot));
+      for (const inline of scanHtmlScripts(html.text).inlineModules) {
+        inlineScripts.push({ html, inline });
+        entries.push(...inlineModuleImports(ts, html.path, inline.body, compilerOptions, viteRoot, resolvedConfig));
       }
     }
     const entryFiles = new Set(entries.map((entry) => pathKey(entry)));
-    let files = collectClosure(ts, entries, compilerOptions, viteRoot);
+    let files = collectClosure(ts, entries, compilerOptions, viteRoot, resolvedConfig);
     if (files.length === 0) {
       // No entry found: fall back to the project's own sources, never to test
       // files, so a co-located test cannot block a production build.
@@ -758,6 +858,42 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     const editsByFile = new Map<string, Edit[]>();
     const consumedByFile = new Map<string, [number, number][]>();
     const errors: PluginError[] = [];
+    // An inline module script runs as a page module, and when it writes HTML —
+    // a string literal holding a tag — the attribute inside that string reaches
+    // the production DOM verbatim. The JS artifact scan reads chunks, but the
+    // coordinate belongs to index.html, so the literals of every inline module
+    // are scanned here, as HTML.
+    if (strict && verifyArtifacts) {
+      for (const { html, inline } of inlineScripts) {
+        const rel = relative(root, html.path).split('\\').join('/');
+        const inlineSource = ts.createSourceFile(`${rel}#inline`, inline.body, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+        const scanLiterals = (node: import('typescript').Node): void => {
+          if (
+            ts.isStringLiteral(node) ||
+            ts.isNoSubstitutionTemplateLiteral(node) ||
+            ts.isTemplateHead(node) ||
+            ts.isTemplateMiddle(node) ||
+            ts.isTemplateTail(node)
+          ) {
+            const found = findHtmlAttribute(node.text, attribute);
+            if (found) {
+              const pos = inline.start + node.getStart(inlineSource) + 1 + found.index;
+              const before = html.text.slice(0, pos);
+              const line = before.split('\n').length;
+              const column = pos - before.lastIndexOf('\n');
+              errors.push({
+                file: html.path,
+                pos,
+                loc: `${rel}:${line}:${column}`,
+                message: `RETAINED_ATTRIBUTE: "${found.spelling}" is written into HTML by an inline module script of the HTML entry, and a strict build serves no test attributes; remove it there, or set it from a stamp that the build strips`,
+              });
+            }
+          }
+          ts.forEachChild(node, scanLiterals);
+        };
+        scanLiterals(inlineSource);
+      }
+    }
     const removedSymbols = new Set<import('typescript').Symbol>();
     const removedDeclRangesByFile = new Map<string, [number, number][]>();
     /** Declarators that leave, grouped by statement: the edit needs the whole list. */
@@ -2002,6 +2138,18 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       canonical,
       unwrapped: (expression) => unwrapped(ts, expression),
     });
+    const calleeResolver = makeCalleeResolver({
+      ts,
+      checker,
+      canonical,
+      unwrapped: (expression) => unwrapped(ts, expression),
+    });
+    const { argumentAt, argCount } = makeCallArgsResolver({
+      ts,
+      checker,
+      canonical,
+      unwrapped: (expression) => unwrapped(ts, expression),
+    });
     /**
      * The member chain of an expression from its root: `box.attrs` -> ['attrs'],
      * `box.attrs[key]` -> ['attrs', undefined] (the runtime key). Used to tell a
@@ -2162,18 +2310,24 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           found = true;
           return;
         }
-        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+        if (ts.isCallExpression(node)) {
           // A helper the setter passes `this` to runs on the object:
           // `writeMarker(this)` can add the attribute inside the helper's body —
-          // local or IMPORTED, the callee resolves to its own module.
-          const callee = canonical(checker.getSymbolAtLocation(node.expression));
-          const entry = mutationTracker.mutatingEntryOf(callee, setterHelperFilter);
+          // local or IMPORTED or a NAMESPACE member (`helpers.writeMarker(this)`),
+          // the callee resolves to its own module. A spread argument (`f(...args)`)
+          // maps onto the tuple's elements.
+          const callee = calleeResolver(node.expression);
+          const entry = callee ? mutationTracker.mutatingEntryOf(callee, setterHelperFilter) : undefined;
           if (entry) {
             for (const index of entry.indexes) {
-              const candidates = callArgIndexes(entry, index, node.arguments.length);
-              if (candidates.some((argIndex) => node.arguments[argIndex] && isThisArg(node.arguments[argIndex]))) {
-                found = true;
-                return;
+              const candidates = callArgIndexes(entry, index, argCount(node));
+              for (const argIndex of candidates) {
+                const resolved = argumentAt(node, argIndex);
+                const args = resolved === 'any' ? node.arguments : resolved;
+                if (args.some((arg) => isThisArg(arg))) {
+                  found = true;
+                  return;
+                }
               }
             }
           }
@@ -2907,6 +3061,21 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * analysis could not read (an imported object, a parameter) carries it past
    * every static rule. The name is known, so the artifact is the place to refuse it.
    */
+  /**
+   * The policed attribute inside an HTML string literal of a chunk. The quoted
+   * needles below match a bare attribute name; a module that writes markup
+   * (`el.innerHTML += '<p data-testid="x">'`) carries the name inside a longer
+   * string, where they do not match — so every string literal is read as HTML.
+   * A plain text mention is not a tag and does not match.
+   */
+  const htmlAttrInStringLiterals = (code: string, name: string): boolean => {
+    for (const match of code.matchAll(/'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|`((?:[^`\\]|\\.)*)`/gs)) {
+      const text = match[1] ?? match[2] ?? match[3] ?? '';
+      if (findHtmlAttribute(text, name) !== undefined) return true;
+    }
+    return false;
+  };
+
   const retainedAttribute = (bundle: Record<string, unknown>): string[] => {
     const hits: string[] = [];
     for (const [fileName, item] of Object.entries(bundle)) {
@@ -2934,10 +3103,15 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       const text = typeof chunk.code === 'string' ? chunk.code : undefined;
       if (!text) continue;
       const needles = [`'${attribute}'`, `"${attribute}"`, '`' + attribute + '`'];
-      if (needles.some((needle) => text.includes(needle))) {
+      const named = needles.some((needle) => text.includes(needle));
+      // The name can also sit inside an HTML string the module writes.
+      const inHtmlString = !named && htmlAttrInStringLiterals(text, attribute);
+      if (named || inHtmlString) {
         hits.push(
-          `  RETAINED_ATTRIBUTE: "${attribute}" reaches ${fileName}; a raw attribute arrived through a spread the analysis could not read. ` +
-            'Use {...testIdProps(id)}, or set `verify: \'off\'` when your own code legitimately names the attribute',
+          `  RETAINED_ATTRIBUTE: "${attribute}" reaches ${fileName}; ` +
+            (inHtmlString
+              ? 'an HTML string written by a module carries the attribute name, and a strict build serves no test attributes'
+              : 'a raw attribute arrived through a spread the analysis could not read. Use {...testIdProps(id)}, or set `verify: \'off\'` when your own code legitimately names the attribute'),
         );
       }
     }
@@ -3226,6 +3400,34 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
      * `writeBundle`, bypassing the bundle object, is outside it.
      */
     closeBundle() {
+      // Maps: a `generateBundle` hook that runs after ours (`order: 'post'`)
+      // can put removed source text back into `chunk.map.sourcesContent` or into
+      // the serialized `.map` asset after our own sanitizing pass. closeBundle
+      // is the last hook with the bundles in hand, so every captured bundle's
+      // maps are cleaned here — on rollup (Vite 5.4.21) the returned output
+      // shares these objects, so a programmatic `build.write: false` consumer
+      // also gets the clean maps, in EVERY output. On rolldown-vite (Vite 8)
+      // each hook gets its own bundle copy, so this cannot reach the returned
+      // output there; the written files on disk are sanitized in writeBundle.
+      for (const bundle of lastBundles) {
+        for (const item of Object.values(bundle)) {
+          const chunk = item as { map?: MapLike | null; code?: unknown; source?: unknown; fileName?: string };
+          if (!chunk || typeof chunk !== 'object') continue;
+          if (chunk.map) applyMapSanitizing(chunk.map);
+          if (typeof chunk.fileName === 'string' && /\.map$/i.test(chunk.fileName) && typeof chunk.source === 'string') {
+            try {
+              const map = JSON.parse(chunk.source) as MapLike;
+              if (applyMapSanitizing(map)) chunk.source = JSON.stringify(map);
+            } catch {
+              // not a JSON map — leave it
+            }
+          }
+          if (typeof chunk.code === 'string' && chunk.code.includes('sourceMappingURL=data:')) {
+            const sanitized = sanitizeInlineMaps(chunk.code);
+            if (sanitized !== chunk.code) chunk.code = sanitized;
+          }
+        }
+      }
       if (!strict || !verifyArtifacts || !lastBundles.size) return;
       // Every output's bundle, not only the last one: a post generateBundle
       // rewrite of ANY output's HTML is refused here (where the bundle object

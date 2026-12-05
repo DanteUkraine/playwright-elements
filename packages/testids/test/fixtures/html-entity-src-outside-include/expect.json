@@ -1,0 +1,12 @@
+{
+  "title": "an HTML-entity-encoded script src (`/extra/side&#46;ts`) resolves to the decoded file: Vite bundles extra/side.ts and the analysis agrees (data-side=loaded in both lanes, no UNANALYZED_MODULE)",
+  "status": "fixed",
+  "reason": "the entry scan read the raw attribute value, so `/extra/side&#46;ts` never matched a file and buildEnd reported UNANALYZED_MODULE although Vite loaded it",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" },
+    "parity": { "html": { "data-side": "loaded" } }
+  }
+}

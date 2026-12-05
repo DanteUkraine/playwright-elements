@@ -267,9 +267,13 @@ const locationId = defineTestId('weather.locationName');
   returns anything but `this` or installs an accessor on it - directly
   (`Object.defineProperty(this, 'id', { get })`), through an alias of `this`, or
   through a helper the constructor passes `this` to (`install(this)`, local OR
-  imported), or through a function the constructor actually INVOKES at
+  imported, or a namespace member `helpers.install(this)`), or through a
+  function the constructor actually INVOKES at
   construction (an IIFE or a called local arrow - a merely declared closure
-  runs later and is not descended into);
+  runs later and is not descended into; a plain non-arrow function has its
+  own receiver, `undefined` in a module, so its `this` is not the instance,
+  while an arrow captures it - and direct or mutual recursion terminates the
+  walk instead of overflowing it);
   a plain `readonly` field still reads as data. The child may be a `function`
   or a `const` arrow, and the
   value is followed by name through an explicit attribute, a forwarded props
@@ -297,7 +301,13 @@ const locationId = defineTestId('weather.locationName');
   (`writeMarker(this)`) - local OR imported, the import is resolved to the
   helper's own module; the same cross-module resolution applies to a helper the
   object is passed to directly (`decorate(attrs, key)` with the mutator in a
-  neighbouring file). Property forwarding (`{...props}`) stays legal. The HTML entry is read as HTML - names
+  neighbouring file). Namespace
+  members (`helpers.decorate(...)`), re-export chains and import cycles resolve
+  the same way (cycle summaries settle to a fixpoint), a rest write forwarded
+  through a nested call (`inner(first, second)`) maps to the actual argument
+  index, and a static tuple spread at the call site (`decorate(...args)` with
+  `args = [other, attrs] as const`) maps the element index onto the tuple's
+  element. Property forwarding (`{...props}`) stays legal. The HTML entry is read as HTML - names
   are case-insensitive and counted only in the name position, so
   `title="data-testid is reserved"` is a value; the content of the raw-text
   elements (`textarea`, `title`, `style`, `script`, `xmp`, `iframe`,
@@ -320,18 +330,54 @@ const locationId = defineTestId('weather.locationName');
   and no hook after the last one holds the final bundle, so with
   `build.write: false` such a mutation reaches the returned `output` but is
   invisible to earlier plugins — a programmatic consumer verifies the returned
-  output itself. The check matches the attribute in NAME position inside a tag:
-  valueless (`<div data-testid id="root">`), valued, and any case all count, while
-  a longer name (`data-testid-other`) and a plain text mention do not:
+  output itself. The same `closeBundle` pass re-sanitizes every
+  captured bundle's source maps (`chunk.map.sourcesContent`, the serialized
+  `.map` asset, inline `sourceMappingURL` payloads), so on rollup (Vite 5.4.21)
+  a late post-`generateBundle` hook cannot put removed source text back into
+  the returned output either - also with `build.write: false` and in every one
+  of several outputs; on rolldown-vite (Vite 8) the returned output stays
+  outside the API (separate bundle copies per hook), while the files written
+  to disk are cleaned in `writeBundle` on both engines. The check parses tags instead of searching text: an attribute
+  is a NAME inside a tag, outside quoted values — valueless
+  (`<div data-testid id=\"root\">`), valued, and any case all count, while a
+  longer name (`data-testid-other`), a plain text mention, a comment, and a
+  mention inside another attribute's value (`title=\"a>b\"`,
+  `title=\"data-testid = xyz\"`) do not:
 
   ```ts
+  const hasTestIdAttr = (html: string): boolean => {
+    for (let i = html.indexOf('<'); i !== -1; i = html.indexOf('<', i + 1)) {
+      if (html.startsWith('<!--', i)) {
+        const end = html.indexOf('-->', i + 4);
+        if (end === -1) return false;
+        i = end + 2;
+        continue;
+      }
+      if (!/[a-zA-Z]/.test(html[i + 1] ?? '')) continue; // closing tag, doctype, PI
+      let quote = '';
+      let end = i + 1;
+      for (; end < html.length; end++) {
+        const ch = html[end];
+        if (quote) {
+          if (ch === quote) quote = '';
+        } else if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === '>') break;
+      }
+      const inner = html.slice(i + 1, end).replace(/^[a-zA-Z][^\s/>]*/, '');
+      for (const attr of inner.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*))?/g)) {
+        if (attr[1].toLowerCase() === 'data-testid') return true;
+      }
+      i = end;
+    }
+    return false;
+  };
+
   const out = await build({ build: { write: false } });
-  const outputs = Array.isArray(out) ? out : [out];
-  for (const o of outputs) {
-    const entries = Array.isArray(o.output) ? o.output.map((c) => [c.fileName ?? '?', c]) : Object.entries(o.output);
-    for (const [name, chunk] of entries) {
-      const text = typeof chunk.source === 'string' ? chunk.source : typeof chunk.code === 'string' ? chunk.code : '';
-      if (/\.html?$/i.test(String(name)) && /<[a-zA-Z][^>]*?\sdata-testid(?=[\s=/>])/i.test(text)) throw new Error(`test attribute reached ${name}`);
+  for (const o of Array.isArray(out) ? out : [out]) {
+    if (!('output' in o)) continue; // watch mode returns a RollupWatcher, which has no `output`
+    for (const chunk of o.output) {
+      const text = 'code' in chunk ? chunk.code : 'source' in chunk ? String(chunk.source) : '';
+      if (/\.html?$/i.test(chunk.fileName ?? '') && hasTestIdAttr(text)) throw new Error(`test attribute reached ${chunk.fileName}`);
     }
   }
   ```
@@ -344,10 +390,20 @@ const locationId = defineTestId('weather.locationName');
   text, so a `<script src=...>` inside a `<textarea>` is a sample, not an entry;
   attribute values are parsed as values (a `data-note`
   value that mentions `src=...` is not a `src`, and `data-src` is not a `src`),
-  and a query on the `src` (`/extra/main.tsx?v=1`) is not part of the file path.
+  and a query on the `src` (`/extra/main.tsx?v=1`) is not part of the file path. Attribute values are
+  decoded as the browser decodes them (`/extra/side&#46;ts` loads
+  `/extra/side.ts`), and every script `src` and inline-module import resolves
+  the way Vite resolves it: `resolve.alias` applies and a plain query is cache
+  busting, while Vite's special queries (`?raw`, `?inline`, `?url`, `?worker`)
+  keep the file OUT of the analysed graph on purpose - it ships verbatim and
+  fails as `UNANALYZED_MODULE`.
   An INLINE module script (`<script type="module">import "/extra/side.ts"</script>`)
   is bundled by Vite as a module of the page, so its static imports join the
-  graph too — a module Vite bundles outside `tsconfig.include` is still
+  graph too. An inline module that writes a literal HTML tag
+  carrying the attribute (`document.body.innerHTML += '<p data-testid="…">'`)
+  is refused with `RETAINED_ATTRIBUTE` at `index.html:line:col` - the same scan
+  reads every string literal of an emitted chunk as HTML - while a plain text
+  mention of the name is not an attribute use — a module Vite bundles outside `tsconfig.include` is still
   analysed instead of failing as `UNANALYZED_MODULE`. The artifact scan is
   collision-aware: a value the application also uses as ordinary data (a CSS
   class that spells the same string) is not reported as residue, while the

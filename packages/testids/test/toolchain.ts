@@ -14,7 +14,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -137,6 +137,24 @@ export interface FixtureApp {
 }
 
 /**
+ * Canonical spelling of a freshly made temp directory. On a Windows runner
+ * `tmpdir()` is the 8.3 short form (`C:\Users\RUNNER~1\...`) while Vite's
+ * resolver realpaths module ids to the long form (`C:\Users\runneradmin\...`):
+ * with both spellings in one build, Vite 5's html pipeline keys its inline
+ * proxy map and its emitted asset name off different strings (`No matching
+ * HTML proxy module found`, or an emitted fileName of
+ * `../../../../../runneradmin/.../index.html`). Spawning the build from the
+ * realpathed directory makes root and ids share one spelling on every OS.
+ */
+export const realDir = (dir: string): string => {
+  try {
+    return (realpathSync.native ?? realpathSync)(dir);
+  } catch {
+    return dir;
+  }
+};
+
+/**
  * Replaces the toolchain's live symlink to this package with a real copy inside
  * a fixture's `node_modules`. Vite resolves the link to its real path, and when
  * that path has no `node_modules` segment (a Windows runner checks the repo out
@@ -179,7 +197,7 @@ export function prepareFixture(name: string): FixtureApp {
     throw new Error(`[testids] unknown fixture "${name}" (expected ${source})`);
   }
   const shared = join(prepareToolchain(), 'node_modules');
-  const dir = mkdtempSync(join(tmpdir(), `pe-${basename(name)}-`));
+  const dir = realDir(mkdtempSync(join(tmpdir(), `pe-${basename(name)}-`)));
   cpSync(source, dir, { recursive: true });
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: `pe-${name}`, private: true, type: 'module' }));
   cpSync(shared, join(dir, 'node_modules'), { recursive: true, dereference: false });
