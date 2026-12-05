@@ -39,6 +39,71 @@ const programFor = (code: string): { program: import('typescript').Program; sour
   return { program: ts.createProgram({ rootNames: [fileName], options, host }), source };
 };
 
+/** A multi-file program: `files` maps virtual paths to sources; imports resolve between them. */
+const programForFiles = (
+  files: Record<string, string>,
+): { program: import('typescript').Program; sources: Map<string, import('typescript').SourceFile> } => {
+  const names = Object.keys(files);
+  const sources = new Map(names.map((name) => [name, ts.createSourceFile(name, files[name], ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)]));
+  const options: import('typescript').CompilerOptions = {
+    noLib: true,
+    jsx: ts.JsxEmit.Preserve,
+    target: ts.ScriptTarget.ESNext,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+  };
+  const host: import('typescript').CompilerHost = {
+    getSourceFile: (name) => sources.get(name) ?? (name.endsWith('.d.ts') ? undefined : undefined),
+    getDefaultLibFileName: () => '/virtual/lib.d.ts',
+    writeFile: () => undefined,
+    getCurrentDirectory: () => '/virtual',
+    getCanonicalFileName: (name) => name,
+    useCaseSensitiveFileNames: () => true,
+    getNewLine: () => '\n',
+    fileExists: (name) => sources.has(name),
+    readFile: (name) => (sources.has(name) ? files[name] : undefined),
+  };
+  return { program: ts.createProgram({ rootNames: names, options, host }), sources };
+};
+
+/**
+ * Runs the tracker over a multi-file program and returns the write it finds for
+ * the binding `name` declared in `file`, or undefined when never written.
+ */
+const mutationOfFiles = (
+  files: Record<string, string>,
+  file: string,
+  name: string,
+  filter?: MutationFilter,
+) => {
+  const { program, sources } = programForFiles(files);
+  const checker = program.getTypeChecker();
+  const tracker = createMutationTracker({
+    ts,
+    checker,
+    canonical: makeCanonical(ts, checker),
+    unwrapped: (expression) => unwrapped(ts, expression),
+  });
+  const source = sources.get(file);
+  if (!source) throw new Error(`no source ${file}`);
+  let declaration: import('typescript').VariableDeclaration | import('typescript').ClassDeclaration | undefined;
+  const visit = (node: import('typescript').Node): void => {
+    if (
+      (ts.isVariableDeclaration(node) || ts.isClassDeclaration(node)) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === name
+    ) {
+      declaration = node;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (!declaration) throw new Error(`no declaration named ${name} in ${file}`);
+  const symbol = checker.getSymbolAtLocation(declaration.name);
+  if (!symbol) throw new Error(`no symbol for ${name}`);
+  return tracker.mutationOf(symbol, declaration, filter);
+};
+
 /**
  * Runs the tracker over `code` and returns the write it finds for the binding
  * `name` (a variable or a class), or undefined when the object is never written.
@@ -367,5 +432,130 @@ test.describe('rest parameters', () => {
       'row',
     );
     expect(found?.getText()).toBe('decorate({}, row)');
+  });
+});
+
+test.describe('rest parameter element index maps to the call argument', () => {
+  /** The JSX-spread filter: a statically named, non-policed key is safe. */
+  const spreadLikeFilter: MutationFilter = { keyIsSafe: (key) => key !== undefined && key !== 'data-testid' };
+
+  test('a write into items[1] does NOT reach the argument passed at index 0', () => {
+    // `decorate(attrs, other)` with the write in items[1]: the static index 1
+    // selects the SECOND argument, so the first argument's spread stays clean.
+    expect(
+      mutationOf(
+        "const key = ['data', 'testid'].join('-'); function decorate(...items: Record<string, string>[]) { items[1][key] = 'other-marker'; } const attrs: Record<string, string> = { title: 'a' }; const other: Record<string, string> = {}; decorate(attrs, other);",
+        'attrs',
+        spreadLikeFilter,
+      ),
+    ).toBeUndefined();
+  });
+
+  test('a write into items[1] still reaches the argument passed at index 1', () => {
+    const found = mutationOf(
+      "const key = ['data', 'testid'].join('-'); function decorate(...items: Record<string, string>[]) { items[1][key] = 'other-marker'; } const attrs: Record<string, string> = { title: 'a' }; const other: Record<string, string> = {}; decorate(attrs, other);",
+      'other',
+      spreadLikeFilter,
+    );
+    expect(found?.getText()).toBe('decorate(attrs, other)');
+  });
+
+  test('a write into items[0] reaches only the argument at index 0', () => {
+    expect(
+      mutationOf(
+        "const key = 'data-testid'; function decorate(...items: Record<string, string>[]) { items[0][key] = 'm'; } const attrs: Record<string, string> = { title: 'a' }; const other: Record<string, string> = {}; decorate(attrs, other);",
+        'other',
+        spreadLikeFilter,
+      ),
+    ).toBeUndefined();
+    const found = mutationOf(
+      "const key = 'data-testid'; function decorate(...items: Record<string, string>[]) { items[0][key] = 'm'; } const attrs: Record<string, string> = { title: 'a' }; const other: Record<string, string> = {}; decorate(attrs, other);",
+      'attrs',
+      spreadLikeFilter,
+    );
+    expect(found?.getText()).toBe('decorate(attrs, other)');
+  });
+
+  test('a runtime element index keeps the conservative check: every argument from the rest position on', () => {
+    const code =
+      "function decorate(i: number, ...items: Record<string, string>[]) { items[i][key] = 'm'; } const key = 'data-testid'; const attrs: Record<string, string> = { title: 'a' }; decorate(1, attrs);";
+    const found = mutationOf(code, 'attrs', spreadLikeFilter);
+    expect(found?.getText()).toBe('decorate(1, attrs)');
+  });
+
+  test('a keyed mutator on the bare rest array with a static index maps to that argument', () => {
+    const code =
+      "function decorate(...items: any[]) { Object.defineProperty(items, '1', { value: 1 }); } const attrs = { title: 'a' }; const other = {}; decorate(attrs, other);";
+    expect(mutationOf(code, 'attrs')).toBeUndefined();
+    expect(mutationOf(code, 'other')?.getText()).toBe('decorate(attrs, other)');
+  });
+});
+
+test.describe('helpers imported from another module', () => {
+  const spreadLikeFilter: MutationFilter = { keyIsSafe: (key) => key !== undefined && key !== 'data-testid' };
+
+  test('an imported function the object is passed to is analysed in its own file', () => {
+    const found = mutationOfFiles(
+      {
+        '/virtual/app.ts': "import { decorate } from './markers'; const key = 'data-testid'; const attrs: Record<string, string> = { title: 'a' }; decorate(attrs, key);",
+        '/virtual/markers.ts': "export function decorate(target: Record<string, string>, name: string): void { target[name] = 'm'; }",
+      },
+      '/virtual/app.ts',
+      'attrs',
+      spreadLikeFilter,
+    );
+    expect(found?.getText()).toBe('decorate(attrs, key)');
+  });
+
+  test('an imported mutator helper the object is passed to counts without a filter', () => {
+    const found = mutationOfFiles(
+      {
+        '/virtual/app.ts': "import { install } from './markers'; const row = { id: 'w1' }; install(row);",
+        '/virtual/markers.ts': "export function install(o: any): void { Object.defineProperty(o, 'id', { get() { return 'w2'; } }); }",
+      },
+      '/virtual/app.ts',
+      'row',
+    );
+    expect(found?.getText()).toBe('install(row)');
+  });
+
+  test('a re-exported helper resolves through the export chain', () => {
+    const found = mutationOfFiles(
+      {
+        '/virtual/app.ts': "import { decorate } from './barrel'; const key = 'data-testid'; const attrs: Record<string, string> = { title: 'a' }; decorate(attrs, key);",
+        '/virtual/barrel.ts': "export { decorate } from './markers';",
+        '/virtual/markers.ts': "export function decorate(target: Record<string, string>, name: string): void { target[name] = 'm'; }",
+      },
+      '/virtual/app.ts',
+      'attrs',
+      spreadLikeFilter,
+    );
+    expect(found?.getText()).toBe('decorate(attrs, key)');
+  });
+
+  test('an imported helper that only reads its parameter does not count', () => {
+    expect(
+      mutationOfFiles(
+        {
+          '/virtual/app.ts': "import { read } from './markers'; const attrs: Record<string, string> = { title: 'a' }; read(attrs);",
+          '/virtual/markers.ts': "export function read(o: Record<string, string>): string { return o.title; }",
+        },
+        '/virtual/app.ts',
+        'attrs',
+        spreadLikeFilter,
+      ),
+    ).toBeUndefined();
+  });
+
+  test('a pass-through chain across modules: local F hands its parameter to imported G', () => {
+    const found = mutationOfFiles(
+      {
+        '/virtual/app.ts': "import { inner } from './markers'; function outer(p: any) { inner(p); } const row = { id: 1 }; outer(row);",
+        '/virtual/markers.ts': "export function inner(o: any): void { o.id = 2; }",
+      },
+      '/virtual/app.ts',
+      'row',
+    );
+    expect(found?.getText()).toBe('outer(row)');
   });
 });

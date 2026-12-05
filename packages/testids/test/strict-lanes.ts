@@ -152,9 +152,9 @@ export const generate = (dir: string): void => {
 export const buildLane = (
   dir: string,
   outDir: string,
-  lane: { readonly PE_TESTIDS?: string },
+  lane: { readonly PE_TESTIDS?: string; readonly env?: Record<string, string> },
 ): { status: number; output: string } => {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...process.env, ...lane.env };
   delete env.PE_TESTIDS;
   delete env.NODE_ENV;
   if (lane.PE_TESTIDS) env.PE_TESTIDS = lane.PE_TESTIDS;

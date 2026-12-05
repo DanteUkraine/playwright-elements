@@ -1,0 +1,12 @@
+{
+  "title": "a module script inside a <textarea> is text, not a tag: its file is never an entry and the build passes with a clean production DOM",
+  "status": "fixed",
+  "reason": "the entry scan read the HTML as flat text, so the <script> inside the raw-text element entered the walk and the unused file's raw data-testid failed the strict build",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" },
+    "forbiddenInProd": ["unused-marker"]
+  }
+}

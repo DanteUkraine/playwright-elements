@@ -13,7 +13,7 @@
 import { test, expect } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { buildLane, distText, generate, scaffold } from './strict-lanes';
@@ -87,20 +87,22 @@ function prepareFixtureWith(modules: string, name: string): FixtureApp {
  */
 const RUNNER = `
 import { build } from 'vite';
-const attr = /data-testid\\s*=/i;
+// The attribute in NAME position inside a tag — the exact check published in
+// docs/test_ids.md (valueless, valued, any case; not data-testid-other, not text).
+const attr = /<[a-zA-Z][^>]*?\\sdata-testid(?=[\\s=/>])/i;
 try {
   const out = await build({ build: { write: false, outDir: 'dist-mem' }, logLevel: 'silent' });
   const outputs = Array.isArray(out) ? out : [out];
-  let hit = 'no';
+  const hits = [];
   for (const o of outputs) {
     // rolldown-vite returns output as an array; rollup as a name -> chunk map.
     const entries = Array.isArray(o.output) ? o.output.map((c) => [c.fileName ?? '?', c]) : Object.entries(o.output);
     for (const [name, chunk] of entries) {
       const text = typeof chunk.source === 'string' ? chunk.source : typeof chunk.code === 'string' ? chunk.code : '';
-      if (/\\.html?$/i.test(String(name)) && attr.test(text)) hit = String(name);
+      if (/\\.html?$/i.test(String(name)) && attr.test(text)) hits.push(String(name));
     }
   }
-  console.log('BUILD_OK attr=' + hit);
+  console.log('BUILD_OK attr=' + (hits.join(',') || 'no'));
 } catch (e) {
   console.log('BUILD_FAIL');
   console.log(String((e && e.message) || e));
@@ -108,8 +110,13 @@ try {
 }
 `;
 
-const runInMemoryBuild = (dir: string): { status: number; output: string } => {
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', RUNNER], { cwd: dir, encoding: 'utf8', timeout: 120_000 });
+const runInMemoryBuild = (dir: string, env: Record<string, string> = {}): { status: number; output: string } => {
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', RUNNER], {
+    cwd: dir,
+    encoding: 'utf8',
+    timeout: 120_000,
+    env: { ...process.env, ...env },
+  });
   return { status: result.status ?? -1, output: (result.stderr ?? '') + (result.stdout ?? '') + (result.error ? `\nspawn: ${result.error.message}` : '') };
 };
 
@@ -244,7 +251,7 @@ test.describe('a post generateBundle rewrite of the HTML asset', () => {
       // asset of the returned output for the attribute.
       const CONSUMER = `
 import { build } from 'vite';
-const attr = /data-testid\\s*=/i;
+const attr = /<[a-zA-Z][^>]*?\\sdata-testid(?=[\\s=/>])/i;
 const out = await build({ build: { write: false, outDir: 'dist-mem' }, logLevel: 'silent' });
 const outputs = Array.isArray(out) ? out : [out];
 let hit = 'no';
@@ -289,5 +296,139 @@ test.describe('HTML entry scan agrees with the Vite module graph — real builds
         }
       });
     }
+  }
+});
+
+/**
+ * Several rollup outputs with `build.write: false`: `generateBundle` runs once
+ * PER OUTPUT, and the plugin's final `closeBundle` re-scan must check EVERY
+ * output's bundle — keeping only the last one let a late post-generateBundle
+ * marker in an EARLIER output through on rollup (Vite 5.4.21). On rolldown-vite
+ * (Vite 8) the documented boundary stands: each hook gets its own bundle copy,
+ * so the mutation reaches the returned output and the consumer-side scan
+ * detects it.
+ */
+test.describe('multi-output build.write: false — every output is re-scanned', () => {
+  for (const [label, toolchain] of toolchains) {
+    const rolldown = label.includes('8.');
+    for (const where of ['one', 'two', 'none'] as const) {
+      test(`LATE_OUTPUT=${where} on ${label}: ${where === 'none' ? 'clean build passes' : rolldown ? 'boundary — marker reaches the returned output, consumer scan detects it' : 'refused by closeBundle'}`, async () => {
+        test.setTimeout(300_000);
+        const app = prepareFixtureWith(toolchain(), 'html-multi-output-late-marker');
+        try {
+          scaffold(app.dir);
+          generate(app.dir);
+          const result = runInMemoryBuild(app.dir, { LATE_OUTPUT: where });
+          if (where === 'none') {
+            expect(result.status, `build must succeed:\n${result.output}`).toBe(0);
+            expect(result.output).toContain('BUILD_OK attr=no');
+          } else if (rolldown) {
+            // Boundary: the build succeeds, but the returned output carries the
+            // marker in one of the two outputs — the documented consumer scan
+            // (same regex as RUNNER above) finds it.
+            expect(result.status, `build output:\n${result.output}`).toBe(0);
+            expect(result.output).toContain('BUILD_OK attr=index.html');
+          } else {
+            expect(result.status, `build must fail:\n${result.output}`).toBe(1);
+            expect(result.output).toContain('BUILD_FAIL');
+            expect(result.output).toContain('RETAINED_ATTRIBUTE');
+            expect(result.output).toContain('index.html');
+          }
+          expect(existsSync(join(app.dir, 'dist-mem'))).toBe(false);
+        } finally {
+          app.cleanup();
+        }
+      });
+    }
+  }
+});
+
+/**
+ * The consumer-side check published in docs/test_ids.md must detect the
+ * attribute in NAME position: valueless (`<div data-testid id="root">`),
+ * valued, and any case — while a longer name (`data-testid-other`) and a plain
+ * text mention pass. The test reads the regex OUT of the doc, so the two can
+ * never drift apart.
+ */
+test.describe('the documented consumer scan regex', () => {
+  const DOC = resolve(__dirname, '../../../docs/test_ids.md');
+
+  const documentedRegex = (): RegExp => {
+    const text = readFileSync(DOC, 'utf8');
+    const line = text.split('\n').find((l) => l.includes('test attribute reached'));
+    expect(line, 'docs/test_ids.md must publish the consumer-side scan').toBeDefined();
+    const match = line!.match(/&& (\/.*\/[a-z]*)\.test\(text\)/);
+    expect(match, `the scan line must carry the attribute regex: ${line}`).toBeDefined();
+    return eval(match![1]) as RegExp;
+  };
+
+  test('matches valueless, valued and mixed-case attribute uses', () => {
+    const re = documentedRegex();
+    expect(re.test('<div data-testid id="root">')).toBe(true);
+    expect(re.test('<div data-testid="x">')).toBe(true);
+    expect(re.test('<div DATA-TESTID>')).toBe(true);
+    expect(re.test('<span data-testid />')).toBe(true);
+    expect(re.test('<div class="a" data-testid="x" id="r">')).toBe(true);
+  });
+
+  test('ignores a longer attribute name, a text mention and an attribute value', () => {
+    const re = documentedRegex();
+    expect(re.test('<div data-testid-other="x">')).toBe(false);
+    expect(re.test('<p>the data-testid attribute is reserved</p>')).toBe(false);
+    expect(re.test('<div title="data-testid is reserved">')).toBe(false);
+    expect(re.test('<div data-note="data-testid">')).toBe(false);
+  });
+
+  test('the OLD check (data-testid\\s*=) missed the valueless form the new one catches', () => {
+    const re = documentedRegex();
+    const html = '<div data-testid id="root">';
+    expect(/data-testid\s*=/i.test(html)).toBe(false);
+    expect(re.test(html)).toBe(true);
+  });
+});
+
+/**
+ * A late post-generateBundle injection of a VALUELESS attribute on Vite 8 with
+ * build.write: false: the build succeeds (documented boundary), the disk build
+ * refuses it, and the documented consumer scan detects it in the returned
+ * output — which the old `data-testid\s*=` snippet would have missed.
+ */
+test.describe('a valueless late marker', () => {
+  for (const [label, toolchain] of toolchains) {
+    const rolldown = label.includes('8.');
+
+    test(`in-memory (write: false) on ${label}: ${rolldown ? 'boundary — consumer scan with the documented regex detects it' : 'refused by closeBundle'}`, async () => {
+      test.setTimeout(300_000);
+      const app = prepareFixtureWith(toolchain(), 'html-late-bundle-marker');
+      try {
+        scaffold(app.dir);
+        generate(app.dir);
+        const result = runInMemoryBuild(app.dir, { LATE_FORM: 'valueless' });
+        if (rolldown) {
+          expect(result.status, `build output:\n${result.output}`).toBe(0);
+          expect(result.output).toContain('BUILD_OK attr=index.html');
+        } else {
+          expect(result.status, `build must fail:\n${result.output}`).toBe(1);
+          expect(result.output).toContain('RETAINED_ATTRIBUTE');
+        }
+        expect(existsSync(join(app.dir, 'dist-mem'))).toBe(false);
+      } finally {
+        app.cleanup();
+      }
+    });
+
+    test(`a disk build refuses the valueless late marker on ${label}`, async () => {
+      test.setTimeout(300_000);
+      const app = prepareFixtureWith(toolchain(), 'html-late-bundle-marker');
+      try {
+        scaffold(app.dir);
+        generate(app.dir);
+        const prod = buildLane(app.dir, 'prod', { LATE_FORM: 'valueless' });
+        expect(prod.status, `prod build must fail:\n${prod.output}`).not.toBe(0);
+        expect(prod.output).toContain('RETAINED_ATTRIBUTE');
+      } finally {
+        app.cleanup();
+      }
+    });
   }
 });

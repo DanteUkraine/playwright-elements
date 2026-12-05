@@ -1,0 +1,10 @@
+{
+  "title": "multi-output disk build: a late post-generateBundle marker in ANY output is refused on disk by writeBundle (control for the write:false multi-output tests in vite-html-final.spec.ts)",
+  "status": "fixed",
+  "reason": "with two rollup outputs the late plugin mutates the first output's HTML; the disk build must refuse it (writeBundle scans every emitted file) — the in-memory write:false boundary per output is covered in vite-html-final.spec.ts",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RETAINED_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" }
+  }
+}

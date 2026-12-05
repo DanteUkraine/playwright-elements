@@ -14,10 +14,14 @@ const lateBundle = {
     handler(_options: unknown, bundle: Record<string, { source?: unknown }>) {
       const html = bundle['index.html'];
       if (html && typeof html.source === 'string') {
-        html.source = html.source.replace(
-          '<div id="root"></div>',
-          '<div id="root"></div><div data-testid="late-bundle-marker"></div>',
-        );
+        // LATE_FORM=valueless injects the attribute WITHOUT a value
+        // (`<div data-testid id="late">`) — the old `data-testid\\s*=` doc
+        // check missed that form, the published one matches it.
+        const marker =
+          process.env.LATE_FORM === 'valueless'
+            ? '<div id="root"></div><div data-testid id="late-valueless"></div>'
+            : '<div id="root"></div><div data-testid="late-bundle-marker"></div>';
+        html.source = html.source.replace('<div id="root"></div>', marker);
       }
     },
   },

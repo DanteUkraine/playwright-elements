@@ -1,0 +1,11 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" /><title>fixture</title></head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+    <!-- an inline module script IS bundled by Vite; its imports join the graph
+         even though /extra is outside tsconfig include -->
+    <script type="module">import "/extra/side.ts";</script>
+  </body>
+</html>

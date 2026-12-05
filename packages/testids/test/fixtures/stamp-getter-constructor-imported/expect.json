@@ -1,0 +1,11 @@
+{
+  "title": "a constructor that installs a getter through an IMPORTED helper (install(this, mark)) or an immediately-invoked local arrow makes the field read in the stamp a SIDE_EFFECT; a declared-only closure stays a plain readonly field",
+  "status": "fixed",
+  "reason": "the constructor analysis only saw same-file helpers and skipped every nested function body; production printed Before while the E2E lane printed Installed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["SIDE_EFFECT"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Installed", "h2": "Installed", "h3": "Installed" },
+    "attributes": { "h1": "app-retry-w1", "h2": "app-retry-w1", "h3": "app-retry-w1" }
+  }
+}

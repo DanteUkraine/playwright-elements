@@ -179,6 +179,51 @@ test.describe('HTML entry scan reads HTML as HTML', () => {
     await expect(analyse(dir, ['extra/main.tsx', 'src/App.tsx'])).resolves.toBeUndefined();
   });
 
+  test('a module script inside a raw-text element (textarea) is text, not a tag', async () => {
+    const dir = project({
+      'index.html':
+        '<!doctype html><html><body><div id="root"></div>' +
+        '<textarea><script type="module" src="/src/unused.tsx"></script></textarea>' +
+        '<script type="module" src="/src/App.tsx"></script></body></html>',
+      'src/App.tsx': STAMPED,
+      // Named only inside the textarea sample: no page bundles it, so its raw
+      // attribute must never reach the analysis.
+      'src/unused.tsx': RAW,
+      'tsconfig.json': TS_CONFIG,
+    });
+    await expect(analyse(dir, ['src/App.tsx'])).resolves.toBeUndefined();
+  });
+
+  test('an inline module script\'s static imports join the graph (even outside tsconfig include)', async () => {
+    const dir = project({
+      'index.html':
+        '<!doctype html><html><body><div id="root"></div>' +
+        '<script type="module" src="/src/App.tsx"></script>' +
+        '<script type="module">import "/extra/side.ts";</script></body></html>',
+      'src/App.tsx': STAMPED,
+      // Outside tsconfig include, reached only through the inline module: Vite
+      // bundles it, so the walk must read it — not report it by name.
+      'extra/side.ts': "export const side = 'side-ran';\n",
+      'tsconfig.json': JSON.stringify({ compilerOptions: { jsx: 'preserve', module: 'esnext', moduleResolution: 'bundler' }, include: ['src'] }),
+    });
+    await expect(analyse(dir, ['src/App.tsx', 'extra/side.ts'])).resolves.toBeUndefined();
+  });
+
+  test('an inline module script inside a comment or a textarea contributes nothing', async () => {
+    const dir = project({
+      'index.html':
+        '<!doctype html><html><body><div id="root"></div>' +
+        '<!-- <script type="module">import "/src/unused.tsx";</script> -->' +
+        '<textarea><script type="module">import "/src/unused2.tsx";</script></textarea>' +
+        '<script type="module" src="/src/App.tsx"></script></body></html>',
+      'src/App.tsx': STAMPED,
+      'src/unused.tsx': RAW,
+      'src/unused2.tsx': RAW,
+      'tsconfig.json': TS_CONFIG,
+    });
+    await expect(analyse(dir, ['src/App.tsx'])).resolves.toBeUndefined();
+  });
+
   test('controls: relative src per page, root-relative against root, uppercase and unquoted, data-src ignored', async () => {
     const dir = project({
       'index.html': HTML,
