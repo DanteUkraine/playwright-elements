@@ -263,9 +263,22 @@ installed — verify the real build entry point in CI (see below).
   values, property reads (`row.id`), calls, template strings, assignments,
   conditionals and wrappers are rejected. Key computation that product code
   needs stays ordinary component code; the transformer neither moves nor
-  substitutes it. An empty string or a wrong-typed value that actually reaches
-  the runtime fails with a clear error (in the E2E build and when calling the
-  registry factory in a test).
+  substitutes it.
+  - `const` covers `const { id } = row` (a destructured name is the same local
+    binding) and the type may be a branded string
+    (`string & { readonly __rowId: unique symbol }`): both pass `tsc` and both
+    are accepted. `any`, `unknown`, `number` and `string | undefined` still fail
+    with `MACRO_KEY_TYPE`.
+  - The key must be initialized **when the stamp runs**, not merely declared
+    earlier in the text. A default parameter may read only the parameters
+    declared BEFORE it (`function App(view = <div {...testIdProps("a.b", rowId)} />, rowId = "AAPL")`
+    is `MACRO_KEY_BINDING`, exactly the shape `tsc` reports as TS2373), and a
+    stamp inside the initializer of its own `const` reads a dead binding.
+  - A passed key never degrades to the static value: `ids.watchlist.row(undefined)`,
+    `stampId("watchlist.row", undefined)` and `stampProps(...)` throw. Empty,
+    whitespace-only, wrong-typed and U+0000 keys throw in every lane — U+0000
+    has no CSS spelling (`\00` decodes to U+FFFD), so no selector could ever
+    address the value the stamp would write.
 
 ### The typed registry for tests
 
@@ -327,13 +340,23 @@ the stamp set; `.family()` matches `[data-testid="pe1.<path>"],
   value, e.g. `tech/AAPL` vs `meme/AAPL`). Call the DOM check from E2E:
 
 ```ts
-import { assertNoDuplicateStamps } from '@playwright-elements/testids/stamp';
-await page.evaluate(() => assertNoDuplicateStamps(document)); // throws, naming each duplicated value
+import { findDuplicateStampValues } from '@playwright-elements/testids/stamp';
+
+const values = await page.$$eval('[data-testid]', (elements) =>
+  elements.map((element) => element.getAttribute('data-testid') ?? ''));
+expect(findDuplicateStampValues(values)).toEqual([]); // names path, key and count
 ```
 
-It detects a repeated static stamp and a repeated (path, key) pair within the
-checked root. Limits: it reads the given root (default `document`) with one
-`querySelectorAll` — it does NOT pierce shadow DOM or iframes; pass each shadow
+`assertNoDuplicateStamps(document)` / `findDuplicateStamps(root?)` do the same
+read **inside the page** — call them from application code or an injected
+script. They cannot be passed to `page.evaluate` from a test file: Playwright
+serializes the callback into the browser, where the imported helper does not
+exist (`ReferenceError`), which is why the snippet above reads the values with a
+self-contained callback and asserts in Node.
+
+The checks detect a repeated static stamp and a repeated (path, key) pair within
+the checked root. Limits: they read the given root (default `document`) with one
+`querySelectorAll` — they do NOT pierce shadow DOM or iframes; pass each shadow
 root / iframe document explicitly. The static check guarantees path uniqueness
 in code; the DOM check covers the instances actually rendered.
 
@@ -465,6 +488,8 @@ npx generate-registry --project packages/app/tsconfig.json --out packages/app/sr
 # automatically: each referenced project is analyzed with its own path/alias
 # resolution, so reference order never changes the generated registry
 npx generate-registry --attribute data-pw --no-selectors
+# macro mode rejects --attribute: the reserved stamp always writes data-testid
+# (use the strict adapter for a custom attribute), and --no-selectors is honoured
 npx generate-registry migrate --from src/testIds/index.ts   # legacy ids registry -> declarations
 npx generate-registry discover   # JSX inventory: registered | candidate | missing | unresolved
 npx generate-registry --version  # script-friendly version print
@@ -1306,6 +1331,7 @@ transform in dev/E2E, by the generated registry, and callable in tests):
 | `stampExactSelector(path, key): string` | Selector for one dynamic instance |
 | `stampFamilySelector(path): string` | Selector for the whole path family only |
 | `findDuplicateStamps(root?): StampDuplicate[]` | Rendered-DOM duplicate scan (no shadow DOM / iframes) |
+| `findDuplicateStampValues(values): StampDuplicate[]` | DOM-free half: the same verdict over the stamp values a `page.$$eval` read |
 | `assertNoDuplicateStamps(root?): void` | E2E guard: throws naming every duplicated value |
 
 Types: `ParsedStamp` (`{ path, key? }`), `StampDuplicate` (`{ value, path, key?,

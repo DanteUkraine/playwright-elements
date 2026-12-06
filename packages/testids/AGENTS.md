@@ -26,7 +26,7 @@ the install command and exits 2). Node >= 22 or Bun for the bin.
 | `@playwright-elements/testids/strippable` | `TEST_IDS_ENABLED`, `quote`, `createStrippableAttribute`, `testIds`, `createTestIds`, `omitTestIdAttribute` + types | browser/node |
 | `@playwright-elements/testids/selectors` | `testIdSelector`, `testIdPrefixSelector`, `testIdContainsSelector`, `testIdEndsWithSelector` (CSS strings) | browser/node |
 | `@playwright-elements/testids/registry` | `defineTestIdScope`, `isTestIdScope` + scope types | browser/node |
-| `@playwright-elements/testids/stamp` | macro stamp codec: `TEST_ID_MACRO_NAME`, `STAMP_VALUE_PREFIX`, `STAMP_KEY_SEPARATOR`, `STAMP_RESERVED_SEGMENTS`, `validateStampPath`, `isStampPath`, `validateStampKey`, `encodeStampValue`, `parseStampValue`, `stampId`, `stampProps`, `stampSelector`, `stampExactSelector`, `stampFamilySelector`, `findDuplicateStamps`, `assertNoDuplicateStamps` + types `ParsedStamp`, `StampDuplicate` | browser/node |
+| `@playwright-elements/testids/stamp` | macro stamp codec: `TEST_ID_MACRO_NAME`, `STAMP_VALUE_PREFIX`, `STAMP_KEY_SEPARATOR`, `STAMP_RESERVED_SEGMENTS`, `validateStampPath`, `isStampPath`, `validateStampKey`, `encodeStampValue`, `parseStampValue`, `stampId`, `stampProps`, `stampSelector`, `stampExactSelector`, `stampFamilySelector`, `findDuplicateStamps`, `findDuplicateStampValues`, `assertNoDuplicateStamps` + types `ParsedStamp`, `StampDuplicate` | browser/node |
 | `@playwright-elements/testids/macro` | types-only ambient declaration of the reserved `testIdProps` macro (`/// <reference types="@playwright-elements/testids/macro" />`) | types only |
 | `@playwright-elements/testids/vite` | `testIdsPlugin` (`macro: true` macro mode, `strip: 'strict'`) | **node only** (Vite config) |
 | `generate-registry` (bin) | CLI, see §4 | **node only** |
@@ -132,8 +132,12 @@ and the plugin, so generator and transformer always agree):
 - Rejected with `file:line:col` in both lanes: `MACRO_ALIAS` (alias/use as a
   value), `MACRO_SHADOWED` (the reserved name bound locally), `MACRO_CALL_POSITION`
   (call outside a JSX spread), `MACRO_NON_DOM` (custom component), `MACRO_MULTIPLE`,
-  `MACRO_NOT_LAST`, `RAW_ATTRIBUTE` (explicit `data-testid` in JSX — the message
-  points to the stamp), `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS`,
+  `MACRO_NOT_LAST`, `RAW_ATTRIBUTE` (an explicit attribute in JSX in ANY case
+  spelling — `DATA-TESTID` counts, the HTML parser lowercases names — or a key
+  of a statically readable spread: an inline object literal, or one reached
+  through a `const` binding/alias, nested spreads included; an opaque spread
+  stays legal on a DOM element and the artifact scan is its net),
+  `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS`,
   `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_KEY_FORM`,
   `MACRO_KEY_BINDING`, `MACRO_KEY_TYPE`, `MACRO_ANALYSIS` (keyed stamp without a
   checker — never a silent pass), `UNANALYZED_MODULE` (unanalyzed bundled TSX),
@@ -143,16 +147,38 @@ and the plugin, so generator and transformer always agree):
   reserved; ≤32 segments, ≤256 chars. File name/line/scan order never matter.
 - Key argument: a simple identifier resolving via the TS checker to a
   `string`-typed parameter of the current function or a local `const`
-  initialized before the stamp. Rejected: `any`/non-string, let, TDZ
-  (const after use), imports/module-level, property reads, calls, templates,
-  conditionals, assignments. Runtime guard: empty/wrong-typed key throws a clear
-  error in the E2E build and in `stampId` (`validateStampKey`).
+  initialized before the stamp. Accepted forms: a plain `const`, a destructured
+  `const { id } = row` (the symbol declares a BindingElement; its
+  VariableDeclaration owns the initializer) and string-compatible TYPES —
+  `string`, string literals, unions of those, and branded intersections
+  (`string & { readonly __rowId: unique symbol }`). Rejected: `any`/`unknown`,
+  non-string primitives, `string | undefined`, let, TDZ, imports/module-level,
+  property reads, calls, templates, conditionals, assignments.
+  "Initialized before the stamp" is enforced as WHEN IT RUNS, not where it is
+  written: the owning `const` initializer must END before the stamp starts (a
+  stamp inside its own initializer is dead), and inside a parameter default
+  initializer only parameters declared BEFORE that parameter count (the reverse
+  order is TS2373 and is `MACRO_KEY_BINDING`). Runtime guard: empty,
+  whitespace-only, wrong-typed and U+0000 keys throw in every entry
+  (`validateStampKey`); a passed `undefined` throws too — `encodeStampValue`/
+  `stampId`/`stampProps` take the key as a rest tuple (`StampKeyArgument`) so a
+  dynamic stamp can never degrade to its static value.
 - Uniqueness: one path = one declaration in the whole project (duplicate →
   `DUPLICATE_PATH` with both locations; leaf/branch → `LEAF_AND_GROUP`), even in
-  mutually exclusive branches. Rendered instances: `assertNoDuplicateStamps(document)`
+  mutually exclusive branches. Both build lanes run the SAME cross-file check as
+  the CLI (`dedupeStamps` by path+location, then `validateStamps`): it runs at
+  `buildStart` over every referenced tsconfig and again at `buildEnd` with the
+  modules Vite actually transformed, so `PE_TESTIDS=on` and production agree and
+  a duplicate in a file the bundle never imports still fails. One file shared by
+  two subprojects is ONE declaration site, not a duplicate.
+  Rendered instances: `assertNoDuplicateStamps(document)`
   / `findDuplicateStamps(root?)` detect a repeated static stamp or (path,key)
   pair and name the value; they do NOT pierce shadow DOM/iframes — pass each
-  root explicitly.
+  root explicitly. They run INSIDE the page: a Playwright test cannot pass them
+  to `page.evaluate` (the callback is serialized into the browser, where an
+  imported helper is undefined — `ReferenceError`). The documented pattern is a
+  self-contained `page.$$eval` that reads the values plus the DOM-free
+  `findDuplicateStampValues(values)` in Node.
 - Value format `pe1` (`STAMP_VALUE_PREFIX`): static `pe1.<path>`; dynamic
   `pe1.<path>@<len>:<key>` (`STAMP_KEY_SEPARATOR` = `@`, `<len>` = UTF-16 code
   units). One codec (`encodeStampValue`/`parseStampValue` in `/stamp`) serves
@@ -168,6 +194,19 @@ and the plugin, so generator and transformer always agree):
   with `LEGACY_DECLARATION` — migrate to stamps (see README "Migration").
 - Legacy API published before macro mode is unchanged (builder helpers,
   `defineTestId`/`defineTestIdScope`, non-`--macro` CLI, `strip: 'strict'`).
+- Programs: the adapter analyzes each referenced tsconfig with its OWN program
+  and uses that program's checker for every module it transforms, exactly like
+  the CLI. A key typed through an alias (`@domain` → `RowKey`) is therefore
+  checked against the subproject that owns the file, never against merged root
+  options (fixture `macro-subprojects`: the root maps `@domain` to `number`, the
+  app to `string`).
+- Options the macro lane cannot honour are refused, not ignored: `--attribute`
+  other than `data-testid` with `--macro` exits 2 (`ARGUMENTS`), and
+  `testIdsPlugin({ macro: true, attribute: 'data-pw' })` throws — the reserved
+  stamp has no attribute argument, so the registry, the E2E lane and the
+  selectors could not agree. `--no-selectors` IS honoured in macro mode (no
+  `selectors` export, no selector imports). Legacy (non-macro) generation keeps
+  custom attributes.
 - Verified environments: Vite 8.4.1 + @vitejs/plugin-react 6.3.1 + React 19.3.1 +
   TS 6.0.3, Node 22/24, Chromium. `tsc` alone does not install the plugin —
   gate CI on a real `vite build` of the entry point.

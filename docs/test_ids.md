@@ -251,6 +251,18 @@ checker to a `string` parameter of the current function or a local `const`
 initialized before the stamp (`validateStampKey` guards the runtime value);
 `row.id`, calls, templates, conditionals and wrappers are rejected
 (`MACRO_KEY_FORM`, `MACRO_KEY_BINDING`, `MACRO_KEY_TYPE`, `MACRO_ANALYSIS`).
+`const { id } = row` is the same local binding and a branded string
+(`string & { readonly __rowId: unique symbol }`) is string-compatible, so both
+are accepted; `any`, `unknown`, `number` and `string | undefined` are not.
+"Before the stamp" means initialized when the stamp RUNS: a default parameter
+may read only the parameters declared before it (the reverse order is
+`MACRO_KEY_BINDING`, the shape `tsc` reports as TS2373), and a stamp inside the
+initializer of its own `const` reads a dead binding.
+
+A key passed at runtime never degrades to the static value:
+`ids.watchlist.row(undefined)` and `stampId("watchlist.row", undefined)` throw,
+and empty, whitespace-only, wrong-typed and U+0000 keys throw in every lane
+(U+0000 has no CSS spelling — `\00` decodes to U+FFFD).
 
 ```bash
 npx generate-registry --macro        # scans the TSX of the tsconfig project
@@ -269,12 +281,29 @@ selectors.watchlist.row.family()
 
 One semantic path is declared in exactly one place in the project (a duplicate
 stops generation with BOTH locations, `DUPLICATE_PATH`; a leaf/branch conflict
-is `LEAF_AND_GROUP`). One stamp may render many times — the product provides a
-stable unique key (include the list identity when two lists can hold the same
-value). Check the rendered DOM from E2E with `assertNoDuplicateStamps(document)`
-(or `findDuplicateStamps(root?)`); it names every duplicated value. Limits: it
-does not pierce shadow DOM or iframes — pass each shadow root / iframe document
-explicitly.
+is `LEAF_AND_GROUP`). The CLI and both build lanes judge the same project: the
+Vite adapter analyzes every referenced tsconfig with its own program, so a
+duplicate in a file the bundle never imports fails the production build AND the
+`PE_TESTIDS=on` lane, while one file shared by two subprojects stays ONE
+declaration site.
+
+One stamp may render many times — the product provides a stable unique key
+(include the list identity when two lists can hold the same value). Check the
+rendered DOM from E2E with a serializable callback plus the DOM-free helper:
+
+```ts
+import { findDuplicateStampValues } from '@playwright-elements/testids/stamp';
+
+const values = await page.$$eval('[data-testid]', (elements) =>
+  elements.map((element) => element.getAttribute('data-testid') ?? ''));
+expect(findDuplicateStampValues(values)).toEqual([]);
+```
+
+`assertNoDuplicateStamps(document)` / `findDuplicateStamps(root?)` perform the
+same read inside the page; a test file cannot hand them to `page.evaluate`
+(Playwright serializes the callback into the browser, where the import is not
+defined). Limits: they do not pierce shadow DOM or iframes — pass each shadow
+root / iframe document explicitly.
 
 The value format (version `pe1`, `STAMP_VALUE_PREFIX`) is one shared codec —
 `encodeStampValue(path, key?)` / `parseStampValue(value)` from
@@ -647,8 +676,8 @@ const locationId = defineTestId('weather.locationName');
   `STAMP_RESERVED_SEGMENTS`, `validateStampPath`, `isStampPath`,
   `validateStampKey`, `encodeStampValue`, `parseStampValue`, `stampId`,
   `stampProps`, `stampSelector`, `stampExactSelector`, `stampFamilySelector`,
-  `findDuplicateStamps`, `assertNoDuplicateStamps` (+ types `ParsedStamp`,
-  `StampDuplicate`).
+  `findDuplicateStamps`, `findDuplicateStampValues`, `assertNoDuplicateStamps`
+  (+ types `ParsedStamp`, `StampDuplicate`).
 - `@playwright-elements/testids/macro` — types-only ambient `testIdProps`
   declaration for macro mode.
 
