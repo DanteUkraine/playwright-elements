@@ -12,13 +12,15 @@
  */
 
 import { test, expect } from '@playwright/test';
+import { mkdirSync } from 'node:fs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { transformMacroModule, parseJsxModule, isMacroModuleId, STAMP_RUNTIME_MODULE } from '../lib/vite/macro';
-import { buildLane, namesDiagnostic } from './strict-lanes';
+import { buildLane, distText, namesDiagnostic } from './strict-lanes';
 import { prepareFixture } from './toolchain';
+import { testIdsPlugin } from '../lib/vite';
 
 /** Analyzes `code` as a TSX module; with a real checker when asked. */
 const runTransform = (code: string, opts: { strip: boolean; checker?: boolean; file?: string }): ReturnType<typeof transformMacroModule> => {
@@ -180,6 +182,105 @@ test.describe('real vite build of the fixture: invalid stamp fails both lanes', 
       const e2e = buildLane(app.dir, 'dist-e2e', { PE_TESTIDS: 'on' });
       expect(e2e.status).not.toBe(0);
       expect(namesDiagnostic(e2e.output, ['MACRO_SHADOWED'])).toBe(true);
+    } finally {
+      app.cleanup();
+    }
+  });
+});
+
+test.describe('macro mode refuses the options it cannot honour', () => {
+  test('a custom attribute is refused instead of being silently ignored', () => {
+    // The reserved stamp has no attribute argument: the old combination built a
+    // project whose registry said `testIdAttribute = "data-qa"` while the E2E
+    // lane stamped `data-testid` and the selectors read `data-testid`.
+    expect(() => testIdsPlugin({ macro: true, attribute: 'data-qa' })).toThrow(/always stamps data-testid/);
+    expect(() => testIdsPlugin({ macro: true, attribute: 'data-testid' })).not.toThrow();
+    expect(() => testIdsPlugin({ strip: 'strict', attribute: 'data-qa' })).not.toThrow();
+  });
+});
+
+test.describe('the policed attribute in macro mode is case-insensitive and spread-aware', () => {
+  const cases: [string, string, string][] = [
+    ['uppercase JSX attribute', `export const A = () => <b DATA-TESTID="old">Hello</b>;`, 'RAW_ATTRIBUTE'],
+    ['mixed-case JSX attribute', `export const A = () => <b Data-TestId="old" {...testIdProps("a.b")}>x</b>;`, 'RAW_ATTRIBUTE'],
+    ['const-bound spread carrying the attribute', `const props = { "data-testid": "old" };\nexport const A = () => <main {...props} {...testIdProps("a.b")}>x</main>;`, 'RAW_ATTRIBUTE'],
+    ['inline spread carrying the attribute', `export const A = () => <main {...{ DATA_TESTID: 'x', 'data-testid': 'old' }} {...testIdProps("a.b")}>x</main>;`, 'RAW_ATTRIBUTE'],
+  ];
+  for (const [name, code, code_] of cases) {
+    test(name, () => {
+      for (const strip of [false, true]) {
+        const result = runTransform(code, { strip, checker: true });
+        expect(result.errors.map((error) => error.code), `strip=${strip}`).toContain(code_);
+        expect(result.errors[0].location).toMatch(/:\d+:\d+$/);
+      }
+    });
+  }
+
+  test('ordinary spreads keep working', () => {
+    const code = `const props = { title: 'safe' };\nexport const A = (p: object) => <main {...props} {...p} {...testIdProps("a.b")}>x</main>;`;
+    for (const strip of [false, true]) {
+      expect(runTransform(code, { strip, checker: true }).errors).toEqual([]);
+    }
+  });
+});
+
+test.describe('real builds: macro mode judges the whole project in BOTH lanes', () => {
+  test('a duplicate stamp in a file the bundle never imports fails production and the E2E lane', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      // Nothing imports this module: a transform-only check never saw it, so
+      // both builds returned 0 while the CLI reported DUPLICATE_PATH.
+      writeFileSync(join(app.dir, 'src/Unused.tsx'), `export const Unused = () => <div {...testIdProps('watchlist.root')}>x</div>;\n`);
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status).not.toBe(0);
+      expect(namesDiagnostic(prod.output, ['DUPLICATE_PATH'])).toBe(true);
+      expect(prod.output).toContain('src/App.tsx');
+      const e2e = buildLane(app.dir, 'dist-e2e', { PE_TESTIDS: 'on' });
+      expect(e2e.status).not.toBe(0);
+      expect(namesDiagnostic(e2e.output, ['DUPLICATE_PATH'])).toBe(true);
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('a test attribute written in public/ fails the production build only', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      mkdirSync(join(app.dir, 'public'), { recursive: true });
+      writeFileSync(join(app.dir, 'public/legacy.html'), '<!doctype html>\n<div data-testid="stale-public">Hello</div>\n');
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status).not.toBe(0);
+      expect(namesDiagnostic(prod.output, ['RETAINED_ATTRIBUTE'])).toBe(true);
+      expect(prod.output).toContain('public/legacy.html:2');
+      // The E2E lane keeps attributes by design, so the same page is legal there.
+      const e2e = buildLane(app.dir, 'dist-e2e', { PE_TESTIDS: 'on' });
+      expect(e2e.status).toBe(0);
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('a referenced subproject key is checked with its OWN alias target', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-subprojects');
+    try {
+      // `app/src/App.tsx` reads `keyValue: RowKey` where the app maps
+      // `@domain` to `RowKey = string`; the root maps it to `number`. The merged
+      // options of the root would refuse a key `tsc -p app` accepts.
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).toBe(0);
+      const artifacts = distText(app.dir, 'dist-prod');
+      expect(artifacts).not.toContain('data-testid');
+      expect(artifacts).not.toContain('pe1.sub.root');
+      const e2e = buildLane(app.dir, 'dist-e2e', { PE_TESTIDS: 'on' });
+      expect(e2e.status, e2e.output).toBe(0);
+      // The key is application state, so the E2E lane carries the codec and the
+      // path, not a precomputed value; production carries neither.
+      const e2eArtifacts = distText(app.dir, 'dist-e2e');
+      expect(e2eArtifacts).toContain('sub.row');
+      expect(e2eArtifacts).toContain('data-testid');
     } finally {
       app.cleanup();
     }

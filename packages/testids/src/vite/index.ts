@@ -57,6 +57,8 @@ import { DECLARATION_MODULES, GENERATOR_HEADER } from '../cli/model';
 import { resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { encodeStampValue, STAMP_VALUE_PREFIX } from '../stamp';
+import { analyzeStamps, dedupeStamps, validateStamps, type StampRecord } from '../cli/stamps';
+import type { Diagnostic } from '../cli/diagnostics';
 import { isMacroModuleId, parseJsxModule, transformMacroModule } from './macro';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
@@ -180,9 +182,35 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   const strict = options.strip === 'strict';
   const macro = options.macro === true;
   const verifyArtifacts = (options.verify ?? 'artifacts') === 'artifacts';
-  /** Macro-mode state: build lane, one project program for the type checker, analyzed files, known stamp values. */
+  if (macro && attribute !== 'data-testid') {
+    // The reserved JSX stamp has no attribute argument: the transform can only
+    // inject the value it was written for. Accepting `attribute` here built a
+    // project whose registry declared `testIdAttribute` while the E2E lane
+    // stamped `data-testid` - the parameter was silently ignored.
+    throw new Error(
+      `[playwright-elements/testids] macro mode always stamps data-testid, so the "attribute" option cannot be ${JSON.stringify(attribute)}; drop it (or set it to 'data-testid'), or use testIdsPlugin({ strip: 'strict' }) which honours custom attributes`,
+    );
+  }
+  /** Macro-mode state: build lane, the owning subproject program per file, analyzed files, known stamp values. */
   let macroCommand: 'build' | 'serve' = 'build';
-  let macroProgram: import('typescript').Program | undefined;
+  /**
+   * One entry per analysable TSX file, resolved through the subproject that OWNS
+   * it: two referenced tsconfigs may map the same alias to different modules, so
+   * a merged-option program checked a key against the wrong `RowKey` type (the
+   * CLI builds one program per subproject for exactly this reason).
+   */
+  let macroFiles = new Map<
+    string,
+    {
+      readonly program: import('typescript').Program;
+      readonly checker: import('typescript').TypeChecker;
+      readonly sourceFile: import('typescript').SourceFile;
+    }
+  >();
+  /** Every stamp declared in the project, deduplicated by declaration site. */
+  let macroProjectStamps: StampRecord[] = [];
+  /** Stamps of modules Vite really transformed (they may live outside the tsconfig). */
+  const macroBundledStamps = new Map<string, StampRecord>();
   const macroAnalyzed = new Set<string>();
   const macroTokens = new Set<string>();
   /** Production lane in macro mode: PE_TESTIDS=off strips even in dev, =on keeps even in build; else build strips. */
@@ -2335,7 +2363,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
    * scan - yet the browser serves it with the attribute written in it. The
    * public directory itself is scanned instead, with source coordinates.
    */
-  const scanPublicHtml = (): void => {
+  const scanPublicHtml = (lane: 'strict' | 'macro' = 'strict'): void => {
     const configured = resolvedConfig?.publicDir;
     // `copyPublicDir: false` means Vite copies nothing, so there is nothing to scan.
     if (resolvedConfig?.build?.copyPublicDir === false) return;
@@ -2384,13 +2412,15 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         const column = found.index - before.lastIndexOf('\n');
         const rel = relative(root, full).split('\\').join('/');
         hits.push(
-          `  ${rel}:${line}:${column} RETAINED_ATTRIBUTE: "${found.spelling}" is written in a public file Vite copies verbatim, and a strict build serves no test attributes; remove it there, or set it from a stamp that the build strips`,
+          `  ${rel}:${line}:${column} RETAINED_ATTRIBUTE: "${found.spelling}" is written in a public file Vite copies verbatim, and ${lane === 'macro' ? 'a macro production build' : 'a strict build'} serves no test attributes; remove it there, or set it from a stamp that the build strips`,
         );
       }
     };
     walk(dir);
     if (hits.length) {
-      const err = new Error(`[playwright-elements/testids] strict build failed:\n${hits.join('\n')}`);
+      const err = new Error(
+        `[playwright-elements/testids] ${lane === 'macro' ? 'macro production' : 'strict'} build failed:\n${hits.join('\n')}`,
+      );
       (err as { __testidsStrict?: boolean }).__testidsStrict = true;
       throw err;
     }
@@ -2417,50 +2447,85 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   };
 
 
-  /** Rebuilds the macro-mode project program (dev edits change file text between requests). */
-  const rebuildMacroProgram = (): void => {
-    if (!tsModule) return;
+  /**
+   * Analyzes the whole project in macro mode: one program per referenced
+   * subproject (the CLI's model), the stamps of every TSX file, and the
+   * cross-file uniqueness verdict. The transform then reads the checker of the
+   * program that actually owns the file, so generator and transformer judge the
+   * same project with the same options.
+   */
+  const analyzeMacroProject = (): Diagnostic[] => {
+    macroFiles = new Map();
+    macroProjectStamps = [];
+    if (!tsModule) return [];
+    let project;
     try {
-      const project = resolveProject(tsModule, root, undefined, undefined);
-      if (project.files.length) {
-        macroProgram = tsModule.createProgram({ rootNames: [...project.files], options: project.options as never });
-      }
+      project = resolveProject(tsModule, root, undefined, undefined);
     } catch {
-      macroProgram = undefined;
+      return [];
     }
+    const diagnostics: Diagnostic[] = [];
+    const records: StampRecord[] = [];
+    for (const sub of project.projects) {
+      if (!sub.files.length) continue;
+      let program: import('typescript').Program;
+      try {
+        program = tsModule.createProgram({ rootNames: [...sub.files], options: sub.options as never });
+      } catch {
+        continue;
+      }
+      const checker = program.getTypeChecker();
+      for (const file of sub.files) {
+        if (!/\.[jt]sx$/.test(file)) continue;
+        const sourceFile = program.getSourceFile(file) ?? program.getSourceFile(file.replace(/\//g, '\\'));
+        if (!sourceFile) continue;
+        const result = analyzeStamps(tsModule, sourceFile, checker, file, attribute);
+        diagnostics.push(...result.diagnostics);
+        records.push(...result.stamps);
+        const key = pathKey(file);
+        // The FIRST subproject that can read the file owns it; a file included
+        // in two projects is still one declaration site (see dedupeStamps).
+        if (!macroFiles.has(key)) macroFiles.set(key, { program, checker, sourceFile });
+      }
+    }
+    macroProjectStamps = dedupeStamps(records);
+    return diagnostics;
   };
+
+  /** Cross-file uniqueness over the project plus every module Vite transformed. */
+  const macroProjectDiagnostics = (): Diagnostic[] =>
+    validateStamps(dedupeStamps([...macroProjectStamps, ...macroBundledStamps.values()]));
+
+  const formatMacroDiagnostics = (diagnostics: readonly Diagnostic[]): string =>
+    diagnostics
+      .map((d) => `  ${d.location} [${d.code}] ${d.message}${d.related ? ` (see ${d.related})` : ''}`)
+      .join('\n');
 
   /** transform() body for macro mode: validate + inject (dev/E2E) or strip (production). */
   const macroTransform = (ctx: HookContext, code: string, id: string): TransformResult | null => {
     if (!tsModule || !isMacroModuleId(id)) return null;
     const file = pathKey(id.split('?')[0]);
-    let sourceFile = macroProgram?.getSourceFile(file) ?? macroProgram?.getSourceFile(file.replace(/\//g, '\\'));
-    let checker = macroProgram?.getTypeChecker();
-    if (sourceFile && sourceFile.text !== code) {
-      rebuildMacroProgram();
-      sourceFile = macroProgram?.getSourceFile(file) ?? macroProgram?.getSourceFile(file.replace(/\//g, '\\'));
-      checker = macroProgram?.getTypeChecker();
+    let entry = macroFiles.get(file);
+    if (entry && entry.sourceFile.text !== code) {
+      // Dev: the module changed after `buildStart`, so the project analysis (and
+      // with it every checker) has to reflect the current text.
+      analyzeMacroProject();
+      entry = macroFiles.get(file);
     }
-    if (!sourceFile || sourceFile.text !== code) {
-      // Not in the project program (or the program is unavailable): parse the
-      // current text; a keyed stamp then fails MACRO_ANALYSIS — an unverified
-      // key is never accepted silently.
-      sourceFile = parseJsxModule(tsModule, file, code);
-      checker = undefined;
-    }
+    const current = entry && entry.sourceFile.text === code ? entry : undefined;
+    const sourceFile = current ? current.sourceFile : parseJsxModule(tsModule, file, code);
+    // Without the owning subproject's checker a keyed stamp fails MACRO_ANALYSIS
+    // — an unverified key is never accepted silently.
+    const checker = current?.checker;
     const strip = macroStrip();
     const result = transformMacroModule(tsModule, code, file, attribute, strip, sourceFile, checker);
     macroAnalyzed.add(file);
     if (result.errors.length) {
-      ctx.error(
-        '[playwright-elements/testids] macro build failed:\n' +
-          result.errors
-            .map((d) => `  ${d.location} [${d.code}] ${d.message}${d.related ? ` (see ${d.related})` : ''}`)
-            .join('\n'),
-      );
+      ctx.error('[playwright-elements/testids] macro build failed:\n' + formatMacroDiagnostics(result.errors));
     }
     for (const stamp of result.stamps) {
       macroTokens.add(stamp.dynamic ? `${STAMP_VALUE_PREFIX}${stamp.path}@` : encodeStampValue(stamp.path));
+      macroBundledStamps.set(`${stamp.path}|${stamp.location}`, stamp);
     }
     if (result.code === null) return null;
     return { code: result.code, map: null };
@@ -2503,10 +2568,14 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         }
       }
     }
+    // The attribute name itself is prohibited: a `data-testid` literal that no
+    // stamp wrote (a public/ page, an object spread under a computed key, an
+    // HTML string) ships to production and no stamp scan can see it.
+    if (strip && verifyArtifacts) hits.push(...retainedAttribute(bundle));
     if (hits.length && ctx) {
       ctx.error(
         `[playwright-elements/testids] macro production build failed:\n${[...new Set(hits)].join('\n')}\n  ` +
-          'A stamp reached the artifact although the analysis planned to remove it. Import the module normally (no ?raw/?url query) so the macro transform sees it.',
+          'A stamp reached the artifact although the analysis planned to remove it. Import the module normally (no ?raw/?url query) so the macro transform sees it. A raw attribute (JSX, an object spread the analysis could not read, or a public/ file Vite copies) also lands here: the attribute is the stamp\'s job, never a literal.',
       );
     }
   };
@@ -2568,8 +2637,22 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       if (macro) {
         macroAnalyzed.clear();
         macroTokens.clear();
+        macroBundledStamps.clear();
         tsModule = await loadTypescript();
-        rebuildMacroProgram();
+        // The generator judges the whole project, so the transformer must too:
+        // a duplicate path in two files, a leaf/branch conflict, or a stamp in a
+        // file the bundle never imports fails here in BOTH lanes (PE_TESTIDS on
+        // and off), not only in production.
+        const diagnostics = analyzeMacroProject();
+        const projectErrors = [...diagnostics, ...macroProjectDiagnostics()];
+        if (projectErrors.length) {
+          this.error(
+            '[playwright-elements/testids] macro build failed:\n' +
+              formatMacroDiagnostics(projectErrors) +
+              '\n  The macro analyzer judges the whole project (every referenced tsconfig), exactly like `generate-registry --macro`.',
+          );
+        }
+        if (macroStrip() && verifyArtifacts) scanPublicHtml('macro');
         return;
       }
       await analyzeAll(root);
@@ -2601,6 +2684,12 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
      */
     buildEnd() {
       if (macro) {
+        // A module outside the tsconfig can only be judged once Vite transformed
+        // it: fold those records into the project-wide verdict here.
+        const crossFile = macroProjectDiagnostics();
+        if (crossFile.length) {
+          this.error('[playwright-elements/testids] macro build failed:\n' + formatMacroDiagnostics(crossFile));
+        }
         if (typeof this.getModuleIds !== 'function') return;
         const orphans: string[] = [];
         for (const id of this.getModuleIds()) {
