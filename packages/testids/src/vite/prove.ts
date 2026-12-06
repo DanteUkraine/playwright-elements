@@ -169,18 +169,21 @@ const isMemberChain = (ts: Ts, node: Expression): boolean =>
   (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken;
 
 /**
- * The full static path of a registry access (`ids.app['root']` -> `['ids','app','root']`),
- * walking through call expressions (`ids.app.retry(k)` -> the callee's path).
+ * The full static path of a registry access (`ids.app['root']` -> `['ids','app','root']`).
+ * With `allowCalls` (default) call expressions are walked through, so a builder
+ * chain (`factory('p')(k)` -> the callee's path) still resolves. With
+ * `allowCalls: false` any call INSIDE the chain refuses the path: `ids.app.retry(key())[0]`
+ * hides an effectful call in the path, and a registry read must be a pure
+ * chain of statically named segments down to a known leaf.
  * Returns undefined when any segment is computed at runtime (`ids.app[pick()]`,
- * `ids[key]`): such a segment may run code or select an unknown leaf, so the
- * chain is not provable.
+ * `ids[key]`).
  */
-export const staticChainPath = (ts: Ts, node: Expression): string[] | undefined => {
+export const staticChainPath = (ts: Ts, node: Expression, allowCalls = true): string[] | undefined => {
   const segments: string[] = [];
   let current: Node = node;
   while (true) {
     if (ts.isCallExpression(current)) {
-      if (current.questionDotToken) return undefined;
+      if (current.questionDotToken || !allowCalls) return undefined;
       current = current.expression;
       continue;
     }
@@ -258,13 +261,36 @@ const keyInitRefusal = (ts: Ts, stamp: Node, binding: Node): string | undefined 
     const name = functionNameOf(ts, stampFn);
     if (name) {
       const declBody = (declFn as { body?: Node }).body ?? declFn;
+      // Aliases count too: `const launch = render; launch()` calls render just
+      // the same, so a call-scan that only knows `render` misses it.
+      const callNames = new Set<string>([name]);
+      const strip = (e: Node): Node => {
+        let c = e;
+        while (ts.isParenthesizedExpression(c) || ts.isAsExpression(c) || ts.isSatisfiesExpression(c) || ts.isNonNullExpression(c)) {
+          c = (c as unknown as { expression: Node }).expression;
+        }
+        return c;
+      };
+      const collectAliases = (n: Node): void => {
+        if (
+          ts.isVariableDeclaration(n) &&
+          ts.isIdentifier(n.name) &&
+          n.initializer &&
+          ts.isIdentifier(strip(n.initializer)) &&
+          (strip(n.initializer) as import('typescript').Identifier).text === name
+        ) {
+          callNames.add(n.name.text);
+        }
+        ts.forEachChild(n, collectAliases);
+      };
+      collectAliases(source);
       let calledEarly = false;
       const visit = (n: Node): void => {
         if (calledEarly) return;
         if (
           ts.isCallExpression(n) &&
           ts.isIdentifier(n.expression) &&
-          n.expression.text === name &&
+          callNames.has(n.expression.text) &&
           n.getStart(source) < declPos
         ) {
           calledEarly = true;
@@ -355,7 +381,42 @@ const referencesName = (ts: Ts, node: Node, name: string): boolean => {
  * parity when the stamp (and the factory's own runtime check) is stripped in
  * production.
  */
-export const findKeyGuard = (ts: Ts, stamp: Node, names: readonly string[]): boolean => {
+/** `Number.isFinite(k)` (optionally negated, possibly one disjunct of `||`) on the named identifier. */
+const isFiniteTest = (ts: Ts, test: Node, name: string): boolean => {
+  const disjuncts: Node[] = [];
+  const collect = (n: Node): void => {
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+      collect(n.left);
+      collect(n.right);
+    } else if (ts.isParenthesizedExpression(n)) {
+      collect(n.expression);
+    } else {
+      disjuncts.push(n);
+    }
+  };
+  collect(test);
+  return disjuncts.some((d) => {
+    const e = ts.isPrefixUnaryExpression(d) && d.operator === ts.SyntaxKind.ExclamationToken ? d.operand : d;
+    return (
+      ts.isCallExpression(e) &&
+      !e.questionDotToken &&
+      ts.isPropertyAccessExpression(e.expression) &&
+      e.expression.name.text === 'isFinite' &&
+      ts.isIdentifier(e.expression.expression) &&
+      e.expression.expression.text === 'Number' &&
+      e.arguments.length === 1 &&
+      ts.isIdentifier(e.arguments[0]) &&
+      e.arguments[0].text === name
+    );
+  });
+};
+
+const findGuardWhere = (
+  ts: Ts,
+  stamp: Node,
+  names: readonly string[],
+  testOk: (test: Node, name: string) => boolean,
+): boolean => {
   const source = stamp.getSourceFile();
   const stampPos = stamp.getStart(source);
   // Containers whose statements provably run before the stamp: the bodies of the
@@ -376,12 +437,26 @@ export const findKeyGuard = (ts: Ts, stamp: Node, names: readonly string[]): boo
       if (found) return;
       if (ts.isIfStatement(node) && node.getStart(source) < stampPos) {
         const hit = names.find(
-          (name) => referencesName(ts, node.expression, name) && isSufficientKeyTest(ts, node.expression, name),
+          (name) => referencesName(ts, node.expression, name) && testOk(node.expression, name),
         );
         if (hit !== undefined) {
-          const then = node.thenStatement;
-          const last = ts.isBlock(then) && then.statements.length ? then.statements[then.statements.length - 1] : then;
-          if (ts.isThrowStatement(last) || ts.isReturnStatement(last)) found = true;
+          // The guard must be UNCONDITIONAL: only blocks between the if and
+          // its container root. A guard nested in another `if` (or a loop, a
+          // try) may never run, so it proves nothing.
+          let p: Node | undefined = node.parent;
+          let unconditional = true;
+          while (p && p !== root) {
+            if (!ts.isBlock(p) && !ts.isSourceFile(p)) {
+              unconditional = false;
+              break;
+            }
+            p = p.parent;
+          }
+          if (unconditional) {
+            const then = node.thenStatement;
+            const last = ts.isBlock(then) && then.statements.length ? then.statements[then.statements.length - 1] : then;
+            if (ts.isThrowStatement(last) || ts.isReturnStatement(last)) found = true;
+          }
         }
       }
       if (node !== root && ts.isFunctionLike(node as never)) return;
@@ -395,6 +470,14 @@ export const findKeyGuard = (ts: Ts, stamp: Node, names: readonly string[]): boo
   }
   return found;
 };
+
+/** A whitespace-aware emptiness guard (`if (!key.trim()) throw …`) before the stamp. */
+export const findKeyGuard = (ts: Ts, stamp: Node, names: readonly string[]): boolean =>
+  findGuardWhere(ts, stamp, names, (test, name) => isSufficientKeyTest(ts, test, name));
+
+/** A finiteness guard (`if (!Number.isFinite(x)) throw …`) before the stamp. */
+export const findFiniteGuard = (ts: Ts, stamp: Node, names: readonly string[]): boolean =>
+  findGuardWhere(ts, stamp, names, (test, name) => isFiniteTest(ts, test, name));
 
 /** The key rule a factory applies at runtime (mirrors builder.ts / the emitted keyCodec encoder). */
 export type KeyRule = { kind: 'factory' } | { kind: 'bare' } | { kind: 'codec'; types: readonly string[] };
@@ -434,15 +517,22 @@ const codecTypesOf = (ts: Ts, checker: Checker, chain: Expression): readonly str
   while (ts.isCallExpression(leaf) || ts.isPropertyAccessExpression(leaf) || ts.isElementAccessExpression(leaf)) {
     leaf = (leaf as { expression: Node }).expression;
   }
-  // walk to the LAST segment name: recompute from the original chain
+  // The LEAF segment name is the FIRST one met walking from the outside in
+  // (`keys.app.beta(...)` -> `beta`). Keeping the last assigned name instead
+  // resolved the shared namespace (`app`) and read the first encoder found
+  // there - the wrong scheme for every sibling.
   let nameNode: Node | undefined;
   let current: Node = chain;
   while (true) {
     if (ts.isCallExpression(current)) { current = current.expression; continue; }
-    if (ts.isPropertyAccessExpression(current)) { nameNode = current.name; current = current.expression; continue; }
+    if (ts.isPropertyAccessExpression(current)) {
+      if (nameNode === undefined) nameNode = current.name;
+      current = current.expression;
+      continue;
+    }
     if (ts.isElementAccessExpression(current)) {
       const arg = current.argumentExpression;
-      nameNode = ts.isStringLiteralLike(arg) ? arg : undefined;
+      if (nameNode === undefined && ts.isStringLiteralLike(arg)) nameNode = arg;
       current = current.expression;
       continue;
     }
@@ -809,6 +899,19 @@ export const makeStampProver = (ctx: ProveContext) => {
       }
       const initReason = keyInitRefusal(ts, expr, binding as Node);
       if (initReason) return refuse(node, initReason);
+      // A guard can only prove the value that reaches the stamp when the
+      // binding is immutable: a `let` reassigned after the check would ship a
+      // different, unguarded value. Parameters and const bindings (including
+      // const destructuring) are guardable.
+      const bindingNode = binding as Node;
+      let guardable = ts.isParameter(bindingNode);
+      if (ts.isBindingElement(bindingNode)) {
+        const vd = bindingNode.parent.parent;
+        guardable =
+          ts.isParameter(vd) || (ts.isVariableDeclaration(vd) && (vd.parent.flags & ts.NodeFlags.Const) !== 0);
+      } else if (ts.isVariableDeclaration(bindingNode)) {
+        guardable = (bindingNode.parent.flags & ts.NodeFlags.Const) !== 0;
+      }
       // A const bound to a literal is statically known: validate the literal
       // directly instead of asking for a runtime guard.
       const literal = constLiteralOf(ctx, node, 0);
@@ -825,6 +928,15 @@ export const makeStampProver = (ctx: ProveContext) => {
             `"${textOf(node)}" has type "${checker.typeToString(type)}", but this codec segment requires exactly ${want} - the E2E lane would throw on a mismatched value while production strips the stamp`,
           );
         }
+        // A dynamic number segment admits NaN/Infinity, which the codec encoder
+        // rejects at runtime (E2E only once the stamp is stripped): require a
+        // recognizable finiteness guard that runs in BOTH modes.
+        if (want === 'number' && !findFiniteGuard(ts, expr, guardNamesOf(ctx, node, 0))) {
+          return refuse(
+            node,
+            `"${textOf(node)}" is a dynamic number key segment whose finiteness cannot be proven statically (a number type admits NaN and Infinity, which the codec rejects at runtime in the E2E lane only) - guard it before the stamp (e.g. if (!Number.isFinite(${node.text})) throw new Error(...)) so the check runs in both modes`,
+          );
+        }
       }
       // A const bound to a proven codec-encoder call is valid by construction;
       // a codec call with bad arity/segment types is refused with its own reason.
@@ -832,11 +944,19 @@ export const makeStampProver = (ctx: ProveContext) => {
         const codec = codecConstVerdict(node, 0);
         if (codec) return codec;
       }
-      if (rule.kind === 'factory' && typeIncludesString(ts, type) && !findKeyGuard(ts, expr, guardNamesOf(ctx, node, 0))) {
-        return refuse(
-          node,
-          `"${textOf(node)}" is a dynamic key whose validity the factory checks at runtime in the E2E lane only; the strict build removes the stamp and with it that check - validate explicitly before the stamp (e.g. if (!${node.text}.trim()) throw new Error(...)) so the check runs in both modes`,
-        );
+      if (rule.kind === 'factory' && typeIncludesString(ts, type)) {
+        if (!guardable) {
+          return refuse(
+            node,
+            `"${textOf(node)}" is reassignable, so a guard cannot prove the value that reaches the stamp; make the key a const or parameter and validate it before the stamp`,
+          );
+        }
+        if (!findKeyGuard(ts, expr, guardNamesOf(ctx, node, 0))) {
+          return refuse(
+            node,
+            `"${textOf(node)}" is a dynamic key whose validity the factory checks at runtime in the E2E lane only; the strict build removes the stamp and with it that check - validate explicitly before the stamp with an UNCONDITIONAL guard (e.g. if (!${node.text}.trim()) throw new Error(...)) so the check runs in both modes`,
+          );
+        }
       }
       return { ok: true };
     }
@@ -946,11 +1066,11 @@ export const makeStampProver = (ctx: ProveContext) => {
     }
     // A registry member: ids.app.retry(key), keys.items.row('BTC', 42)
     if (isMemberChain(ts, callee)) {
-      const path = staticChainPath(ts, callee);
+      const path = staticChainPath(ts, callee, false);
       if (!path) {
         return refuse(
           callee,
-          `"${textOf(callee)}" has a segment computed at runtime; a strict build only reads a fully static registry path (ids.app.root) - resolve the member into a const before the stamp`,
+          `"${textOf(callee)}" has a segment computed at runtime or a call inside the path; a strict build only reads a fully static registry path (ids.app.root) - resolve the member into a const before the stamp`,
         );
       }
       if (ctx.isGeneratedRegistryRoot(callee) || ctx.chainRootsAtHandwrittenRegistry(callee)) {
@@ -996,7 +1116,7 @@ export const makeStampProver = (ctx: ProveContext) => {
       return refuse(node, `"${textOf(node)}" is not a proven test ID (a defineTestId declaration, a registry leaf or a factory call)`);
     }
     if (isMemberChain(ts, node)) {
-      const path = staticChainPath(ts, node);
+      const path = staticChainPath(ts, node, false);
       if (!path) {
         return refuse(
           node,
