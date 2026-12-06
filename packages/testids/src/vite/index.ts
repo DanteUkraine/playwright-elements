@@ -169,6 +169,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   const verifyArtifacts = (options.verify ?? 'artifacts') === 'artifacts';
 
   let root = process.cwd();
+  /** The TS module cached by the last analysis; `buildEnd` reuses it for the structural marker scan. */
+  let tsModule: Ts | undefined;
   let results = new Map<string, FileResult>();
   let resolvedConfig: ViteConfigLike | undefined;
   let analyzedFiles = new Set<string>();
@@ -223,12 +225,137 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
 
   /** Vite queries whose payload ships verbatim instead of being transformed. */
   const SPECIAL_QUERY_RE = /[?&](?:raw|inline|url|worker|sharedworker)\b/i;
-/** Markers that make a verbatim query copy (`?raw` & co) unsafe to ship unstripped. */
-const testIdMarkerRe = (attribute: string): RegExp =>
-  new RegExp(
-    '\\b(?:defineTestId|defineTestIdScope|testIdProps|testIdValue|sid|factory|bareFactory|unsafeId|ns)\\s*\\(|registry\\.generated|' +
-      `['"\\\`]${attribute.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"\\\`]`,
-  );
+/**
+ * Markers that make a verbatim query copy (`?raw` & co) unsafe to ship unstripped.
+ * Decided STRUCTURALLY, not by name regex: an aliased import
+ * (`import { defineTestId as declare } …; declare('raw.secret')`) is a marker,
+ * a JSX attribute (`<p data-testid="x">`) is a marker, an import of the
+ * generated registry is a marker - while a local function that merely spells
+ * `factory` is NOT (it does not come from the package). A string literal that
+ * spells the attribute name, or holds a tag carrying it, is a marker too.
+ */
+const MARKER_HELPERS: ReadonlySet<string> = new Set([
+  'defineTestId',
+  'defineTestIdScope',
+  'testIdProps',
+  'testIdValue',
+  'sid',
+  'factory',
+  'bareFactory',
+  'unsafeId',
+  'ns',
+  'assertNoPrefixCollisions',
+  'isIdFactory',
+  'testIdPathToValue',
+]);
+
+const hasTestIdMarkers = (ts: Ts, fileName: string, code: string, attribute: string): boolean => {
+  const kind = /\.(tsx|jsx)$/.test(fileName) ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sf = ts.createSourceFile(fileName, code, ts.ScriptTarget.Latest, true, kind);
+  const localHelpers = new Set<string>();
+  const nsHelpers: string[] = [];
+  let registryImport = false;
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt)) continue;
+    const spec = stmt.moduleSpecifier;
+    if (!ts.isStringLiteralLike(spec)) continue;
+    const mod = spec.text;
+    if (mod.includes('registry.generated')) registryImport = true;
+    if (!/^@playwright-elements\/testids(\/|$)/.test(mod)) continue;
+    const clause = stmt.importClause;
+    if (!clause || !clause.namedBindings) continue;
+    if (ts.isNamedImports(clause.namedBindings)) {
+      for (const el of clause.namedBindings.elements) {
+        const imported = el.propertyName ? el.propertyName.text : el.name.text;
+        if (MARKER_HELPERS.has(imported)) localHelpers.add(el.name.text);
+      }
+    } else if (ts.isNamespaceImport(clause.namedBindings)) {
+      nsHelpers.push(clause.namedBindings.name.text);
+    }
+  }
+  if (registryImport) return true;
+  const attrLower = attribute.toLowerCase();
+  let marker = false;
+  const visit = (n: import('typescript').Node): void => {
+    if (marker) return;
+    if (ts.isIdentifier(n) && localHelpers.has(n.text)) {
+      const parent = n.parent;
+      // The import binding itself is not a use; any other reference is.
+      if (!(parent && ts.isImportSpecifier(parent) && parent.name === n)) {
+        marker = true;
+        return;
+      }
+    }
+    if (
+      nsHelpers.length &&
+      ts.isPropertyAccessExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      nsHelpers.includes(n.expression.text) &&
+      MARKER_HELPERS.has(n.name.text)
+    ) {
+      marker = true;
+      return;
+    }
+    if (ts.isJsxAttribute(n) && n.name && n.name.getText(sf).toLowerCase() === attrLower) {
+      marker = true;
+      return;
+    }
+    if (ts.isStringLiteral(n) && (n.text.toLowerCase() === attrLower || findHtmlAttribute(n.text, attribute) !== undefined)) {
+      marker = true;
+      return;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return marker;
+};
+
+/**
+ * True when the expression is passed to an HTML sink: an `innerHTML` /
+ * `outerHTML` assignment (the expression is the right-hand side) or an
+ * `insertAdjacentHTML` / `document.write(ln)` argument. `el.textContent = …`
+ * is a TEXT sink and returns false - it renders markup as text.
+ */
+const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
+  let current: import('typescript').Node = node;
+  // Walk up from template PARTS to the whole template expression; a
+  // NoSubstitutionTemplateLiteral IS already the whole literal, so it must not
+  // step to its parent here (that would skip the sink check one level up).
+  while (
+    ts.isTemplateHead(current) ||
+    ts.isTemplateMiddle(current) ||
+    ts.isTemplateTail(current) ||
+    ts.isTemplateExpression(current)
+  ) {
+    current = current.parent;
+  }
+  const parent = current.parent;
+  if (!parent) return false;
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+    parent.right === current &&
+    ts.isPropertyAccessExpression(parent.left) &&
+    (parent.left.name.text === 'innerHTML' || parent.left.name.text === 'outerHTML')
+  ) {
+    return true;
+  }
+  if (ts.isCallExpression(parent) && parent.arguments.includes(current as never)) {
+    const callee = parent.expression;
+    if (ts.isPropertyAccessExpression(callee)) {
+      if (callee.name.text === 'insertAdjacentHTML') return true;
+      if (
+        (callee.name.text === 'write' || callee.name.text === 'writeln') &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === 'document'
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+};
 
   const PROBE_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'];
   const PROBE_INDEX_SUFFIXES = ['/index.ts', '/index.tsx', '/index.js', '/index.jsx'];
@@ -414,6 +541,7 @@ const testIdMarkerRe = (attribute: string): RegExp =>
 
   const analyzeAll = async (viteRoot: string): Promise<void> => {
     const ts: Ts = await loadTypescript();
+    tsModule = ts;
     root = viteRoot;
     const tsconfig = ts.findConfigFile(viteRoot, ts.sys.fileExists, 'tsconfig.json');
     let compilerOptions: import('typescript').CompilerOptions = {
@@ -496,48 +624,42 @@ const testIdMarkerRe = (attribute: string): RegExp =>
     // coordinate belongs to index.html, so the literals of every inline module
     // are scanned here, as HTML.
     if (strict && verifyArtifacts) {
-      for (const { html, inline } of inlineScripts) {
-        const rel = relative(root, html.path).split('\\').join('/');
-        const inlineSource = ts.createSourceFile(`${rel}#inline`, inline.body, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-        // A string literal is only read as HTML when it reaches an HTML sink
-        // (innerHTML/outerHTML assignment, insertAdjacentHTML, document.write):
-        // `el.textContent = '<div data-testid="x">'` renders as text, not DOM.
-        const isHtmlSinkLiteral = (node: import('typescript').Node): boolean => {
-          let current: import('typescript').Node = node;
-          while (
-            ts.isTemplateHead(current) ||
-            ts.isTemplateMiddle(current) ||
-            ts.isTemplateTail(current) ||
-            ts.isNoSubstitutionTemplateLiteral(current) ||
-            ts.isTemplateExpression(current)
-          ) {
-            current = current.parent;
-          }
-          const parent = current.parent;
-          if (!parent) return false;
+      /**
+       * Scans one parsed module for HTML string literals that reach an HTML
+       * sink - directly, or through a direct local const
+       * (`const markup = '<p data-testid=..>'; el.insertAdjacentHTML('beforeend', markup)`).
+       * `textContent` is a text sink and is not reported.
+       */
+      const scanHtmlSinksInModule = (
+        sf: import('typescript').SourceFile,
+        report: (lit: import('typescript').Node) => void,
+      ): void => {
+        const constLiterals = new Map<string, import('typescript').Node[]>();
+        const collectConstLiterals = (node: import('typescript').Node): void => {
           if (
-            ts.isBinaryExpression(parent) &&
-            parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-            parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
-            ts.isPropertyAccessExpression(parent.left) &&
-            (parent.left.name.text === 'innerHTML' || parent.left.name.text === 'outerHTML')
+            ts.isVariableDeclaration(node) &&
+            ts.isIdentifier(node.name) &&
+            node.initializer &&
+            (ts.isStringLiteral(node.initializer) || ts.isNoSubstitutionTemplateLiteral(node.initializer)) &&
+            (node.parent.flags & ts.NodeFlags.Const) !== 0
           ) {
-            return true;
+            const list = constLiterals.get(node.name.text) ?? [];
+            list.push(node.initializer);
+            constLiterals.set(node.name.text, list);
           }
-          if (ts.isCallExpression(parent) && parent.arguments.includes(current as never)) {
-            const callee = parent.expression;
-            if (ts.isPropertyAccessExpression(callee)) {
-              if (callee.name.text === 'insertAdjacentHTML') return true;
-              if (
-                (callee.name.text === 'write' || callee.name.text === 'writeln') &&
-                ts.isIdentifier(callee.expression) &&
-                callee.expression.text === 'document'
-              ) {
-                return true;
-              }
-            }
+          ts.forEachChild(node, collectConstLiterals);
+        };
+        collectConstLiterals(sf);
+        const reported = new Set<import('typescript').Node>();
+        const reportLiteral = (lit: import('typescript').Node): void => {
+          if (reported.has(lit)) return;
+          reported.add(lit);
+          if (
+            (ts.isStringLiteral(lit) || ts.isNoSubstitutionTemplateLiteral(lit) || ts.isTemplateHead(lit) || ts.isTemplateMiddle(lit) || ts.isTemplateTail(lit)) &&
+            findHtmlAttribute((lit as unknown as { text: string }).text, attribute) !== undefined
+          ) {
+            report(lit);
           }
-          return false;
         };
         const scanLiterals = (node: import('typescript').Node): void => {
           if (
@@ -547,27 +669,51 @@ const testIdMarkerRe = (attribute: string): RegExp =>
             ts.isTemplateMiddle(node) ||
             ts.isTemplateTail(node)
           ) {
-            if (!isHtmlSinkLiteral(node)) {
-              ts.forEachChild(node, scanLiterals);
-              return;
-            }
-            const found = findHtmlAttribute(node.text, attribute);
-            if (found) {
-              const pos = inline.start + node.getStart(inlineSource) + 1 + found.index;
-              const before = html.text.slice(0, pos);
-              const line = before.split('\n').length;
-              const column = pos - before.lastIndexOf('\n');
-              errors.push({
-                file: html.path,
-                pos,
-                loc: `${rel}:${line}:${column}`,
-                message: `RETAINED_ATTRIBUTE: "${found.spelling}" is written into HTML by an inline module script of the HTML entry, and a strict build serves no test attributes; remove it there, or set it from a stamp that the build strips`,
-              });
+            if (atHtmlSink(ts, node)) reportLiteral(node);
+            ts.forEachChild(node, scanLiterals);
+            return;
+          }
+          if (ts.isIdentifier(node)) {
+            const lits = constLiterals.get(node.text);
+            if (lits && atHtmlSink(ts, node)) {
+              for (const lit of lits) reportLiteral(lit);
             }
           }
           ts.forEachChild(node, scanLiterals);
         };
-        scanLiterals(inlineSource);
+        scanLiterals(sf);
+      };
+      for (const { html, inline } of inlineScripts) {
+        const rel = relative(root, html.path).split('\\').join('/');
+        const inlineSource = ts.createSourceFile(`${rel}#inline`, inline.body, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+        scanHtmlSinksInModule(inlineSource, (lit) => {
+          const found = findHtmlAttribute((lit as unknown as { text: string }).text, attribute);
+          if (!found) return;
+          const pos = inline.start + lit.getStart(inlineSource) + 1 + found.index;
+          const before = html.text.slice(0, pos);
+          const line = before.split('\n').length;
+          const column = pos - before.lastIndexOf('\n');
+          errors.push({
+            file: html.path,
+            pos,
+            loc: `${rel}:${line}:${column}`,
+            message: `RETAINED_ATTRIBUTE: "${found.spelling}" is written into HTML by an inline module script of the HTML entry (directly or through a local const), and a strict build serves no test attributes; remove it there, or set it from a stamp that the build strips`,
+          });
+        });
+      }
+      // Regular modules get the same scan with source coordinates, so the
+      // diagnostic points at the module, not only at the emitted chunk.
+      for (const [file, source] of sources) {
+        scanHtmlSinksInModule(source, (lit) => {
+          const found = findHtmlAttribute((lit as unknown as { text: string }).text, attribute);
+          if (!found) return;
+          const pos = lit.getStart(source) + found.index;
+          errors.push({
+            file,
+            pos,
+            message: `RETAINED_ATTRIBUTE: "${found.spelling}" is written into HTML by a module string literal that reaches an HTML sink (directly or through a local const), and a strict build serves no test attributes; remove it there, or set it from a stamp that the build strips`,
+          });
+        });
       }
     }
     const removedSymbols = new Set<import('typescript').Symbol>();
@@ -999,7 +1145,8 @@ const testIdMarkerRe = (attribute: string): RegExp =>
       | { kind: 'raw'; node: import('typescript').Node }
       | { kind: 'computed'; node: import('typescript').Node }
       | { kind: 'reassignable'; node: import('typescript').Node }
-      | { kind: 'written'; node: import('typescript').Node };
+      | { kind: 'written'; node: import('typescript').Node }
+      | { kind: 'opaque'; node: import('typescript').Node };
 
     /** Key-by-key check of an object literal a spread reads. */
     const checkObjectLiteral = (
@@ -1009,7 +1156,11 @@ const testIdMarkerRe = (attribute: string): RegExp =>
     ): SpreadProblem | undefined => {
       for (const property of literal.properties) {
         if (ts.isSpreadAssignment(property)) {
-          const inner = checkSpread(property.expression, file, source);
+          // A nested spread inherits the full rule: an opaque hole
+          // (`{...{ title: 'safe', ...attrs }}` with attrs built at runtime) can
+          // carry the policed attribute under a computed key, so it is refused
+          // like a top-level opaque spread on a DOM element.
+          const inner = checkSpread(property.expression, file, source, true);
           if (inner) return inner;
           continue;
         }
@@ -1044,6 +1195,25 @@ const testIdMarkerRe = (attribute: string): RegExp =>
         }
       }
       return 'opaque';
+    };
+
+    /**
+     * A rest binding forwards safely only when its destructuring explicitly
+     * binds the policed attribute out (`const { 'data-testid': _t, ...rest } =
+     * props`), so the reserved key cannot ride along inside `rest`.
+     */
+    const restExcludesAttribute = (decl: import('typescript').BindingElement): boolean => {
+      const pattern = decl.parent;
+      if (!ts.isObjectBindingPattern(pattern)) return false;
+      for (const el of pattern.elements) {
+        if (el === decl || el.dotDotDotToken) continue;
+        // `{'data-testid': _t, ...}` carries the key in propertyName; shorthand
+        // `{ title }` carries it in name.
+        const keyNode = (el.propertyName ?? el.name) as import('typescript').Node;
+        const staticName = staticKeyName(ts, checker, (e) => unwrapped(ts, e), keyNode);
+        if (staticName !== undefined && isPolicedName(staticName)) return true;
+      }
+      return false;
     };
 
     /** Direct same-file writes into a spread binding after its declaration. */
@@ -1122,12 +1292,19 @@ const testIdMarkerRe = (attribute: string): RegExp =>
       spread: import('typescript').Expression,
       file: string,
       source: import('typescript').SourceFile,
+      nested = false,
     ): SpreadProblem | undefined => {
       const node = unwrapped(ts, spread);
       if (ts.isObjectLiteralExpression(node)) return checkObjectLiteral(node, file, source);
       if (ts.isIdentifier(node)) {
         const symbol = canonical(checker.getSymbolAtLocation(node));
         for (const decl of symbol?.declarations ?? []) {
+          if (ts.isBindingElement(decl) && decl.dotDotDotToken) {
+            // A rest binding nested inside a statically read literal must
+            // explicitly exclude the policed attribute, like one on a DOM element.
+            if (nested && !restExcludesAttribute(decl)) return { kind: 'opaque', node };
+            return undefined;
+          }
           if (!ts.isVariableDeclaration(decl) || !decl.initializer) continue;
           // A `let`/`var` spread object: its initialiser is not what the element renders.
           if ((decl.parent.flags & ts.NodeFlags.Const) === 0) {
@@ -1137,14 +1314,17 @@ const testIdMarkerRe = (attribute: string): RegExp =>
           if (ts.isObjectLiteralExpression(init)) {
             const problem = checkObjectLiteral(init, file, source) ?? checkLocalWrites(node, decl, source);
             if (problem) return problem;
+            return undefined;
           }
-          // Anything else (a call, an import, a parameter) is opaque: allowed.
-          return undefined;
+          // Anything else (a call, an import, a parameter) is opaque: allowed at
+          // the top level (forwarding through a component), refused when nested
+          // inside a literal the build otherwise reads key by key.
+          return nested ? { kind: 'opaque', node } : undefined;
         }
         return undefined;
       }
       // Calls, member accesses, conditionals, JSX props: opaque forwarding.
-      return undefined;
+      return nested ? { kind: 'opaque', node } : undefined;
     };
 
     // Pass A: JSX stamps (testIdProps spreads, testIdValue bindings, raw attrs).
@@ -1213,6 +1393,12 @@ const testIdMarkerRe = (attribute: string): RegExp =>
                     pos: problem.node.getStart(source),
                     message: `RAW_ATTRIBUTE: "${problem.node.getText(source)}" can be reassigned before the element renders, so a strict build cannot exclude ${attribute} from this spread; use a const object or {...testIdProps(id)}`,
                   });
+                } else if (problem.kind === 'opaque') {
+                  errors.push({
+                    file,
+                    pos: problem.node.getStart(source),
+                    message: `UNSAFE_SPREAD: an opaque spread here can carry "${attribute}" under a runtime-computed key, and a strict build cannot exclude it; enumerate the props explicitly ({...{ id: props.id }}), project them with the reserved key bound out (const { id, ${JSON.stringify(attribute)}: _testId, ...rest } = props; then {...rest}), or forward through a component`,
+                  });
                 } else {
                   errors.push({
                     file,
@@ -1247,7 +1433,14 @@ const testIdMarkerRe = (attribute: string): RegExp =>
                     const symbol = canonical(checker.getSymbolAtLocation(id));
                     for (const decl of symbol?.declarations ?? []) {
                       if (ts.isBindingElement(decl)) {
-                        const restProblem = checkLocalWrites(id, decl, source);
+                        // On a DOM element a rest binding is the explicit
+                        // projection pattern only when it binds the policed
+                        // attribute OUT of the rest: `{ title, 'data-testid':
+                        // _t, ...rest }`. A plain `...rest` can carry the
+                        // attribute from the caller under a computed key.
+                        const restProblem =
+                          checkLocalWrites(id, decl, source) ??
+                          (restExcludesAttribute(decl) ? undefined : ({ kind: 'opaque', node: decl } as SpreadProblem));
                         if (restProblem) pushSpreadProblem(restProblem);
                       }
                     }
@@ -1346,6 +1539,77 @@ const testIdMarkerRe = (attribute: string): RegExp =>
       return false;
     };
 
+    /**
+     * Validates the VALUES of a literal `defineTestId` / `defineTestIdScope`
+     * declaration against the CLI / runtime semantics (assertNonEmptyString on
+     * the path, value and factory prefix; `type` in its set; `keyCodec` a
+     * non-empty tuple of 'string' | 'number'; scope name/parent/target
+     * non-empty). Returns the problem, or undefined when the literals are valid.
+     */
+    const declarationValueProblem = (
+      ts: Ts,
+      init: import('typescript').CallExpression,
+      helper: string,
+    ): string | undefined => {
+      const args = init.arguments;
+      const nonEmpty = (s: string): boolean => s.trim() !== '';
+      if (helper === 'defineTestId') {
+        const pathNode = args.length >= 1 ? unwrapped(ts, args[0]) : undefined;
+        if (pathNode && ts.isStringLiteralLike(pathNode) && !nonEmpty(pathNode.text)) {
+          return `the path is empty (sid() needs at least one part)`;
+        }
+        const opts = args.length >= 2 ? unwrapped(ts, args[1]) : undefined;
+        if (!opts || !ts.isObjectLiteralExpression(opts)) return undefined;
+        let type = 'static';
+        for (const prop of opts.properties) {
+          if (!ts.isPropertyAssignment(prop)) continue;
+          const key = prop.name;
+          const keyText =
+            ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key) ? key.text : undefined;
+          if (keyText === undefined) continue;
+          const val = unwrapped(ts, prop.initializer);
+          if (keyText === 'type') {
+            if (ts.isStringLiteralLike(val)) {
+              if (!['static', 'factory', 'bare'].includes(val.text)) {
+                return `option "type" must be 'static', 'factory' or 'bare', got "${val.text}"`;
+              }
+              type = val.text;
+            }
+            continue;
+          }
+          if ((keyText === 'value' || keyText === 'prefix') && ts.isStringLiteralLike(val)) {
+            if (!nonEmpty(val.text)) return `option "${keyText}" must be a non-empty string`;
+            if (keyText === 'prefix' && val.text.endsWith('-')) return `a factory prefix cannot end in a hyphen ("${val.text}")`;
+          }
+          if (keyText === 'keyCodec' && ts.isArrayLiteralExpression(val)) {
+            const parts = val.elements.map((el) => {
+              const e = unwrapped(ts, el);
+              return ts.isStringLiteralLike(e) ? e.text : undefined;
+            });
+            if (type !== 'factory' || !val.elements.length || parts.some((p) => p !== 'string' && p !== 'number')) {
+              return `option "keyCodec" requires a factory and a non-empty tuple of 'string' | 'number'`;
+            }
+          }
+        }
+        return undefined;
+      }
+      // defineTestIdScope: { name, parent, target, ... } — non-empty strings.
+      const opts = args.length >= 1 ? unwrapped(ts, args[0]) : undefined;
+      if (!opts || !ts.isObjectLiteralExpression(opts)) return undefined;
+      for (const prop of opts.properties) {
+        if (!ts.isPropertyAssignment(prop)) continue;
+        const key = prop.name;
+        const keyText =
+          ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key) ? key.text : undefined;
+        if (keyText === undefined || !['name', 'parent', 'target'].includes(keyText)) continue;
+        const val = unwrapped(ts, prop.initializer);
+        if (ts.isStringLiteralLike(val) && !nonEmpty(val.text)) {
+          return `option "${keyText}" must be a non-empty string`;
+        }
+      }
+      return undefined;
+    };
+
     // Pass B: defineTestId / defineTestIdScope declarations — remove only when
     // every program-wide reference is consumed by a stamp, an import/export
     // specifier of the same symbol, or another removed declaration.
@@ -1373,6 +1637,20 @@ const testIdMarkerRe = (attribute: string): RegExp =>
                   });
                   break;
                 }
+              }
+              // Literal is not enough: the VALUE must also be valid by the CLI /
+              // runtime semantics. `defineTestId('app.root', { value: '' })`
+              // type-checks, but the declaration throws at module evaluation
+              // (sid() needs at least one part) - in the E2E lane only, once
+              // production removes it.
+              const valueProblem = declarationValueProblem(ts, init, helper);
+              if (valueProblem) {
+                argsOk = false;
+                errors.push({
+                  file,
+                  pos: init.getStart(source),
+                  message: `SIDE_EFFECT: the ${helper} declaration is invalid at module evaluation (${valueProblem}), and the strict build removes the declaration with the stamp, so the throw would happen only in the E2E lane; fix the literal value`,
+                });
               }
               const symbol = canonical(checker.getSymbolAtLocation(node.name));
               if (symbol) {
@@ -1712,15 +1990,56 @@ const testIdMarkerRe = (attribute: string): RegExp =>
   // the (minified) code: `el.innerHTML = "<..."`, `insertAdjacentHTML(.., "..")`,
   // `document.write("..")`. `el.textContent = "<div data-testid=..>"` renders as
   // text and must not be refused.
-  const HTML_SINK_PREFIX = /\.(?:innerHTML|outerHTML)\s*(?:[+*/%-])?=|insertAdjacentHTML\s*\([^)]*$|document\s*\.\s*write(?:ln)?\s*\(\s*$/;
-  const htmlAttrInStringLiterals = (code: string, name: string): boolean => {
-    for (const match of code.matchAll(/'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\"|`((?:[^`\\]|\\.)*)`/gs)) {
-      const text = match[1] ?? match[2] ?? match[3] ?? '';
-      if (findHtmlAttribute(text, name) === undefined) continue;
-      const prefix = code.slice(Math.max(0, (match.index ?? 0) - 80), match.index ?? 0);
-      if (HTML_SINK_PREFIX.test(prefix)) return true;
-    }
-    return false;
+  /**
+   * Chunk-level scan, structural: only chunks that spell the attribute name at
+   * all are parsed (a cheap `includes` gate - clean production chunks never
+   * reach the parser). A string/template literal is HTML only when it reaches
+   * an HTML sink, directly or through a direct local const
+   * (`const markup = '<p data-testid=..>'; el.insertAdjacentHTML('beforeend', markup)`).
+   * Regex literal-pairing is not used: minified code pairs backticks
+   * unpredictably, so a "template" match can swallow unrelated code.
+   */
+  const htmlAttrInStringLiterals = (ts: Ts, code: string, name: string): boolean => {
+    if (!code.includes(name)) return false;
+    const sf = ts.createSourceFile('chunk.js', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    const constLiterals = new Map<string, import('typescript').Node[]>();
+    const collect = (node: import('typescript').Node): void => {
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        (ts.isStringLiteral(node.initializer) || ts.isNoSubstitutionTemplateLiteral(node.initializer)) &&
+        (node.parent.flags & ts.NodeFlags.Const) !== 0
+      ) {
+        const list = constLiterals.get(node.name.text) ?? [];
+        list.push(node.initializer);
+        constLiterals.set(node.name.text, list);
+      }
+      ts.forEachChild(node, collect);
+    };
+    collect(sf);
+    let hit = false;
+    const carries = (n: import('typescript').Node): boolean =>
+      (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) || ts.isTemplateHead(n) || ts.isTemplateMiddle(n) || ts.isTemplateTail(n)) &&
+      findHtmlAttribute((n as unknown as { text: string }).text, name) !== undefined;
+    const visit = (node: import('typescript').Node): void => {
+      if (hit) return;
+      if (carries(node) && atHtmlSink(ts, node)) {
+        hit = true;
+        return;
+      }
+      if (ts.isIdentifier(node) && constLiterals.has(node.text) && atHtmlSink(ts, node)) {
+        for (const lit of constLiterals.get(node.text) ?? []) {
+          if (carries(lit)) {
+            hit = true;
+            return;
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return hit;
   };
 
   const retainedAttribute = (bundle: Record<string, unknown>): string[] => {
@@ -1750,9 +2069,32 @@ const testIdMarkerRe = (attribute: string): RegExp =>
       const text = typeof chunk.code === 'string' ? chunk.code : undefined;
       if (!text) continue;
       const needles = [`'${attribute}'`, `\"${attribute}\"`, '`' + attribute + '`'];
-      const named = needles.some((needle) => text.includes(needle));
+      // A quoted attribute name in a chunk is a hit - unless it is only a KEY:
+      // the rest-exclusion pattern (`{ 'data-testid': _t, ...rest }`) legitimately
+      // carries the name as a binding/property key and emits no attribute.
+      let named = needles.some((needle) => text.includes(needle));
+      if (named && tsModule !== undefined && text.includes(attribute)) {
+        const sf = tsModule.createSourceFile('chunk.js', text, tsModule.ScriptTarget.Latest, true, tsModule.ScriptKind.JS);
+        let onlyKeys = true;
+        const visit = (n: import('typescript').Node): void => {
+          if (!onlyKeys) return;
+          if ((tsModule!.isStringLiteral(n) || tsModule!.isNoSubstitutionTemplateLiteral(n)) && n.text === attribute) {
+            const parent = n.parent;
+            // Only a DESTRUCTURING binding key (`{ 'data-testid': _t, ...rest }`)
+            // emits no attribute. An object-literal property
+            // (`{ 'data-testid': 'x' }`) is a real attribute write when spread.
+            const pn: import('typescript').Node | undefined = tsModule!.isBindingElement(parent) ? parent.propertyName : undefined;
+            const isKey =
+              pn === n || (pn !== undefined && tsModule!.isComputedPropertyName(pn) && pn.expression === n);
+            if (!isKey) onlyKeys = false;
+          }
+          tsModule!.forEachChild(n, visit);
+        };
+        visit(sf);
+        if (onlyKeys) named = false;
+      }
       // The name can also sit inside an HTML string the module writes.
-      const inHtmlString = !named && htmlAttrInStringLiterals(text, attribute);
+      const inHtmlString = !named && tsModule !== undefined && htmlAttrInStringLiterals(tsModule, text, attribute);
       if (named || inHtmlString) {
         hits.push(
           `  RETAINED_ATTRIBUTE: "${attribute}" reaches ${fileName}; ` +
@@ -1935,7 +2277,7 @@ const testIdMarkerRe = (attribute: string): RegExp =>
           } catch {
             text = '';
           }
-          if (testIdMarkerRe(attribute).test(text)) {
+          if (tsModule && hasTestIdMarkers(tsModule, file, text, attribute)) {
             orphans.add(`${rel.split('\\').join('/')} (imported with ${id.slice(id.indexOf('?'))})`);
           }
           continue;
