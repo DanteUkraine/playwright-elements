@@ -202,7 +202,10 @@ for (const { name, manifest } of fixtures) {
     const app = prepareFixture(name);
     try {
       scaffold(app.dir);
-      generate(app.dir);
+      // A fixture whose declarations the CLI itself rejects (exit 2) runs
+      // Vite separately from generate on purpose: the strict build must
+      // refuse independently of the CLI.
+      if (manifest.expect.generate !== 'skip') generate(app.dir);
 
       const prod = buildLane(app.dir, 'prod', {});
       // The probe rewrites its dump per build, so read the production graph

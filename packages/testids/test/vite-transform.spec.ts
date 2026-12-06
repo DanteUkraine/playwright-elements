@@ -513,12 +513,14 @@ test.describe('the narrow stamp argument contract', () => {
 
     const code = await rewritten(
       {
-        'src/App.tsx': "function testIdProps(id: unknown) { return { title: String(id) }; }\n\nconst Card = ({ 'data-testid': _t, ...rest }: object) => <section {...rest} />;\n\nexport const App = () => <Card {...testIdProps('app-hero')} />;\n",
+        'src/App.tsx': "import { omitTestIdAttribute } from '@playwright-elements/testids';\n\nfunction testIdProps(id: unknown) { return { title: String(id) }; }\n\nconst Card = ({ title, ...rest }: Record<string, unknown>) => <section title={String(title)} {...omitTestIdAttribute(rest)} />;\n\nexport const App = () => <Card {...testIdProps('app-hero')} />;\n",
       },
       'src/App.tsx',
     );
-    // On a component the opaque spread is forwarding and is left alone.
+    // On a component the opaque spread is forwarding and is left alone; on the
+    // DOM element the verified helper is the allowed forwarding mechanism.
     expect(code).toContain("{...testIdProps('app-hero')}");
+    expect(code).toContain('omitTestIdAttribute(rest, void 0, true)');
   });
 
   test('a shadowed local ids proves nothing: the factory call is refused', async () => {
@@ -753,25 +755,48 @@ export const App = () => <h1 {...testIdProps(retryId(key))}>a</h1>;
     assertParses(control);
   });
 
-  test('a rest spread on a DOM element must bind the reserved attribute out; a nested opaque spread in a literal is refused', async () => {
+  test('a rest spread on a DOM element is refused even when the destructuring binds one case variant out; the verified helper is the allowed form; a nested opaque spread in a literal is refused', async () => {
     const plainRest = await refusal({
       'src/App.tsx': "export const App = (props: Record<string, unknown>) => {\n  const { title, ...rest } = props;\n  return <h1 {...rest}>a</h1>;\n};\n",
     });
     expect(diagnostics(plainRest).join('\n')).toContain('UNSAFE_SPREAD');
 
-    const excludedRest = await rewritten(
+    // Binding the exact key out is NOT enough: HTML lowercases attribute names,
+    // so `DATA-TESTID` stays in `rest` and renders as the policed attribute.
+    const excludedRest = await refusal({
+      'src/App.tsx': "export const App = (props: Record<string, unknown>) => {\n  const { title, 'data-testid': _t, ...rest } = props;\n  return <h1 {...rest}>a</h1>;\n};\n",
+    });
+    expect(diagnostics(excludedRest).join('\n')).toContain('UNSAFE_SPREAD');
+    expect(diagnostics(excludedRest).join('\n')).toContain('omitTestIdAttribute');
+
+    // The verified forwarding helper removes the reserved key case-insensitively
+    // at runtime in production, so its spread on a DOM element is allowed.
+    const helper = await rewritten(
       {
-        'src/App.tsx': "export const App = (props: Record<string, unknown>) => {\n  const { title, 'data-testid': _t, ...rest } = props;\n  return <h1 {...rest}>a</h1>;\n};\n",
+        'src/App.tsx': "import { omitTestIdAttribute } from '@playwright-elements/testids';\n\nexport const App = (props: Record<string, unknown>) => {\n  const { title, ...rest } = props;\n  return <h1 title={title} {...omitTestIdAttribute(rest)}>a</h1>;\n};\n",
       },
       'src/App.tsx',
     );
-    expect(excludedRest).toContain('<h1 {...rest}>a</h1>');
-    assertParses(excludedRest);
+    expect(helper).toContain('omitTestIdAttribute(rest, void 0, true)');
+    assertParses(helper);
 
     const nested = await refusal({
       'src/App.tsx': "const attrs = Object.fromEntries([['x', 'y']]) as Record<string, unknown>;\nexport const App = () => <h1 {...{ title: 'safe', ...attrs }}>a</h1>;\n",
     });
     expect(diagnostics(nested).join('\n')).toContain('UNSAFE_SPREAD');
+
+    // A nested rest inside a literal on a DOM element follows the SAME rule,
+    // and its later writes are checked too.
+    const nestedRest = await refusal({
+      'src/App.tsx': "export const App = (props: Record<string, unknown>) => {\n  const { title, ...rest } = props;\n  return <h1 {...{ title: 'safe', ...rest }}>a</h1>;\n};\n",
+    });
+    expect(diagnostics(nestedRest).join('\n')).toContain('UNSAFE_SPREAD');
+
+    const nestedRestWrite = await refusal({
+      'src/App.tsx': "export const App = (props: Record<string, unknown>) => {\n  const { title, ...rest } = props;\n  const name = ['data', 'testid'].join('-');\n  rest[name] = 'marker';\n  return <h1 {...{ ...rest }}>a</h1>;\n};\n",
+    });
+    const nestedWriteDiags = diagnostics(nestedRestWrite).join('\n');
+    expect(nestedWriteDiags).toMatch(/RAW_ATTRIBUTE|UNSAFE_SPREAD/);
 
     // Control: a fully literal nested spread is fine.
     const nestedLiteral = await rewritten(
@@ -1030,21 +1055,22 @@ test.describe('the JSX spread rule', () => {
     }
   });
 
-  test('opaque spreads on components are allowed through (forwarding), and a rest projection on a DOM element is allowed when it binds the reserved key out', async () => {
+  test('opaque spreads on components are allowed through (forwarding); on a DOM element only the verified helper forwards a rest', async () => {
     const code = await rewritten(
       {
-        'src/App.tsx': `const Card = ({ 'data-testid': _t, ...rest }: Record<string, unknown>) => <section {...rest} />;
+        'src/App.tsx': `import { omitTestIdAttribute } from '@playwright-elements/testids';
+const Card = ({ title, ...rest }: Record<string, unknown>) => <section title={String(title)} {...omitTestIdAttribute(rest)} />;
 export const App = (props: Record<string, unknown>) => {
   const local = { title: 'ok' };
   const pick = () => local;
   const cond = true;
-  const { id, 'data-testid': _t2, ...rest } = props;
+  const { id, ...rest } = props;
   return (
     <main>
       <Card {...props} />
       <Card {...pick()} />
       <Card {...(cond ? local : {})} />
-      <div {...{ title: local.title }} data-x={id} {...rest} />
+      <div {...{ title: local.title }} data-x={id} {...omitTestIdAttribute(rest)} />
     </main>
   );
 };`,
@@ -1054,7 +1080,7 @@ export const App = (props: Record<string, unknown>) => {
     expect(code).toContain('<Card {...props} />');
     expect(code).toContain('{...pick()}');
     expect(code).toContain('{...(cond ? local : {})}');
-    expect(code).toContain('{...rest}');
+    expect(code).toContain('omitTestIdAttribute(rest, void 0, true)');
     assertParses(code);
   });
 
