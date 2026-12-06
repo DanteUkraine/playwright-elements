@@ -1,0 +1,1 @@
+export function factory(){return 7}

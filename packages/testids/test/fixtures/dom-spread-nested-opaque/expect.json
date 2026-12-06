@@ -1,0 +1,23 @@
+{
+  "title": "an opaque spread nested inside a statically read literal ({...{ title, ...attrs }}) is refused with UNSAFE_SPREAD on a DOM element",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "UNSAFE_SPREAD"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h1": "nested-marker",
+      "h2": "app-root"
+    }
+  }
+}

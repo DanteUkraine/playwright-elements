@@ -8,12 +8,12 @@ const heroId = defineTestId('app.hero');
  * legitimate) and the emitted artifacts are scanned for the attribute name
  * instead. The element renders no test attribute in production.
  */
-function Box({ children, ...rest }: { children?: unknown } & Record<string, unknown>) {
+function Box({ children, 'data-testid': _testId, ...rest }: { children?: unknown } & Record<string, unknown>) {
   return <div {...rest}>{children}</div>;
 }
 
 /** Explicit projection: pick the props that may be forwarded. */
-function Projected({ id, label, ...rest }: { id: string; label: string } & Record<string, unknown>) {
+function Projected({ id, label, 'data-testid': _testId, ...rest }: { id: string; label: string } & Record<string, unknown>) {
   return (
     <button type="button" data-own-id={id} {...rest}>
       {label}

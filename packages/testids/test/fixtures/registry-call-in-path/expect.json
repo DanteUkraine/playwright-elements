@@ -1,0 +1,21 @@
+{
+  "title": "a call hidden inside the registry path (ids.app.retry(key())[0]) is refused with SIDE_EFFECT; the path must be pure static segments",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Changed"
+    },
+    "attributes": {
+      "h1": "a"
+    }
+  }
+}

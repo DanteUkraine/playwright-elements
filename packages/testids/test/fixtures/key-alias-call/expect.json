@@ -1,0 +1,16 @@
+{
+  "title": "a closure invoked through a const alias (const launch = render; launch()) still hides the read-before-init: refused with SIDE_EFFECT",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "oracle": "build"
+  }
+}
