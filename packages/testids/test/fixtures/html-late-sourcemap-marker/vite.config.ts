@@ -27,15 +27,27 @@ const lateMaps = {
         if (chunk.map && typeof chunk.map === 'object' && Array.isArray((chunk.map as { sourcesContent?: unknown }).sourcesContent)) {
           (chunk.map as { sourcesContent: unknown[] }).sourcesContent = (chunk.map as { sourcesContent: unknown[] }).sourcesContent.map(() => mark);
         }
-        if (/\.map$/i.test(name) && typeof chunk.source === 'string') {
-          try {
-            const map = JSON.parse(chunk.source) as { sourcesContent?: unknown[] };
-            if (Array.isArray(map.sourcesContent)) {
-              map.sourcesContent = map.sourcesContent.map(() => mark);
-              chunk.source = JSON.stringify(map);
+        if (/\.map$/i.test(name)) {
+          // LATE_BINARY_MAP=1 writes the asset as bytes (new TextEncoder().encode(...)),
+          // the form a plugin gets when it serializes the map itself: closeBundle
+          // must decode, sanitize and re-encode it, not just handle string sources.
+          const text = typeof chunk.source === 'string'
+            ? chunk.source
+            : chunk.source instanceof Uint8Array
+              ? new TextDecoder().decode(chunk.source)
+              : undefined;
+          if (text !== undefined) {
+            try {
+              const map = JSON.parse(text) as { sourcesContent?: unknown[] };
+              if (Array.isArray(map.sourcesContent)) {
+                map.sourcesContent = map.sourcesContent.map(() => mark);
+                chunk.source = process.env.LATE_BINARY_MAP === '1'
+                  ? new TextEncoder().encode(JSON.stringify(map))
+                  : JSON.stringify(map);
+              }
+            } catch {
+              // not JSON — leave it
             }
-          } catch {
-            // not JSON — leave it
           }
         }
       }

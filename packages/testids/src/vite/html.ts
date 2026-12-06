@@ -3,11 +3,14 @@
  *
  * The entry scan and the attribute scans read HTML as HTML, not as characters:
  * a comment is not markup, the content of a raw-text element is text, a quoted
- * attribute value is not a name, and names are ASCII case-insensitive and
- * entity-decoded (`data-test&#105;d` is still `data-testid`). The parser follows
- * the HTML tokenizer far enough for these decisions: tags, quoted values,
- * comments, doctype/PI, raw-text elements with their exact end tags, and the
- * foreign-content (SVG/MathML) roots where raw-text rules stop.
+ * attribute value is not a name, and names are ASCII case-insensitive.
+ * Character references are decoded in attribute VALUES (`/extra/side&period;ts`
+ * loads `/extra/side.ts`) but NOT in names: the tokenizer decodes entities in
+ * values only, so `data-test&#105;d` stays the literal name `data-test&#105;d`
+ * and is not the policed attribute. The parser follows the HTML tokenizer far
+ * enough for these decisions: tags, quoted values, comments, doctype/PI,
+ * raw-text elements with their exact end tags, and the foreign-content
+ * (SVG/MathML) roots where raw-text rules stop.
  */
 
 export interface HtmlAttributeHit {
@@ -35,14 +38,33 @@ const HTML_NAMED_ENTITIES: Record<string, string> = {
   quot: '"',
   apos: "'",
   nbsp: '\u00a0',
+  // The punctuation a URL in an attribute value can spell as a reference.
+  period: '.',
+  colon: ':',
+  sol: '/',
+  semi: ';',
+  comma: ',',
+  equals: '=',
+  num: '#',
+  percnt: '%',
+  plus: '+',
+  quest: '?',
+  ast: '*',
+  midast: '*',
+  commat: '@',
+  excl: '!',
+  hyphen: '-',
+  minus: '\u2212',
+  lowbar: '_',
 };
 
 /**
- * Decodes the character references a browser decodes in an attribute name or
- * value: numeric (`&#46;`, `&#x2E;`) and the common named ones. A `src` written
- * as `/extra/side&#46;ts` loads `/extra/side.ts`, so the entry scan has to read
- * the decoded value, and an attribute name spelled `data-test&#105;d` is still
- * the policed attribute once decoded.
+ * Decodes the character references a browser decodes in an attribute VALUE:
+ * numeric (`&#46;`, `&#x2E;`) and the common named ones. A `src` written as
+ * `/extra/side&period;ts` loads `/extra/side.ts`, so the entry scan has to
+ * read the decoded value. Attribute NAMES are deliberately not decoded here:
+ * the HTML tokenizer decodes character references in values only, so
+ * `data-test&#105;d` is the literal name `data-test&#105;d`, not `data-testid`.
  */
 export const decodeHtmlEntities = (text: string): string =>
   text.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, (whole, ref: string) => {
@@ -123,8 +145,11 @@ export const findHtmlAttribute = (html: string, name: string): HtmlAttributeHit 
         index++;
       }
       const spelling = html.slice(attributeStart, index);
-      // The browser decodes character references before comparing names.
-      if (spelling && decodeHtmlEntities(spelling).toLowerCase() === wanted) return { index: attributeStart, spelling };
+      // Names compare ASCII case-insensitively WITHOUT entity decoding: the
+      // tokenizer decodes character references in values only, so
+      // `data-test&#105;d` is the literal name `data-test&#105;d` and Chromium
+      // reports exactly that - it is not the policed attribute.
+      if (spelling && spelling.toLowerCase() === wanted) return { index: attributeStart, spelling };
       while (index < html.length && isSpace(html[index])) index++;
       if (html[index] !== '=') continue;
       index++;
@@ -197,7 +222,9 @@ export const tagAttrs = (text: string, open: number, end: number): Map<string, s
   const attrs = new Map<string, string>();
   const inner = text.slice(open + 1, end).replace(/^[a-zA-Z][^\s/>]*/, '');
   for (const match of inner.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
-    const name = decodeHtmlEntities(match[1]).toLowerCase();
+    // Names compare undecoded (the tokenizer decodes values only); values are
+    // decoded the way the browser decodes them.
+    const name = match[1].toLowerCase();
     if (!attrs.has(name)) attrs.set(name, decodeHtmlEntities(match[2] ?? match[3] ?? match[4] ?? ''));
   }
   return attrs;

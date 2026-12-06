@@ -1,0 +1,24 @@
+{
+  "title": "a safe module imported with ?raw ships its verbatim text in both lanes; only ?raw of a test-metadata module is refused (raw-and-normal-import)",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "pre": "export default 'runtime-safe';\n"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    },
+    "forbiddenInProd": [
+      "app-hero",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

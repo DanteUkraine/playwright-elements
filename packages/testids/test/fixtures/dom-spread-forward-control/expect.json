@@ -1,0 +1,41 @@
+{
+  "title": "rest projection on a DOM element is the allowed forwarding: prop order, ref, handlers and ARIA behave the same in both lanes",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "button": "Send 1"
+    },
+    "attributes": {
+      "h1": "app-card"
+    },
+    "parity": {
+      "h1": {
+        "class": "title",
+        "aria-label": "card",
+        "data-owner": "app",
+        "data-ref": "attached"
+      },
+      "button": {
+        "class": "btn",
+        "type": "button"
+      }
+    },
+    "actions": [
+      {
+        "click": "button"
+      }
+    ],
+    "forbiddenInProd": [
+      "app-card",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

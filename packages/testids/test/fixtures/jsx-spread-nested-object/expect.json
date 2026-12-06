@@ -6,6 +6,8 @@
     "prod": {
       "build": "error",
       "codes": [
+        "UNSAFE_SPREAD",
+        "RAW_ATTRIBUTE",
         "RETAINED_ATTRIBUTE"
       ]
     },

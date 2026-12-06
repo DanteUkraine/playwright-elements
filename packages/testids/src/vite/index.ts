@@ -223,6 +223,13 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
 
   /** Vite queries whose payload ships verbatim instead of being transformed. */
   const SPECIAL_QUERY_RE = /[?&](?:raw|inline|url|worker|sharedworker)\b/i;
+/** Markers that make a verbatim query copy (`?raw` & co) unsafe to ship unstripped. */
+const testIdMarkerRe = (attribute: string): RegExp =>
+  new RegExp(
+    '\\b(?:defineTestId|defineTestIdScope|testIdProps|testIdValue|sid|factory|bareFactory|unsafeId|ns)\\s*\\(|registry\\.generated|' +
+      `['"\\\`]${attribute.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"\\\`]`,
+  );
+
   const PROBE_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'];
   const PROBE_INDEX_SUFFIXES = ['/index.ts', '/index.tsx', '/index.js', '/index.jsx'];
 
@@ -259,6 +266,16 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         if (SOURCE_RE.test(candidate) && existsSync(candidate)) return pathKey(candidate);
       }
       return undefined;
+    }
+    // A script `src` of an HTML page resolves like a URL against the page:
+    // `extra/side.ts` is page-relative even without `./` (the browser loads
+    // it, so Vite bundles it). Module specifiers inside a .ts file keep the
+    // TS rule instead: a bare specifier there is a package import.
+    if (/\.html?$/i.test(containingFile)) {
+      const target = pathKey(dirname(containingFile), bare);
+      for (const candidate of [target, ...PROBE_EXTENSIONS.map((ext) => target + ext), ...PROBE_INDEX_SUFFIXES.map((suffix) => target + suffix)]) {
+        if (SOURCE_RE.test(candidate) && existsSync(candidate)) return pathKey(candidate);
+      }
     }
     const resolved = ts.resolveModuleName(bare, containingFile, options, ts.sys).resolvedModule?.resolvedFileName;
     if (resolved && !resolved.includes('node_modules')) return pathKey(resolved);
@@ -482,6 +499,46 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       for (const { html, inline } of inlineScripts) {
         const rel = relative(root, html.path).split('\\').join('/');
         const inlineSource = ts.createSourceFile(`${rel}#inline`, inline.body, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+        // A string literal is only read as HTML when it reaches an HTML sink
+        // (innerHTML/outerHTML assignment, insertAdjacentHTML, document.write):
+        // `el.textContent = '<div data-testid="x">'` renders as text, not DOM.
+        const isHtmlSinkLiteral = (node: import('typescript').Node): boolean => {
+          let current: import('typescript').Node = node;
+          while (
+            ts.isTemplateHead(current) ||
+            ts.isTemplateMiddle(current) ||
+            ts.isTemplateTail(current) ||
+            ts.isNoSubstitutionTemplateLiteral(current) ||
+            ts.isTemplateExpression(current)
+          ) {
+            current = current.parent;
+          }
+          const parent = current.parent;
+          if (!parent) return false;
+          if (
+            ts.isBinaryExpression(parent) &&
+            parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+            parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+            ts.isPropertyAccessExpression(parent.left) &&
+            (parent.left.name.text === 'innerHTML' || parent.left.name.text === 'outerHTML')
+          ) {
+            return true;
+          }
+          if (ts.isCallExpression(parent) && parent.arguments.includes(current as never)) {
+            const callee = parent.expression;
+            if (ts.isPropertyAccessExpression(callee)) {
+              if (callee.name.text === 'insertAdjacentHTML') return true;
+              if (
+                (callee.name.text === 'write' || callee.name.text === 'writeln') &&
+                ts.isIdentifier(callee.expression) &&
+                callee.expression.text === 'document'
+              ) {
+                return true;
+              }
+            }
+          }
+          return false;
+        };
         const scanLiterals = (node: import('typescript').Node): void => {
           if (
             ts.isStringLiteral(node) ||
@@ -490,6 +547,10 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             ts.isTemplateMiddle(node) ||
             ts.isTemplateTail(node)
           ) {
+            if (!isHtmlSinkLiteral(node)) {
+              ts.forEachChild(node, scanLiterals);
+              return;
+            }
             const found = findHtmlAttribute(node.text, attribute);
             if (found) {
               const pos = inline.start + node.getStart(inlineSource) + 1 + found.index;
@@ -624,7 +685,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     const chainRootsAtHandwrittenRegistry = makeHandwrittenRegistryChecker(proveCtx);
     proveCtx.isGeneratedRegistryRoot = isGeneratedRegistryRoot;
     proveCtx.chainRootsAtHandwrittenRegistry = chainRootsAtHandwrittenRegistry;
-    const { proveId } = makeStampProver(proveCtx);
+    const { proveId, provePlain } = makeStampProver(proveCtx);
     const carriesTestIdExpr = makeCarriesTestId(proveCtx);
 
     const locOf = (file: string, pos: number): string => {
@@ -965,10 +1026,30 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return undefined;
     };
 
+    /**
+     * How readable a spread expression is: an inline or const-bound object
+     * literal (`literal`), a rest binding from a destructuring pattern
+     * (`rest`), or anything else (`opaque` - a parameter, a call, a member).
+     */
+    const spreadKind = (spread: import('typescript').Expression): 'literal' | 'rest' | 'opaque' => {
+      const node = unwrapped(ts, spread);
+      if (ts.isObjectLiteralExpression(node)) return 'literal';
+      if (ts.isIdentifier(node)) {
+        const symbol = canonical(checker.getSymbolAtLocation(node));
+        for (const decl of symbol?.declarations ?? []) {
+          if (ts.isVariableDeclaration(decl) && decl.initializer) {
+            return ts.isObjectLiteralExpression(unwrapped(ts, decl.initializer)) ? 'literal' : 'opaque';
+          }
+          if (ts.isBindingElement(decl) && decl.dotDotDotToken) return 'rest';
+        }
+      }
+      return 'opaque';
+    };
+
     /** Direct same-file writes into a spread binding after its declaration. */
     const checkLocalWrites = (
       id: import('typescript').Identifier,
-      declaration: import('typescript').VariableDeclaration,
+      declaration: import('typescript').Node,
       source: import('typescript').SourceFile,
     ): SpreadProblem | undefined => {
       const declaredAt = declaration.getStart(source);
@@ -1113,8 +1194,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             const spread = unwrapped(ts, attr.expression);
             const isStamp = ts.isCallExpression(spread) && resolveHelper(spread.expression) === 'testIdProps';
             if (!isStamp) {
-              const problem = checkSpread(spread, file, source);
-              if (problem) {
+              const pushSpreadProblem = (problem: SpreadProblem): void => {
                 if (problem.kind === 'raw') {
                   errors.push({
                     file,
@@ -1140,8 +1220,40 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                     message: `RAW_ATTRIBUTE: "${problem.node.getText(source)}" writes into an object this spread reads after its declaration, so a strict build cannot exclude ${attribute} from it; build the object whole or use {...testIdProps(id)}`,
                   });
                 }
+              };
+              const problem = checkSpread(spread, file, source);
+              if (problem) pushSpreadProblem(problem);
+              // The DOM boundary: an opaque spread directly on a DOM element can
+              // carry the policed attribute under a runtime-computed key, which
+              // no artifact scan can see. Statically readable spreads are
+              // checked key by key above; a rest binding from a destructuring is
+              // the explicit projection pattern and is allowed (its own later
+              // writes are still checked). Everything else on a DOM element is
+              // refused with coordinates; on components it stays allowed -
+              // forwarding lands on the component's own DOM element, which this
+              // rule covers.
+              const tag = node.tagName;
+              if (ts.isIdentifier(tag) && /^[a-z]/.test(tag.text)) {
+                const kind = spreadKind(spread);
+                if (kind === 'opaque') {
+                  errors.push({
+                    file,
+                    pos: attr.getStart(source),
+                    message: `UNSAFE_SPREAD: an opaque spread on a DOM element can carry "${attribute}" under a runtime-computed key, and a strict build cannot exclude it; enumerate the props explicitly ({...{ id: props.id }}), project them (const { id, ...rest } = props; then {...rest}), or forward through a component`,
+                  });
+                } else if (kind === 'rest') {
+                  const id = unwrapped(ts, spread);
+                  if (ts.isIdentifier(id)) {
+                    const symbol = canonical(checker.getSymbolAtLocation(id));
+                    for (const decl of symbol?.declarations ?? []) {
+                      if (ts.isBindingElement(decl)) {
+                        const restProblem = checkLocalWrites(id, decl, source);
+                        if (restProblem) pushSpreadProblem(restProblem);
+                      }
+                    }
+                  }
+                }
               }
-              // An opaque spread is allowed: the artifact scan is the net.
               continue;
             }
             const [idArg, attrArg, ...extra] = spread.arguments;
@@ -1215,6 +1327,25 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return false;
     };
 
+    /**
+     * True when the reference sits inside a hand-written registry proven to be
+     * plain builder data (`const ids = { app: { root: atom } } as const`). A
+     * read there is registry membership, not business use of the ID.
+     */
+    const enclosedByProvenRegistry = (node: import('typescript').Node): boolean => {
+      for (
+        let current: import('typescript').Node | undefined = node.parent;
+        current && !ts.isStatement(current);
+        current = current.parent
+      ) {
+        if (ts.isVariableDeclaration(current) && current.initializer) {
+          const value = plainDataValue(proveCtx, current.initializer, 0);
+          if (value.plain && value.builderLeaf) return true;
+        }
+      }
+      return false;
+    };
+
     // Pass B: defineTestId / defineTestIdScope declarations — remove only when
     // every program-wide reference is consumed by a stamp, an import/export
     // specifier of the same symbol, or another removed declaration.
@@ -1225,15 +1356,34 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           if (ts.isCallExpression(init) && !init.questionDotToken) {
             const helper = resolveHelper(init.expression);
             if (helper === 'defineTestId' || helper === 'defineTestIdScope') {
+              // The declaration is removed with the stamp, so its own arguments
+              // must be literal data: `defineTestId('app.root', { note: note() })`
+              // runs note() at module evaluation, which would happen only in the
+              // E2E lane once production removes the declaration.
+              let argsOk =
+                init.arguments.length >= 1 && ts.isStringLiteralLike(unwrapped(ts, init.arguments[0]));
+              for (const arg of init.arguments) {
+                const verdict = provePlain(arg as import('typescript').Expression, 0);
+                if (!verdict.ok) {
+                  argsOk = false;
+                  errors.push({
+                    file,
+                    pos: verdict.node.getStart(source),
+                    message: `SIDE_EFFECT: the ${helper} declaration's argument runs code at module evaluation, and the strict build removes the declaration with the stamp, so the effect would run only in the E2E lane; make the options literal data`,
+                  });
+                  break;
+                }
+              }
               const symbol = canonical(checker.getSymbolAtLocation(node.name));
               if (symbol) {
-                let safe = true;
+                let safe = argsOk;
                 for (const ref of findReferences(symbol, true)) {
                   const kind = classifyReference(ref, node.name);
                   if (kind !== 'runtime') continue;
                   // A factory call hoisted into a const that only stamps read is
-                  // not business code: the const goes with the stamps.
-                  if (enclosedByStampOnlyDeclarator(ref.node)) continue;
+                  // not business code: the const goes with the stamps. A read
+                  // inside a proven hand-written registry is membership, not use.
+                  if (enclosedByStampOnlyDeclarator(ref.node) || enclosedByProvenRegistry(ref.node)) continue;
                   errors.push({
                     file: ref.file,
                     pos: ref.node.getStart(ref.source),
@@ -1295,11 +1445,18 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           }
           const initializer = unwrapped(ts, node.initializer);
           const verdict = proveId(initializer);
-          const deletable = verdict.ok;
+          // A proven hand-written registry literal (`const ids = { app: { root: atom } } as const`)
+          // is pure builder data: it carries test IDs and is deletable.
+          const registryLiteral = (() => {
+            const value = plainDataValue(proveCtx, initializer, 0);
+            return value.plain && value.builderLeaf;
+          })();
+          const deletable = verdict.ok || registryLiteral;
           // A binding carries a test ID when its value comes from the generated
           // registry, a hand-written registry, a package builder call or a
-          // defineTestId-declared factory - through a member read or a call.
-          const carriesTestId = carriesTestIdExpr(initializer);
+          // defineTestId-declared factory - through a member read, a call or a
+          // registry literal.
+          const carriesTestId = carriesTestIdExpr(initializer) || registryLiteral;
           const refs = findReferences(symbol, true).filter((ref) => ref.node !== node.name);
           // Only a declaration that deleted stamps actually read may leave with
           // them. A declaration nothing reads is not ours to delete: that is how
@@ -1313,13 +1470,23 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             ts.forEachChild(node, visit);
             return;
           }
-          const blocking = refs.filter((ref) => classifyReference(ref, node.name) === 'runtime');
+          // A read inside a proven hand-written registry is membership, not a
+          // surviving use: the registry goes with the stamps.
+          const blocking = refs.filter(
+            (ref) => classifyReference(ref, node.name) === 'runtime' && !enclosedByProvenRegistry(ref.node),
+          );
           if (blocking.length) {
             // Only a binding that *carries* a test ID turns a surviving read into
             // business code: plain data (`const label = 'Before'`) that happens to
             // feed a stamp is the app's own value.
-            if (carriesTestId) {
+            // A plain registry literal turns no read into business code (its own
+            // module-internal reads, e.g. assertNoPrefixCollisions(ids), are not
+            // uses of an ID); only a call/member/defineTestId value does.
+            if (carriesTestIdExpr(initializer)) {
               for (const ref of blocking) {
+                // A read inside a proven hand-written registry is membership,
+                // not business use of the ID.
+                if (enclosedByProvenRegistry(ref.node)) continue;
                 errors.push({
                   file: ref.file,
                   pos: ref.node.getStart(ref.source),
@@ -1541,10 +1708,17 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * string, where they do not match — so every string literal is read as HTML.
    * A plain text mention is not a tag and does not match.
    */
+  // A string literal in a chunk is HTML only when it reaches an HTML sink in
+  // the (minified) code: `el.innerHTML = "<..."`, `insertAdjacentHTML(.., "..")`,
+  // `document.write("..")`. `el.textContent = "<div data-testid=..>"` renders as
+  // text and must not be refused.
+  const HTML_SINK_PREFIX = /\.(?:innerHTML|outerHTML)\s*(?:[+*/%-])?=|insertAdjacentHTML\s*\([^)]*$|document\s*\.\s*write(?:ln)?\s*\(\s*$/;
   const htmlAttrInStringLiterals = (code: string, name: string): boolean => {
     for (const match of code.matchAll(/'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\"|`((?:[^`\\]|\\.)*)`/gs)) {
       const text = match[1] ?? match[2] ?? match[3] ?? '';
-      if (findHtmlAttribute(text, name) !== undefined) return true;
+      if (findHtmlAttribute(text, name) === undefined) continue;
+      const prefix = code.slice(Math.max(0, (match.index ?? 0) - 80), match.index ?? 0);
+      if (HTML_SINK_PREFIX.test(prefix)) return true;
     }
     return false;
   };
@@ -1751,7 +1925,19 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           const rel = relative(root, file);
           if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
           if (!existsSync(file)) continue;
-          orphans.add(`${rel.split('\\').join('/')} (imported with ${id.slice(id.indexOf('?'))})`);
+          // A verbatim query copy (`?raw`, `?url`, `?inline`, `?worker`) ships
+          // unstripped, so it is refused only when the file itself carries
+          // test-ID markers; a plain data module imported with ?raw is safe and
+          // keeps its Vite semantics.
+          let text = '';
+          try {
+            text = readFileSync(file, 'utf8');
+          } catch {
+            text = '';
+          }
+          if (testIdMarkerRe(attribute).test(text)) {
+            orphans.add(`${rel.split('\\').join('/')} (imported with ${id.slice(id.indexOf('?'))})`);
+          }
           continue;
         }
         const file = pathKey(id.split('?')[0]);
@@ -1898,12 +2084,25 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           const chunk = item as { map?: MapLike | null; code?: unknown; source?: unknown; fileName?: string };
           if (!chunk || typeof chunk !== 'object') continue;
           if (chunk.map) applyMapSanitizing(chunk.map);
-          if (typeof chunk.fileName === 'string' && /\.map$/i.test(chunk.fileName) && typeof chunk.source === 'string') {
-            try {
-              const map = JSON.parse(chunk.source) as MapLike;
-              if (applyMapSanitizing(map)) chunk.source = JSON.stringify(map);
-            } catch {
-              // not a JSON map — leave it
+          if (typeof chunk.fileName === 'string' && /\.map$/i.test(chunk.fileName)) {
+            // The serialized map can arrive as a string OR as bytes (a late
+            // generateBundle hook writing `new TextEncoder().encode(...)`);
+            // both are cleaned, and on rollup/Vite 5.4.21 the returned output
+            // shares this object, so the returned .map is clean too.
+            if (typeof chunk.source === 'string') {
+              try {
+                const map = JSON.parse(chunk.source) as MapLike;
+                if (applyMapSanitizing(map)) chunk.source = JSON.stringify(map);
+              } catch {
+                // not a JSON map — leave it
+              }
+            } else if (chunk.source instanceof Uint8Array) {
+              try {
+                const map = JSON.parse(new TextDecoder().decode(chunk.source)) as MapLike;
+                if (applyMapSanitizing(map)) chunk.source = new TextEncoder().encode(JSON.stringify(map));
+              } catch {
+                // not a JSON map — leave it
+              }
             }
           }
           if (typeof chunk.code === 'string' && chunk.code.includes('sourceMappingURL=data:')) {

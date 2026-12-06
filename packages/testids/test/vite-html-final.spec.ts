@@ -305,6 +305,10 @@ test.describe('HTML entry scan agrees with the Vite module graph — real builds
   ];
   // Entry fixtures whose contract is a refusal with HTML coordinates.
   const refusedEntryFixtures = ['html-inline-module-html-string'];
+  // Entry fixtures whose inline module writes an HTML string to a TEXT sink
+  // (textContent): the browser renders it as text, so the build must pass. The
+  // literal stays in the JS chunk as a string, so these are asserted build-only.
+  const textSinkEntryFixtures = ['html-inline-module-textcontent-string'];
   for (const [label, toolchain] of toolchains) {
     for (const name of refusedEntryFixtures) {
       test(`${name} is refused with RETAINED_ATTRIBUTE at index.html coordinates on ${label}`, async () => {
@@ -319,6 +323,23 @@ test.describe('HTML entry scan agrees with the Vite module graph — real builds
           expect(prod.output).toMatch(/index\.html:\d+:\d+/);
           const e2e = buildLane(app.dir, 'e2e', { PE_TESTIDS: 'on' });
           expect(e2e.status, `e2e build failed:\n${e2e.output}`).toBe(0);
+        } finally {
+          app.cleanup();
+        }
+      });
+    }
+    for (const name of textSinkEntryFixtures) {
+      test(`${name} builds clean on ${label} (textContent is a text sink, not an HTML sink)`, async () => {
+        test.setTimeout(300_000);
+        const app = prepareFixtureWith(toolchain(), name);
+        try {
+          scaffold(app.dir);
+          generate(app.dir);
+          const prod = buildLane(app.dir, 'prod', {});
+          expect(prod.status, `prod build must pass (not RETAINED_ATTRIBUTE):\\n${prod.output}`).toBe(0);
+          expect(prod.output).not.toContain('RETAINED_ATTRIBUTE');
+          const e2e = buildLane(app.dir, 'e2e', { PE_TESTIDS: 'on' });
+          expect(e2e.status, `e2e build failed:\\n${e2e.output}`).toBe(0);
         } finally {
           app.cleanup();
         }
@@ -433,6 +454,18 @@ test.describe('the documented consumer scan (hasTestIdAttr)', () => {
     expect(has('<!-- <div data-testid="commented"> -->')).toBe(false);
   });
 
+  test('ignores markup spelled inside a raw-text element, but still matches the element itself and later markup', () => {
+    const has = scan();
+    // Chromium reports 0 [data-testid] here: the textarea content is text.
+    expect(has('<textarea><div data-testid="example"></div></textarea>')).toBe(false);
+    expect(has('<title>data-testid</title><style>a{content:"<div data-testid>"}</style>')).toBe(false);
+    expect(has('<script>document.body.innerHTML = \'<div data-testid="x">\'</script>')).toBe(false);
+    expect(has('<plaintext><div data-testid="x">')).toBe(false);
+    // Controls: the attribute ON the raw-text element, or after its close tag, is real.
+    expect(has('<textarea data-testid></textarea>')).toBe(true);
+    expect(has('<textarea>x</textarea><div data-testid>')).toBe(true);
+  });
+
   test('the whole documented snippet compiles under tsc --strict against the installed vite types', async () => {
     test.setTimeout(300_000);
     const text = readFileSync(DOC, 'utf8');
@@ -531,9 +564,16 @@ try {
         maps++;
         if (chunk.map.sourcesContent.some((c) => typeof c === 'string' && c.includes('source-only-test-id'))) marker++;
       }
-      if (/\\.map$/i.test(chunk.fileName ?? '') && typeof chunk.source === 'string') {
-        maps++;
-        if (chunk.source.includes('source-only-test-id')) marker++;
+      if (/\\.map$/i.test(chunk.fileName ?? '')) {
+        const text = typeof chunk.source === 'string'
+          ? chunk.source
+          : chunk.source instanceof Uint8Array
+            ? new TextDecoder().decode(chunk.source)
+            : '';
+        if (text) {
+          maps++;
+          if (text.includes('source-only-test-id')) marker++;
+        }
       }
     }
   }
@@ -629,4 +669,51 @@ try {
       app.cleanup();
     }
   });
+
+  /**
+   * P2.2: a late generateBundle can also write the serialized `.map` asset as
+   * BYTES (`new TextEncoder().encode(JSON.stringify(map))`). closeBundle must
+   * decode, sanitize and re-encode a Uint8Array source, not just strings — on
+   * rollup (Vite 5) the returned output shares the bundle, so a write:false
+   * consumer gets clean maps too; on rolldown (Vite 8) the documented boundary
+   * stands (returned output is the consumer's to scan), while disk files are
+   * always cleaned.
+   */
+  for (const [label, toolchain] of toolchains) {
+    const rolldown = label.includes('8.');
+
+    test(`binary .map asset, write: false on ${label}: ${rolldown ? 'boundary — returned output may carry the marker' : 'the returned output is clean'}`, async () => {
+      test.setTimeout(300_000);
+      const app = prepareFixtureWith(toolchain(), 'html-late-sourcemap-marker');
+      try {
+        scaffold(app.dir);
+        generate(app.dir);
+        const result = runMaps(app.dir, { LATE_BINARY_MAP: '1' });
+        expect(result.status, `build must succeed:\\n${result.output}`).toBe(0);
+        const m = result.output.match(/MAPS maps=(\d+) marker=(\d+)/);
+        expect(m !== null, `runner output:\\n${result.output}`).toBe(true);
+        expect(Number(m![1]), 'at least one map must be inspected').toBeGreaterThan(0);
+        if (!rolldown) {
+          expect(Number(m![2]), `a binary .map source must be decoded, sanitized and re-encoded:\\n${result.output}`).toBe(0);
+        }
+      } finally {
+        app.cleanup();
+      }
+    });
+
+    test(`binary .map asset, disk build on ${label}: no marker in the written maps`, async () => {
+      test.setTimeout(300_000);
+      const app = prepareFixtureWith(toolchain(), 'html-late-sourcemap-marker');
+      try {
+        scaffold(app.dir);
+        generate(app.dir);
+        const prod = buildLane(app.dir, 'prod', { env: { LATE_BINARY_MAP: '1' } });
+        expect(prod.status, `prod build failed:\\n${prod.output}`).toBe(0);
+        expect(distText(app.dir, 'prod'), 'the marker must not reach the written .map files').not.toContain('source-only-test-id');
+      } finally {
+        app.cleanup();
+      }
+    });
+  }
 });
+

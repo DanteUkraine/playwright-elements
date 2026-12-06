@@ -8,8 +8,8 @@ const heroId = defineTestId('app.hero');
  * legitimate) and the emitted artifacts are scanned for the attribute name
  * instead. The element renders no test attribute in production.
  */
-function Box(props: Record<string, unknown>) {
-  return <div {...props} />;
+function Box({ children, ...rest }: { children?: unknown } & Record<string, unknown>) {
+  return <div {...rest}>{children}</div>;
 }
 
 /** Explicit projection: pick the props that may be forwarded. */

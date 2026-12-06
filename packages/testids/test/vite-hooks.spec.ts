@@ -68,7 +68,9 @@ test.describe('buildEnd: UNANALYZED_MODULE', () => {
   });
 
   test('reports a verbatim query id by its file AND its query, even when the plain file was analysed', async () => {
-    const root = project({ 'src/widgets/Card.tsx': 'export {};\n' });
+    const root = project({
+      'src/widgets/Card.tsx': "import { defineTestId } from '@playwright-elements/testids';\n\nexport const card = defineTestId('app.card');\n",
+    });
     // Analyse first: the plain module is then in the analysed set, and only the
     // verbatim ?raw copy may be reported - the raw copy ships unstripped.
     const plugin = testIdsPlugin({ strip: 'strict' });
@@ -89,6 +91,27 @@ test.describe('buildEnd: UNANALYZED_MODULE', () => {
     }
     expect(reported[0]).toContain('src/widgets/Card.tsx (imported with ?raw)');
     expect(reported[0]).not.toContain('?raw`), src/widgets/Card.tsx.'); // the plain id is not listed
+  });
+
+  test('a verbatim query id of a marker-free module is allowed (safe ?raw keeps its Vite semantics)', async () => {
+    const root = project({ 'src/widgets/safe.ts': "export default 'runtime-safe';\n" });
+    const plugin = testIdsPlugin({ strip: 'strict' });
+    plugin.configResolved({ root });
+    await plugin.buildStart();
+    const reported: string[] = [];
+    const context = {
+      getModuleIds: () => [join(root, 'src/widgets/safe.ts'), `${join(root, 'src/widgets/safe.ts')}?raw`],
+      error(message: string) {
+        reported.push(message);
+        throw new Error(message);
+      },
+    };
+    try {
+      plugin.buildEnd.call(context);
+    } catch {
+      // `error` throws, exactly like the bundler does.
+    }
+    expect(reported).toEqual([]);
   });
 
   test('a dependency outside the Vite root is not this plugin business', () => {
