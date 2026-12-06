@@ -7,7 +7,7 @@
  * artifacts are excluded from the default scan.
  */
 
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Ts } from './tsload';
 import { Failure, fail, type Diagnostic } from './diagnostics';
@@ -44,7 +44,20 @@ const isScannable = (file: string, outFile: string | undefined): boolean => {
   const name = file.replace(/\\/g, '/');
   if (DECLARATION_FILE.test(name) || TEST_FILE.test(name)) return false;
   if (!/\.[cm]?[jt]sx?$/.test(name)) return false;
-  if (outFile && name === outFile.replace(/\\/g, '/')) return false;
+  if (outFile) {
+    const outName = outFile.replace(/\\/g, '/');
+    if (name === outName) return false;
+    // On Windows the same file can arrive under different spellings (8.3
+    // short names, drive-letter case, realpath vs cwd vs compiler-normalized
+    // paths), so the exact string compare above can miss; the real path and,
+    // on win32, a case-insensitive compare decide.
+    try {
+      if (realpathSync(file) === realpathSync(outFile)) return false;
+    } catch {
+      // a missing file is simply scannable
+    }
+    if (process.platform === 'win32' && name.toLowerCase() === outName.toLowerCase()) return false;
+  }
   return true;
 };
 
