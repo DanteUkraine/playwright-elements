@@ -1,0 +1,21 @@
+{
+  "title": "a dynamic key of type string is not proven valid by the type alone: without a recognizable guard the strict build refuses the stamp",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

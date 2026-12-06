@@ -119,6 +119,37 @@ const localBindingOf = (
   return undefined;
 };
 
+/** Names a guard may test for this key binding: the key itself plus simple const aliases (`const key = raw`). */
+const guardNamesOf = (ctx: ProveContext, id: import('typescript').Identifier, depth: number): string[] => {
+  const names = [id.text];
+  if (depth > MAX_DEPTH) return names;
+  const { ts, checker, canonical, unwrapped } = ctx;
+  const symbol = canonical(checker.getSymbolAtLocation(id));
+  for (const decl of symbol?.declarations ?? []) {
+    if (ts.isVariableDeclaration(decl) && decl.initializer && (decl.parent.flags & ts.NodeFlags.Const) !== 0) {
+      const init = unwrapped(decl.initializer);
+      if (ts.isIdentifier(init) && !names.includes(init.text)) return [...names, ...guardNamesOf(ctx, init, depth + 1)];
+    }
+  }
+  return names;
+};
+
+/** The literal a const identifier is bound to (through simple const chains), or undefined. */
+const constLiteralOf = (ctx: ProveContext, id: import('typescript').Identifier, depth: number): string | number | undefined => {
+  if (depth > MAX_DEPTH) return undefined;
+  const { ts, checker, canonical, unwrapped } = ctx;
+  const symbol = canonical(checker.getSymbolAtLocation(id));
+  for (const decl of symbol?.declarations ?? []) {
+    if (ts.isVariableDeclaration(decl) && decl.initializer && (decl.parent.flags & ts.NodeFlags.Const) !== 0) {
+      const init = unwrapped(decl.initializer);
+      if (ts.isStringLiteralLike(init)) return init.text;
+      if (ts.isNumericLiteral(init)) return Number(init.text);
+      if (ts.isIdentifier(init)) return constLiteralOf(ctx, init, depth + 1);
+    }
+  }
+  return undefined;
+};
+
 /** The leftmost identifier of a member chain (`ids.app.retry` -> `ids`). */
 const rootIdentifierOf = (ts: Ts, node: Expression): import('typescript').Identifier | undefined => {
   let current = node;
@@ -136,6 +167,324 @@ const rootIdentifierOf = (ts: Ts, node: Expression): import('typescript').Identi
 /** A member chain rooted at an identifier: `ids.app.retry`, `ids.hero['title']`. */
 const isMemberChain = (ts: Ts, node: Expression): boolean =>
   (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken;
+
+/**
+ * The full static path of a registry access (`ids.app['root']` -> `['ids','app','root']`),
+ * walking through call expressions (`ids.app.retry(k)` -> the callee's path).
+ * Returns undefined when any segment is computed at runtime (`ids.app[pick()]`,
+ * `ids[key]`): such a segment may run code or select an unknown leaf, so the
+ * chain is not provable.
+ */
+export const staticChainPath = (ts: Ts, node: Expression): string[] | undefined => {
+  const segments: string[] = [];
+  let current: Node = node;
+  while (true) {
+    if (ts.isCallExpression(current)) {
+      if (current.questionDotToken) return undefined;
+      current = current.expression;
+      continue;
+    }
+    if (ts.isPropertyAccessExpression(current)) {
+      if (current.questionDotToken) return undefined;
+      segments.unshift(current.name.text);
+      current = current.expression;
+      continue;
+    }
+    if (ts.isElementAccessExpression(current)) {
+      if (current.questionDotToken) return undefined;
+      const arg = current.argumentExpression;
+      if (ts.isStringLiteralLike(arg) || ts.isNumericLiteral(arg)) segments.unshift(arg.text);
+      else return undefined;
+      current = current.expression;
+      continue;
+    }
+    break;
+  }
+  if (!ts.isIdentifier(current)) return undefined;
+  segments.unshift(current.text);
+  return segments;
+};
+
+/** The nearest enclosing function-like node (or the source file). */
+const enclosingFunction = (ts: Ts, node: Node): Node => {
+  let current: Node | undefined = node.parent;
+  while (current) {
+    if (
+      ts.isFunctionDeclaration(current) ||
+      ts.isFunctionExpression(current) ||
+      ts.isArrowFunction(current) ||
+      ts.isMethodDeclaration(current) ||
+      ts.isConstructorDeclaration(current) ||
+      ts.isGetAccessorDeclaration(current) ||
+      ts.isSetAccessorDeclaration(current)
+    ) {
+      return current;
+    }
+    if (ts.isSourceFile(current)) return current;
+    current = current.parent;
+  }
+  return node.getSourceFile();
+};
+
+/** The callable name of a function-like node, if it has one (declaration or `const f = ...`). */
+const functionNameOf = (ts: Ts, fn: Node): string | undefined => {
+  if ((ts.isFunctionDeclaration(fn) || ts.isMethodDeclaration(fn)) && fn.name && ts.isIdentifier(fn.name)) return fn.name.text;
+  const parent = fn.parent;
+  if (parent && ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) return parent.name.text;
+  return undefined;
+};
+
+/**
+ * Why a key binding may not be initialized when the stamp runs. The E2E lane
+ * keeps the stamp and would throw a ReferenceError from the temporal dead
+ * zone while production strips the stamp and renders - two behaviours. The
+ * narrow proof: same scope requires declaration before the stamp; a binding
+ * captured by a nested function requires no call of that function before the
+ * declaration.
+ */
+const keyInitRefusal = (ts: Ts, stamp: Node, binding: Node): string | undefined => {
+  const source = stamp.getSourceFile();
+  if (ts.isParameter(binding as Node)) return undefined;
+  let decl: Node = binding;
+  if (ts.isBindingElement(binding as Node)) {
+    decl = (binding as Node).parent.parent; // ObjectBindingPattern -> VariableDeclaration | Parameter
+    if (ts.isParameter(decl)) return undefined;
+  }
+  const declPos = decl.getStart(source);
+  const stampPos = stamp.getStart(source);
+  const stampFn = enclosingFunction(ts, stamp);
+  const declFn = enclosingFunction(ts, decl);
+  if (stampFn !== declFn) {
+    const name = functionNameOf(ts, stampFn);
+    if (name) {
+      const declBody = (declFn as { body?: Node }).body ?? declFn;
+      let calledEarly = false;
+      const visit = (n: Node): void => {
+        if (calledEarly) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          n.expression.text === name &&
+          n.getStart(source) < declPos
+        ) {
+          calledEarly = true;
+          return;
+        }
+        ts.forEachChild(n, visit);
+      };
+      visit(declBody as Node);
+      if (calledEarly) {
+        return `the stamp sits inside "${name}", which is called before the key binding is initialized - the E2E lane would throw a ReferenceError from the temporal dead zone while production strips the stamp; initialize the key before the call`;
+      }
+      return undefined;
+    }
+    if (declPos < stampFn.getStart(source)) return undefined;
+    return 'the key binding is captured by a function that may run before the binding is initialized; initialize the key before the call or pass it as a parameter';
+  }
+  if (declPos > stampPos) {
+    return 'the key binding is declared after the stamp - reading it hits the temporal dead zone in the E2E lane while production strips the stamp; move the declaration above the element';
+  }
+  return undefined;
+};
+
+/** `k.trim()` where `k` is the named identifier. */
+const isTrimCallOn = (ts: Ts, e: Node, name: string): boolean =>
+  ts.isCallExpression(e) &&
+  !e.questionDotToken &&
+  ts.isPropertyAccessExpression(e.expression) &&
+  e.expression.name.text === 'trim' &&
+  ts.isIdentifier(e.expression.expression) &&
+  e.expression.expression.text === name;
+
+const isEmptyStringLiteral = (ts: Ts, n: Node): boolean => ts.isStringLiteralLike(n) && n.text === '';
+
+/**
+ * A key-guard test the strict build recognizes: a disjunction containing a
+ * whitespace-aware emptiness check on the key (`!k.trim()`, `k.trim() === ''`,
+ * `k.trim().length === 0`). `k === ''` alone is NOT sufficient - it misses
+ * whitespace-only keys, which the factory also rejects.
+ */
+const isSufficientKeyTest = (ts: Ts, test: Node, name: string): boolean => {
+  const disjuncts: Node[] = [];
+  const collect = (n: Node): void => {
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+      collect(n.left);
+      collect(n.right);
+    } else if (ts.isParenthesizedExpression(n)) {
+      collect(n.expression);
+    } else {
+      disjuncts.push(n);
+    }
+  };
+  collect(test);
+  return disjuncts.some((d) => {
+    if (ts.isPrefixUnaryExpression(d) && d.operator === ts.SyntaxKind.ExclamationToken) {
+      return isTrimCallOn(ts, d.operand, name);
+    }
+    if (
+      ts.isBinaryExpression(d) &&
+      (d.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken || d.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken)
+    ) {
+      const l = d.left;
+      const r = d.right;
+      if (isEmptyStringLiteral(ts, r) && isTrimCallOn(ts, l, name)) return true;
+      if (isEmptyStringLiteral(ts, l) && isTrimCallOn(ts, r, name)) return true;
+      const lengthZero = (n: Node): boolean => ts.isNumericLiteral(n) && n.text === '0';
+      if (lengthZero(r) && ts.isPropertyAccessExpression(l) && l.name.text === 'length' && isTrimCallOn(ts, l.expression, name)) return true;
+      if (lengthZero(l) && ts.isPropertyAccessExpression(r) && r.name.text === 'length' && isTrimCallOn(ts, r.expression, name)) return true;
+    }
+    return false;
+  });
+};
+
+const referencesName = (ts: Ts, node: Node, name: string): boolean => {
+  let found = false;
+  const visit = (n: Node): void => {
+    if (found) return;
+    if (ts.isIdentifier(n) && n.text === name) found = true;
+    ts.forEachChild(n, visit);
+  };
+  visit(node);
+  return found;
+};
+
+/**
+ * True when an explicit guard the strict build can recognize runs before the
+ * stamp and throws/returns on an empty or whitespace-only key. The guard is
+ * app code, so it runs in BOTH modes - that is what keeps key validation
+ * parity when the stamp (and the factory's own runtime check) is stripped in
+ * production.
+ */
+export const findKeyGuard = (ts: Ts, stamp: Node, names: readonly string[]): boolean => {
+  const source = stamp.getSourceFile();
+  const stampPos = stamp.getStart(source);
+  // Containers whose statements provably run before the stamp: the bodies of the
+  // functions enclosing the stamp (innermost last) and the module top level
+  // (evaluated before any function is called). Nested function bodies inside
+  // those containers are skipped - their guards do not necessarily run first.
+  const containers: Node[] = [];
+  let fn: Node | undefined = enclosingFunction(ts, stamp);
+  while (fn && fn !== source) {
+    containers.push(((fn as { body?: Node }).body ?? fn) as Node);
+    fn = fn.parent;
+    while (fn && fn !== source && !ts.isFunctionLike(fn as never)) fn = fn.parent;
+  }
+  containers.push(source);
+  let found = false;
+  const visit = (root: Node): void => {
+    const walk = (node: Node): void => {
+      if (found) return;
+      if (ts.isIfStatement(node) && node.getStart(source) < stampPos) {
+        const hit = names.find(
+          (name) => referencesName(ts, node.expression, name) && isSufficientKeyTest(ts, node.expression, name),
+        );
+        if (hit !== undefined) {
+          const then = node.thenStatement;
+          const last = ts.isBlock(then) && then.statements.length ? then.statements[then.statements.length - 1] : then;
+          if (ts.isThrowStatement(last) || ts.isReturnStatement(last)) found = true;
+        }
+      }
+      if (node !== root && ts.isFunctionLike(node as never)) return;
+      ts.forEachChild(node, walk);
+    };
+    walk(root);
+  };
+  for (const container of containers) {
+    if (found) break;
+    visit(container);
+  }
+  return found;
+};
+
+/** The key rule a factory applies at runtime (mirrors builder.ts / the emitted keyCodec encoder). */
+export type KeyRule = { kind: 'factory' } | { kind: 'bare' } | { kind: 'codec'; types: readonly string[] };
+
+/** Validates one literal key segment against the rule; returns the refusal reason or undefined. */
+export const validateLiteralKey = (rule: KeyRule, value: string | number, segment?: string): string | undefined => {
+  if (rule.kind === 'bare') return undefined;
+  if (rule.kind === 'codec') {
+    const seg = segment ?? rule.types[0];
+    if (seg === 'string' && typeof value !== 'string') return `key segment must be a string, got ${typeof value}`;
+    if (seg === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) return 'key segment must be a finite number';
+    return undefined;
+  }
+  // factory: assertNonEmptyString - '' and whitespace-only strings throw at runtime
+  if (typeof value === 'string' && (value === '' || !value.trim())) {
+    return 'the key is empty or whitespace-only, which the factory rejects at runtime';
+  }
+  return undefined;
+};
+
+const typeIncludesString = (ts: Ts, type: Type): boolean => {
+  if (type.flags & (ts.TypeFlags.String | ts.TypeFlags.StringLiteral)) return true;
+  return type.isUnion() && type.types.some((part) => typeIncludesString(ts, part));
+};
+
+const typeIsExactly = (ts: Ts, type: Type, kind: 'string' | 'number'): boolean => {
+  const flags = kind === 'string' ? ts.TypeFlags.String | ts.TypeFlags.StringLiteral : ts.TypeFlags.Number | ts.TypeFlags.NumberLiteral;
+  const other = kind === 'string' ? ts.TypeFlags.Number | ts.TypeFlags.NumberLiteral : ts.TypeFlags.String | ts.TypeFlags.StringLiteral;
+  if (type.flags & flags) return (type.flags & other) === 0;
+  if (type.isUnion()) return type.types.every((part) => typeIsExactly(ts, part, kind));
+  return false;
+};
+
+/** The codec segment types of a generated `keys.*` member, read from its emitted encoder call. */
+const codecTypesOf = (ts: Ts, checker: Checker, chain: Expression): readonly string[] | undefined => {
+  let leaf: Node = chain;
+  while (ts.isCallExpression(leaf) || ts.isPropertyAccessExpression(leaf) || ts.isElementAccessExpression(leaf)) {
+    leaf = (leaf as { expression: Node }).expression;
+  }
+  // walk to the LAST segment name: recompute from the original chain
+  let nameNode: Node | undefined;
+  let current: Node = chain;
+  while (true) {
+    if (ts.isCallExpression(current)) { current = current.expression; continue; }
+    if (ts.isPropertyAccessExpression(current)) { nameNode = current.name; current = current.expression; continue; }
+    if (ts.isElementAccessExpression(current)) {
+      const arg = current.argumentExpression;
+      nameNode = ts.isStringLiteralLike(arg) ? arg : undefined;
+      current = current.expression;
+      continue;
+    }
+    break;
+  }
+  if (!nameNode) return undefined;
+  const symbol = checker.getSymbolAtLocation(nameNode as import('typescript').Node);
+  for (const decl of symbol?.declarations ?? []) {
+    if (ts.isPropertyAssignment(decl) && decl.initializer) {
+      let types: string[] | undefined;
+      const visit = (n: Node): void => {
+        if (types) return;
+        if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'encodeKeyV1' && n.arguments.length >= 2) {
+          const arr = n.arguments[1];
+          if (ts.isArrayLiteralExpression(arr)) {
+            const parts = arr.elements.map((el) => (ts.isStringLiteralLike(el) ? el.text : undefined));
+            if (parts.every((p) => p === 'string' || p === 'number')) types = parts as string[];
+          }
+        }
+        ts.forEachChild(n, visit);
+      };
+      visit(decl.initializer);
+      if (types) return types;
+    }
+  }
+  return undefined;
+};
+
+/** The key rule of a `defineTestId(..., options)` factory declaration, read from its literal options. */
+const ruleFromDefineTestIdOptions = (ts: Ts, call: import('typescript').CallExpression): KeyRule => {
+  // The emitted `ids.*` factory takes ONE key - the already-encoded string for
+  // a keyCodec entry; the codec itself is enforced at the `keys.*` encoder call
+  // (handled by keyRuleForCallee's keys branch), not here.
+  const opts = call.arguments.length >= 2 ? call.arguments[1] : undefined;
+  if (!opts || !ts.isObjectLiteralExpression(opts)) return { kind: 'factory' };
+  for (const prop of opts.properties) {
+    if (!ts.isPropertyAssignment(prop)) continue;
+    const name = ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name) ? prop.name.text : undefined;
+    if (name === 'type' && ts.isStringLiteralLike(prop.initializer) && prop.initializer.text === 'bare') return { kind: 'bare' };
+  }
+  return { kind: 'factory' };
+};
 
 /**
  * The statically known value of a key EXPRESSION (an element-access argument,
@@ -412,22 +761,84 @@ export const makeStampProver = (ctx: ProveContext) => {
     return refuse(node, `"${textOf(node)}" cannot be proven to be plain data`);
   };
 
-  /** A key inside a factory call: a literal, or a primitive-typed local binding/parameter. */
-  const proveKey = (expr: Expression, depth: number): ProveVerdict => {
+  /**
+   * A const identifier bound to a codec-encoder call (`keys.items.row('BTC', 42)`):
+   * the encoder validated arity and segment types, so the encoded key is valid
+   * by construction. Returns undefined when the binding is not a codec call, the
+   * verdict otherwise (a refusal names the bad segment).
+   */
+  const codecConstVerdict = (id: import('typescript').Identifier, depth: number): ProveVerdict | undefined => {
+    if (depth > MAX_DEPTH) return undefined;
+    const symbol = canonical(checker.getSymbolAtLocation(id));
+    for (const decl of symbol?.declarations ?? []) {
+      if (ts.isVariableDeclaration(decl) && decl.initializer && (decl.parent.flags & ts.NodeFlags.Const) !== 0) {
+        const init = unwrapped(decl.initializer);
+        if (ts.isCallExpression(init) && !init.questionDotToken) {
+          const rule = keyRuleForCallee(init.expression);
+          if (rule.kind === 'codec') return proveKeyArgs(init.arguments, depth + 1, rule);
+        }
+        if (ts.isIdentifier(init)) return codecConstVerdict(init, depth + 1);
+      }
+    }
+    return undefined;
+  };
+
+  /** A key inside a factory call: a validated literal, or a proven local binding/parameter. */
+  const proveKey = (expr: Expression, depth: number, rule: KeyRule, segment?: string): ProveVerdict => {
     if (depth > MAX_DEPTH) return refuse(expr, 'the expression is nested too deeply to prove');
     const node = unwrapped(expr);
-    if (isLiteral(ts, node)) return { ok: true };
+    if (isLiteral(ts, node)) {
+      const value = ts.isStringLiteralLike(node) ? node.text : ts.isNumericLiteral(node) ? Number(node.text) : undefined;
+      if (value !== undefined) {
+        const reason = validateLiteralKey(rule, value, segment);
+        if (reason) return refuse(node, `statically invalid key: ${reason} - the E2E lane would throw while production strips the stamp`);
+      }
+      return { ok: true };
+    }
     if (ts.isIdentifier(node)) {
       const binding = localBindingOf(ctx, node);
       if (!binding) {
         return refuse(node, `"${textOf(node)}" does not resolve to a local binding or parameter; pass a literal or a local value`);
       }
       const type = checker.getTypeAtLocation(node);
-      if (isPrimitiveKeyType(ts, type)) return { ok: true };
-      return refuse(
-        node,
-        `"${textOf(node)}" has type "${checker.typeToString(type)}", which is not a supported primitive key type (string | number | boolean); validate the key explicitly before the stamp`,
-      );
+      if (!isPrimitiveKeyType(ts, type)) {
+        return refuse(
+          node,
+          `"${textOf(node)}" has type "${checker.typeToString(type)}", which is not a supported primitive key type (string | number | boolean); validate the key explicitly before the stamp`,
+        );
+      }
+      const initReason = keyInitRefusal(ts, expr, binding as Node);
+      if (initReason) return refuse(node, initReason);
+      // A const bound to a literal is statically known: validate the literal
+      // directly instead of asking for a runtime guard.
+      const literal = constLiteralOf(ctx, node, 0);
+      if (literal !== undefined) {
+        const reason = validateLiteralKey(rule, literal, segment);
+        if (reason) return refuse(node, `statically invalid key: ${reason} - the E2E lane would throw while production strips the stamp`);
+        return { ok: true };
+      }
+      if (rule.kind === 'codec' && segment !== undefined) {
+        const want = segment === 'string' ? 'string' : 'number';
+        if (!typeIsExactly(ts, type, want)) {
+          return refuse(
+            node,
+            `"${textOf(node)}" has type "${checker.typeToString(type)}", but this codec segment requires exactly ${want} - the E2E lane would throw on a mismatched value while production strips the stamp`,
+          );
+        }
+      }
+      // A const bound to a proven codec-encoder call is valid by construction;
+      // a codec call with bad arity/segment types is refused with its own reason.
+      if (rule.kind === 'factory') {
+        const codec = codecConstVerdict(node, 0);
+        if (codec) return codec;
+      }
+      if (rule.kind === 'factory' && typeIncludesString(ts, type) && !findKeyGuard(ts, expr, guardNamesOf(ctx, node, 0))) {
+        return refuse(
+          node,
+          `"${textOf(node)}" is a dynamic key whose validity the factory checks at runtime in the E2E lane only; the strict build removes the stamp and with it that check - validate explicitly before the stamp (e.g. if (!${node.text}.trim()) throw new Error(...)) so the check runs in both modes`,
+        );
+      }
+      return { ok: true };
     }
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
       return refuse(
@@ -450,13 +861,43 @@ export const makeStampProver = (ctx: ProveContext) => {
     return refuse(node, `"${textOf(node)}" cannot be proven free of side effects; compute it into a const before the element`);
   };
 
-  const proveKeyArgs = (args: readonly Node[], depth: number): ProveVerdict => {
+  const proveKeyArgs = (args: readonly Node[], depth: number, rule: KeyRule): ProveVerdict => {
     for (const arg of args) {
       if (ts.isSpreadElement(arg)) return refuse(arg, 'a spread argument cannot be proven; pass the key parts explicitly');
-      const verdict = proveKey(arg as Expression, depth + 1);
+    }
+    if (rule.kind === 'codec' && args.length !== rule.types.length) {
+      return refuse(
+        args[0] ?? args[args.length - 1],
+        `key arity ${args.length} does not match the codec arity ${rule.types.length} - the E2E lane would throw while production strips the stamp`,
+      );
+    }
+    for (let i = 0; i < args.length; i++) {
+      const verdict = proveKey(args[i] as Expression, depth + 1, rule, rule.kind === 'codec' ? rule.types[i] : undefined);
       if (!verdict.ok) return verdict;
     }
     return { ok: true };
+  };
+
+  /** The key rule of a factory callee: `keys.*` carries the codec, `ids.*` and plain factories the non-empty rule. */
+  const keyRuleForCallee = (callee: Expression): KeyRule => {
+    const node = unwrapped(callee);
+    const path = staticChainPath(ts, node);
+    if (path && ctx.isGeneratedRegistryRoot(node) && path[0] === 'keys') {
+      const types = codecTypesOf(ts, checker, node);
+      if (types) return { kind: 'codec', types };
+    }
+    if (ts.isIdentifier(node)) {
+      const symbol = canonical(checker.getSymbolAtLocation(node));
+      for (const decl of symbol?.declarations ?? []) {
+        if (ts.isVariableDeclaration(decl) && decl.initializer) {
+          const init = unwrapped(decl.initializer);
+          if (ts.isCallExpression(init) && !init.questionDotToken && resolveHelper(init.expression) === 'defineTestId') {
+            return ruleFromDefineTestIdOptions(ts, init);
+          }
+        }
+      }
+    }
+    return { kind: 'factory' };
   };
 
   /** A factory call: the callee is a proven factory, every argument is a key. */
@@ -471,7 +912,7 @@ export const makeStampProver = (ctx: ProveContext) => {
           const verdict = provePlain(arg, depth + 1);
           if (!verdict.ok) return verdict;
         }
-        return proveKeyArgs(call.arguments, depth);
+        return proveKeyArgs(call.arguments, depth, keyRuleForCallee(callee));
       }
       return refuse(call, `"${textOf(call)}" calls code that cannot be proven free of side effects; compute it into a const before the element`);
     }
@@ -494,7 +935,7 @@ export const makeStampProver = (ctx: ProveContext) => {
         if (ts.isVariableDeclaration(decl) && decl.initializer) {
           const init = unwrapped(decl.initializer);
           if (ts.isCallExpression(init) && resolveHelper(init.expression) === 'defineTestId') {
-            return proveKeyArgs(call.arguments, depth);
+            return proveKeyArgs(call.arguments, depth, ruleFromDefineTestIdOptions(ts, init));
           }
         }
       }
@@ -505,8 +946,15 @@ export const makeStampProver = (ctx: ProveContext) => {
     }
     // A registry member: ids.app.retry(key), keys.items.row('BTC', 42)
     if (isMemberChain(ts, callee)) {
+      const path = staticChainPath(ts, callee);
+      if (!path) {
+        return refuse(
+          callee,
+          `"${textOf(callee)}" has a segment computed at runtime; a strict build only reads a fully static registry path (ids.app.root) - resolve the member into a const before the stamp`,
+        );
+      }
       if (ctx.isGeneratedRegistryRoot(callee) || ctx.chainRootsAtHandwrittenRegistry(callee)) {
-        return proveKeyArgs(call.arguments, depth);
+        return proveKeyArgs(call.arguments, depth, keyRuleForCallee(callee));
       }
       return refuse(
         call,
@@ -548,6 +996,13 @@ export const makeStampProver = (ctx: ProveContext) => {
       return refuse(node, `"${textOf(node)}" is not a proven test ID (a defineTestId declaration, a registry leaf or a factory call)`);
     }
     if (isMemberChain(ts, node)) {
+      const path = staticChainPath(ts, node);
+      if (!path) {
+        return refuse(
+          node,
+          `"${textOf(node)}" has a segment computed at runtime (a call or a non-literal index may run code or select an unknown leaf); a strict build only reads a fully static registry path - resolve the member into a const before the stamp`,
+        );
+      }
       if (ctx.isGeneratedRegistryRoot(node) || ctx.chainRootsAtHandwrittenRegistry(node)) return { ok: true };
       return refuse(
         node,

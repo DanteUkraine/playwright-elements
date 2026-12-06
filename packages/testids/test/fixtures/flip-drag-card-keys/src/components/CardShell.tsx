@@ -24,6 +24,7 @@ export function CardShell({
   // The key is computed into a const before the element, so the read runs in
   // both modes; only the stamp is removed in production.
   const key = card.id;
+  if (!key.trim()) throw new Error('card id must be a non-empty string');
   return (
     <li
       className="card"

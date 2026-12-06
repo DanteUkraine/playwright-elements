@@ -2,10 +2,22 @@
   "title": "a key whose validity is not statically proven is validated explicitly before the stamp, so both lanes behave the same",
   "status": "fixed",
   "expect": {
-    "prod": { "build": "ok" },
-    "e2e": { "build": "ok" },
-    "text": { "h1": "Ready" },
-    "attributes": { "h1": "app-retry-fallback" },
-    "forbiddenInProd": ["app-retry", "testIdProps", "defineTestId"]
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    },
+    "forbiddenInProd": [
+      "app-retry",
+      "testIdProps",
+      "defineTestId"
+    ]
   }
 }

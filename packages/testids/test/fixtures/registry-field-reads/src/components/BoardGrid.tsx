@@ -10,6 +10,7 @@ export function BoardGrid({ entries }: { entries: Entry[] }) {
         // The key is computed into a const before the element, so the read runs
         // in both modes; only the stamp is removed in production.
         const key = entry.id;
+        if (!key.trim()) throw new Error('key must be a non-empty string');
         return (
           <li key={entry.id}>
             <h2 {...testIdProps(ids.card.shell(key))}>{entry.title}</h2>

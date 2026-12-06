@@ -7,11 +7,14 @@ const retryId = defineTestId('app.retry', { type: 'factory' });
  * type-checks, but `string` admits the empty string, and the factory rejects an
  * empty key at runtime - only in the E2E lane, where the stamp stays. The
  * strict build removes the stamp (and with it the factory's check) in
- * production, so the app validates the key explicitly before the stamp and
- * both lanes behave the same.
+ * production, so the app validates the key explicitly before the stamp in a
+ * form the strict build recognizes; the guard is app code and runs in BOTH
+ * lanes, so an invalid key throws in production too instead of silently
+ * rendering.
  */
 export default function App() {
   const raw: string = document.documentElement.dataset.key ?? '';
-  const key = raw.trim() === '' ? 'fallback' : raw;
+  if (!raw.trim()) throw new Error('key must be a non-empty string');
+  const key = raw;
   return <h1 {...testIdProps(retryId(key))}>Ready</h1>;
 }

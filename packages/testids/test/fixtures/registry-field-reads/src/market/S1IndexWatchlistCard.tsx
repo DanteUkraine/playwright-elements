@@ -8,6 +8,7 @@ export function S1IndexWatchlistCard({ rows }: { rows: Row[] }) {
     <ul id="rows">
       {rows.map((row) => {
         const key = row.symbol;
+        if (!key.trim()) throw new Error('key must be a non-empty string');
         return (
           <li key={row.symbol} {...testIdProps(ids.marketWatchlist.row(key))}>
             {row.price}

@@ -1,0 +1,21 @@
+{
+  "title": "a dynamic member of the generated registry (ids.app[pick()]) is refused with SIDE_EFFECT because pick() runs only when the stamp stays",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Changed"
+    },
+    "attributes": {
+      "h1": "app-root"
+    }
+  }
+}
