@@ -17,8 +17,9 @@ import { Failure, printDiagnostics, type Diagnostic } from './diagnostics';
 import { discover } from './discover';
 import { emit } from './emit';
 import { migrate } from './migrate';
-import { render } from './render';
+import { render, renderStamps } from './render';
 import { resolveProject, resolveProjectRoot } from './scan';
+import { analyzeStamps, validateStamps, type StampRecord } from './stamps';
 import { loadTypescript } from './tsload';
 import { byPath, validate } from './validate';
 
@@ -30,6 +31,8 @@ export interface RunOptions {
   attribute?: string;
   selectors: boolean;
   from?: string;
+  /** Macro mode: the reserved testIdProps JSX stamp is the single declaration source. */
+  macro: boolean;
 }
 
 const ATTRIBUTE = /^data-[a-z][a-z0-9_-]*$/;
@@ -76,6 +79,8 @@ export async function run(options: RunOptions): Promise<void> {
     const seenSyntax = new Set<string>();
     const entries: import('./model').Entry[] = [];
     const scopes: import('./model').Scope[] = [];
+    const stamps: StampRecord[] = [];
+    const stampDiagnostics: Diagnostic[] = [];
     const analysisDiagnostics: Diagnostic[] = [];
     const seenDeclarations = new Set<string>();
     for (const sub of project.projects) {
@@ -99,6 +104,17 @@ export async function run(options: RunOptions): Promise<void> {
       entries.push(...analysis.entries);
       scopes.push(...analysis.scopes);
       analysisDiagnostics.push(...analysis.diagnostics);
+      if (options.macro) {
+        const checker = program.getTypeChecker();
+        for (const file of sub.files) {
+          if (!/\.[jt]sx$/.test(file)) continue;
+          const sourceFile = program.getSourceFile(file);
+          if (!sourceFile) continue;
+          const stampResult = analyzeStamps(ts, sourceFile, checker, file, attribute);
+          stamps.push(...stampResult.stamps);
+          stampDiagnostics.push(...stampResult.diagnostics);
+        }
+      }
     }
     if (syntaxDiagnostics.length) {
       throw new Failure(syntaxDiagnostics, 2);
@@ -124,6 +140,29 @@ export async function run(options: RunOptions): Promise<void> {
         }
       }
       process.stdout.write(JSON.stringify({ entries: records.sort((a, b) => (a.location < b.location ? -1 : a.location > b.location ? 1 : 0)) }, null, 2) + '\n');
+      return;
+    }
+    if (options.macro) {
+      if (entries.length || scopes.length) {
+        const first = entries[0] ?? scopes[0];
+        throw new Failure(
+          [{
+            code: 'LEGACY_DECLARATION',
+            location: first.location,
+            message:
+              'macro mode treats the testIdProps JSX stamp as the single source of test ID declaration, but defineTestId/defineTestIdScope declarations were also found in the scanned sources; migrate them to JSX stamps first (generate-registry migrate converts a legacy handwritten registry)',
+          }],
+          2,
+        );
+      }
+      const macroDiagnostics = [...uniqueDiagnostics, ...stampDiagnostics, ...validateStamps(stamps)];
+      if (macroDiagnostics.length) throw new Failure(macroDiagnostics, 2);
+      const contents = renderStamps(stamps, { attribute, selectors: options.selectors });
+      const inputs = new Set<string>([
+        ...project.files.map((f) => `${statSync(f).dev}:${statSync(f).ino}`),
+        ...project.projects.flatMap((sub) => (sub.tsconfig ? [`${statSync(sub.tsconfig).dev}:${statSync(sub.tsconfig).ino}`] : [])),
+      ]);
+      emit(project.root, out, inputs, contents, options.command === 'check');
       return;
     }
     const sortedEntries = [...entries].sort(byPath);

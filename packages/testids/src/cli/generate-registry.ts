@@ -36,6 +36,10 @@ Commands:
   (no command)           Runs "generate".
   generate               Scan declarations and write the registry module.
   check                  Read-only CI gate: exit 1 when missing or out of date.
+
+Macro mode (--macro): the reserved testIdProps JSX stamp in TSX is the single
+source of test ID declaration; the registry is generated from the stamps as
+ids / selectors (see packages/testids/README.md).
   migrate --from <file>  Convert a legacy handwritten ids registry (stdout: JSON).
   discover               JSX inventory: registered|candidate|missing|unresolved (stdout: JSON).
 
@@ -43,6 +47,8 @@ Options:
   --project <tsconfig>   TS project to scan (default: nearest tsconfig.json, else src/ scan).
   --out <file>           Output module (default: src/testIds/registry.generated.ts).
   --attribute <name>     Test ID attribute (default: data-testid).
+  --macro                Scan testIdProps JSX stamps in TSX (macro mode) instead of
+                         defineTestId declarations; the stamp is the only source.
   --no-selectors         Do not emit the selectors projection.
   --from <file>          Source registry for migrate.
   --format <text|json>   Diagnostic format (default: text).
@@ -66,6 +72,7 @@ interface CliOptions {
   attribute?: string;
   selectors: boolean;
   from?: string;
+  macro: boolean;
 }
 
 function parseCli(argv: string[]): CliOptions {
@@ -107,6 +114,7 @@ function parseCli(argv: string[]): CliOptions {
         attribute: { type: 'string' },
         selectors: { type: 'boolean', default: true },
         from: { type: 'string' },
+        macro: { type: 'boolean', default: false },
         format: { type: 'string' },
         version: { type: 'boolean', short: 'v' },
         help: { type: 'boolean', short: 'h' },
@@ -142,6 +150,7 @@ function parseCli(argv: string[]): CliOptions {
     attribute: values.attribute,
     selectors: values.selectors !== false && !noSelectors,
     from: values.from,
+    macro: values.macro === true,
   };
 }
 

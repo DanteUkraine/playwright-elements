@@ -11,6 +11,7 @@
 import { assertNoPrefixCollisions, bareFactory, factory, sid } from '../builder';
 import {
   GENERATOR_HEADER,
+  MACRO_GENERATOR_HEADER,
   KEY_ENCODER_SOURCE,
   compare,
   kindOf,
@@ -20,6 +21,7 @@ import {
   type RenderOptions,
   type Scope,
 } from './model';
+import type { StampRecord } from './stamps';
 
 type Tree<T> = Map<string, Tree<T> | T>;
 type Mode = 'exact' | 'family';
@@ -147,4 +149,56 @@ export function render(
   }
   chunks.push('', `export const ids = {\n${treeSource(treeFrom(idCode), (value) => value)}\n} as const`, '', 'assertNoPrefixCollisions(ids)');
   return chunks.join('\n') + (projections.length ? '\n\n' + projections.join('\n\n') : '') + '\n';
+}
+
+/**
+ * Macro-mode renderer: the JSX stamps are the single source of declaration, and
+ * the generated module exposes them as `ids` / `selectors`:
+ *
+ *   ids.watchlist.root              // TestId<'watchlist.root'>
+ *   ids.watchlist.row('AAPL')       // TestId<'watchlist.row'>, runtime-checked key
+ *   selectors.watchlist.root        // '[data-testid="pe1.watchlist.root"]'
+ *   selectors.watchlist.row.exact('AAPL')
+ *   selectors.watchlist.row.family()
+ *
+ * Values and selectors come from the shared `@playwright-elements/testids/stamp`
+ * codec, so the registry, the E2E transform and the browser agree byte for byte.
+ * Deterministic: stamps sorted by path (code-unit order), tree segments sorted,
+ * LF, trailing newline.
+ */
+export function renderStamps(stamps: readonly StampRecord[], options: RenderOptions): string {
+  const sorted = [...stamps].sort((a, b) => compare(a.path, b.path));
+  const idLeaves = sorted.map((stamp): [readonly string[], string] => {
+    const path = stamp.path;
+    const segments = path.split('.');
+    return [
+      segments,
+      stamp.dynamic
+        ? `(key: string): TestId<${quoted(path)}> => stampId(${quoted(path)}, key)`
+        : `stampId(${quoted(path)})`,
+    ];
+  });
+  const selectorLeaves = sorted.map((stamp): [readonly string[], string] => {
+    const path = stamp.path;
+    const segments = path.split('.');
+    return [
+      segments,
+      stamp.dynamic
+        ? `{ exact: (key: string): string => stampExactSelector(${quoted(path)}, key), family: (): string => stampFamilySelector(${quoted(path)}) }`
+        : `stampSelector(${quoted(path)})`,
+    ];
+  });
+  const header = MACRO_GENERATOR_HEADER;
+  return [
+    header,
+    `import { stampExactSelector, stampFamilySelector, stampId, stampSelector } from '@playwright-elements/testids/stamp';`,
+    `import type { TestId } from '@playwright-elements/testids/builder';`,
+    '',
+    `export const testIdAttribute = ${quoted(options.attribute)};`,
+    '',
+    `export const ids = {\n${treeSource(treeFrom(idLeaves), (value) => value)}\n} as const`,
+    '',
+    `export const selectors = {\n${treeSource(treeFrom(selectorLeaves), (value) => value)}\n} as const`,
+    '',
+  ].join('\n');
 }

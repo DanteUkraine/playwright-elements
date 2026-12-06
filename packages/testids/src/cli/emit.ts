@@ -28,10 +28,13 @@ import {
 import { dirname, isAbsolute, relative, sep } from 'node:path';
 import process from 'node:process';
 import { fail, Failure } from './diagnostics';
-import { GENERATOR_HEADER } from './model';
+import { GENERATOR_HEADER, MACRO_GENERATOR_HEADER } from './model';
 
 const owned = (text: string): boolean =>
-  text.startsWith(GENERATOR_HEADER + '\n') || text.startsWith(GENERATOR_HEADER + '\r\n');
+  text.startsWith(GENERATOR_HEADER + '\n') ||
+  text.startsWith(GENERATOR_HEADER + '\r\n') ||
+  text.startsWith(MACRO_GENERATOR_HEADER + '\n') ||
+  text.startsWith(MACRO_GENERATOR_HEADER + '\r\n');
 
 const fileIdentity = (info: Stats): string => `${info.dev}:${info.ino}`;
 
