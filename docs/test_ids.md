@@ -17,7 +17,7 @@ This keeps three concerns separate and explicit:
 | Concern | Responsibility | Tools (from `playwright-elements`) |
 | --- | --- | --- |
 | **Build** an ID value | Produce a stable, collision-resistant string | `sid`, `factory`, `bareFactory`, `ns`, `unsafeId` |
-| **Emit** an attribute | Stamp `data-testid` onto the DOM (or not) | `testIdProps`, `testIdValue`, `createStrippableAttribute` |
+| **Emit** an attribute | Stamp `data-testid` onto the DOM (or not) | `testIdProps`, `testIdValue`, `createStrippableAttribute`, `omitTestIdAttribute` |
 | **Read** an attribute | Build a selector / WebElement that matches the ID | `$byTestId`, `$byTestIdPrefix`, `$byTestIdContaining`, `$byTestIdEndingWith` |
 
 The read side never strips: the ID *value* is identical in every build mode, so
@@ -257,11 +257,14 @@ const locationId = defineTestId('weather.locationName');
   such as `?raw` / `?url` / `?inline` / `?worker` of a module carrying
   test-metadata markers, whose source ships verbatim (also when the same file
   is imported normally alongside). Markers are STRUCTURAL, not name-based: a
-  package-helper import used beyond its binding (an alias
-  `defineTestId as declare` counts), a generated-registry import, a JSX
-  attribute with the policed name, or a string literal equal to the attribute /
-  containing an HTML tag that carries it; a local function merely NAMED like a
-  helper is not a marker. A `?raw` import of a safe module (no markers) keeps
+  package-helper NAME used beyond its binding (an alias
+  `defineTestId as declare` counts, and so do SUPPORTED re-export chains -
+  `export { defineTestId as make } from` the package in a barrel, then
+  `import { make } from './barrel'` - and the root package subpaths
+  `playwright-elements/testids` / `playwright-elements`), a generated-registry
+  import, a JSX attribute with the policed name, or a string literal equal to
+  the attribute / containing an HTML tag that carries it; a local function
+  merely NAMED like a helper is not a marker. A `?raw` import of a safe module (no markers) keeps
   Vite's semantics and passes, and a plain cache-busting query (`?v=1`) is an
   ordinary import.
 - **The narrow stamp contract.** A stamp is `{...testIdProps(id)}` (plus an
@@ -300,22 +303,29 @@ const locationId = defineTestId('weather.locationName');
   checks emptiness whitespace-aware (`!key.trim()`, `key.trim() === ''`,
   `key.trim().length === 0`) and whose branch throws or returns. The guard
   must be UNCONDITIONAL (only blocks between the `if` and the stamp's
-  container - a guard inside a branch that may not run does not count) and the
-  checked binding must be IMMUTABLE (`const` or a parameter; a `let`
-  reassigned after the guard does not count). The guard is app code and runs
-  in BOTH lanes, so an invalid key throws in production too. A `keyCodec`
-  `number` segment must be provably finite (`NaN`/`Infinity` are invalid): a
-  literal is checked, a dynamic value needs a recognizable `Number.isFinite(x)`
-  guard in the same unconditional position. The public factories keep their
+  container - a guard inside a branch that may not run does not count), must
+  test the SAME SYMBOL the stamp reads (a shadowed binding or a different
+  `let` alias proves nothing - guards match by symbol, const-to-const chains
+  only), and the checked binding must be IMMUTABLE (`const`, or a parameter
+  that is never assigned; a reassigned parameter or `let` ships an unguarded
+  value). The guard is app code and runs in BOTH lanes, so an invalid key
+  throws in production too. A `keyCodec` `number` segment must be provably
+  finite (`NaN`/`Infinity` are invalid): a literal is checked, a dynamic value
+  needs a NEGATED `Number.isFinite(x)` guard (`if (!Number.isFinite(x)) throw …`,
+  or `Number.isFinite(x) === false`) in the same unconditional position on the
+  same immutable symbol - a positive
+  guard has the wrong polarity and lets NaN through. The public factories keep their
   runtime behavior. Composite `keyCodec` keys keep their wire format; compute
   them outside the JSX. A stamp-only registry
   import leaves the graph entirely, so the codec travels only inside stamps.
   A `defineTestId` / `defineTestIdScope` declaration is validated with the CLI
   grammar before removal: an option that runs code at module evaluation
   (`defineTestId('app.root', { note: note() })`) fails with `SIDE_EFFECT` and the
-  declaration is KEPT, so its side effect runs in both modes; the option VALUES
-  are validated too (non-empty path/value/prefix, no trailing separator in
-  `prefix`, `type` one of `static`/`factory`/`bare`, `keyCodec` only with a
+  declaration is KEPT, so its side effect runs in both modes; the options are
+  NORMALIZED first (computed keys with a static name, spreads of const-bound
+  objects, any option order - `type` is read before `keyCodec` is checked), then
+  the VALUES are validated (non-empty path/value/prefix, no trailing separator
+  in `prefix`, `type` one of `static`/`factory`/`bare`, `keyCodec` only with a
   factory, scope fields non-empty) - a statically invalid value such as
   `defineTestId('app.root', { value: '' })` also fails with `SIDE_EFFECT` and is
   KEPT (the CLI `generate` exits 2; the strict build refuses independently).
@@ -331,18 +341,21 @@ const locationId = defineTestId('weather.locationName');
   element** (a lowercase JSX tag) the boundary is explicit - an opaque spread
   there can carry the policed attribute under a runtime-computed key that no
   artifact scan can see: only a statically readable object literal (checked key
-  by key, nested spreads included - an opaque nested spread inside the literal,
-  `{...{ title: 'safe', ...attrs }}`, is `UNSAFE_SPREAD` too) or a rest binding
-  from a destructuring that BINDS THE RESERVED ATTRIBUTE OUT
-  (`const { 'data-testid': _testId, ...rest } = props; <button {...rest}>`; with
-  a custom `attribute` the bound key is the DOM property name) is allowed - a
-  rest that does not bind it out still carries it and fails; its own later
-  writes are still checked. Anything else on a DOM element fails with
-  `UNSAFE_SPREAD` and `file:line:col`. For deliberate forwarding through a component, project the
-  props you need or pass a helper verified separately (spread order, getters,
-  `ref`, handlers, ARIA). Do not rely on mutation-through-rest tricks: they are
-  not analysed anymore and predictably fail as `RAW_ATTRIBUTE` or
-  `UNSAFE_SPREAD`.
+  by key, nested spreads follow the SAME rule - an opaque or rest spread nested
+  inside the literal, `{...{ title: 'safe', ...attrs }}`, fails too, and a key
+  written into a rest object after its declaration fails as well) or a call to
+  the verified helper `omitTestIdAttribute(props)` is allowed there. A rest
+  binding is refused outright on a DOM element: binding one exact-case key out
+  (`const { 'data-testid': _t, ...rest } = props`) does NOT exclude other case
+  variants - the HTML parser lowercases attribute names, so `DATA-TESTID`
+  renders as `data-testid`. The helper strips the reserved key
+  case-insensitively at runtime in production and passes props through
+  unchanged in the E2E lane, so `{...omitTestIdAttribute(rest)}` is the
+  supported forwarding form; prop order, getters, `ref`, handlers and ARIA are
+  preserved. Anything else on a DOM element fails with `UNSAFE_SPREAD` and
+  `file:line:col`. For deliberate forwarding through a component, project the
+  props you need. Do not rely on mutation-through-rest tricks: they are not
+  analysed anymore and predictably fail as `RAW_ATTRIBUTE` or `UNSAFE_SPREAD`.
 - **Registries and module evaluation.** A hand-written registry is recognised
   by positive evidence: an object/array literal of statically named plain data
   or package-builder calls with at least one builder leaf; a module-level
@@ -473,7 +486,9 @@ const locationId = defineTestId('weather.locationName');
   is bundled by Vite as a module of the page, so its static imports join the
   graph too. An inline module that writes a literal HTML tag
   carrying the attribute (`document.body.innerHTML += '<p data-testid="…">'`)
-  is refused with `RETAINED_ATTRIBUTE` at `index.html:line:col` - the same scan
+  is refused with `RETAINED_ATTRIBUTE` at `index.html:line:col`; a static
+  `__html` string in React `dangerouslySetInnerHTML` carrying the attribute is
+  refused the same way (render the inner markup as JSX instead). The same scan
   reads every string literal of an emitted chunk, but only at HTML sinks
   (`innerHTML`/`outerHTML`, `insertAdjacentHTML`, `document.write`), including a
   literal reached through a local `const` binding in the same module

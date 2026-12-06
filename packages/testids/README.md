@@ -71,7 +71,7 @@ Three concerns are kept separate and explicit:
 | Concern | Responsibility | Tools |
 | --- | --- | --- |
 | **Build** an ID value | Produce a stable, collision-resistant string | `sid`, `factory`, `bareFactory`, `ns`, `unsafeId` |
-| **Emit** an attribute | Stamp `data-testid` onto the DOM (or not) | `testIdProps`, `testIdValue`, `createStrippableAttribute` |
+| **Emit** an attribute | Stamp `data-testid` onto the DOM (or not) | `testIdProps`, `testIdValue`, `createStrippableAttribute`, `omitTestIdAttribute` |
 | **Read** an attribute | Build a CSS selector that matches the ID | `testIdSelector`, `testIdPrefixSelector`, ... |
 
 The read side never strips: the ID *value* is identical in every build mode, so
@@ -400,13 +400,18 @@ parameter), and a `string`-typed key - a `string` still admits `''` and
 whitespace - needs a **recognizable guard**: an `if` before the stamp whose test
 checks emptiness whitespace-aware (`!key.trim()`, `key.trim() === ''`,
 `key.trim().length === 0`) and whose branch throws or returns. The guard must
-be UNCONDITIONAL (only blocks between the `if` and the stamp's container) and
-the checked binding must be IMMUTABLE (`const` or a parameter; a `let`
-reassigned after the guard does not count). The guard is app code: it survives
-and runs in BOTH modes, so an invalid key throws in production too instead of
-rendering. A `keyCodec` `number` segment must be provably finite
-(`NaN`/`Infinity` are invalid): a literal is checked, a dynamic value needs a
-recognizable `Number.isFinite(x)` guard in the same unconditional position. The public factories keep their current
+be UNCONDITIONAL (only blocks between the `if` and the stamp's container),
+test the SAME SYMBOL the stamp reads (a shadowed binding or a different `let`
+alias proves nothing - guards match by symbol, const-to-const chains only),
+and the checked binding must be IMMUTABLE (`const`, or a parameter that is
+never assigned; a reassigned parameter or `let` ships an unguarded value). The
+guard is app code: it survives and runs in BOTH modes, so an invalid key throws
+in production too instead of rendering. A `keyCodec` `number` segment must be
+provably finite (`NaN`/`Infinity` are invalid): a literal is checked, a dynamic
+value needs a NEGATED `Number.isFinite(x)` guard (`if (!Number.isFinite(x))
+throw …`, or `Number.isFinite(x) === false`) in the same unconditional
+position - a positive guard has the wrong
+polarity and lets NaN through. The public factories keep their current
 runtime behavior and the wire format of valid IDs is unchanged. For composite
 keys (`keyCodec`) compute the key outside the JSX
 (`const key = \`${symbol}-\${point.openTime}\``) and pass the binding; a
@@ -416,9 +421,11 @@ only inside stamps.
 A `defineTestId` / `defineTestIdScope` declaration is validated with the CLI
 grammar before it is removed: an option that runs code at module evaluation
 (`defineTestId('app.root', { note: note() })`) is refused with `SIDE_EFFECT` and
-the declaration is KEPT, so its side effect runs in both modes; the option
-VALUES are validated too (non-empty path/value/prefix, no trailing separator in
-`prefix`, `type` one of `static`/`factory`/`bare`, `keyCodec` only with a
+the declaration is KEPT, so its side effect runs in both modes; the options
+are NORMALIZED first (computed keys with a static name, spreads of const-bound
+objects, any option order - `type` is read before `keyCodec` is checked), then
+the VALUES are validated (non-empty path/value/prefix, no trailing separator
+in `prefix`, `type` one of `static`/`factory`/`bare`, `keyCodec` only with a
 factory, scope fields non-empty) - a statically invalid value such as
 `defineTestId('app.root', { value: '' })` is refused the same way (the CLI
 `generate` exits 2; the strict build refuses independently).
@@ -438,18 +445,21 @@ attribute name instead (`RETAINED_ATTRIBUTE`). On a **DOM element** (a
 lowercase JSX tag) the boundary is explicit, because an opaque spread there can
 carry the policed attribute under a runtime-computed key that no artifact scan
 can see: only a statically readable object literal (checked key by key, nested
-spreads included - an opaque nested spread inside the literal,
-`{...{ title: 'safe', ...attrs }}`, is refused too) or a rest binding from a
-destructuring that BINDS THE RESERVED ATTRIBUTE OUT
-(`const { 'data-testid': _testId, ...rest } = props; <button {...rest}>`; with a
-custom `attribute` the bound key is the DOM property name) is allowed - a rest
-that does not bind it out still carries it and is refused; its own later writes
-are still checked. Anything else on a DOM element is refused with
-`UNSAFE_SPREAD` and coordinates.
-Forward through a component instead, and verify your helper separately (spread
-order, getters, `ref`, handlers, ARIA). Do not rely on mutation-through-rest
-tricks: they are not analysed and predictably fail as `RAW_ATTRIBUTE` or
-`UNSAFE_SPREAD`.
+spreads follow the SAME rule - an opaque or rest spread nested inside the
+literal, `{...{ title: 'safe', ...attrs }}`, is refused too, and a key written
+into a rest object after its declaration is refused as well) or a call to the
+verified helper `omitTestIdAttribute(props)` is allowed there. A rest binding
+is refused outright on a DOM element: binding one exact-case key out
+(`const { 'data-testid': _t, ...rest } = props`) does NOT exclude other case
+variants, because the HTML parser lowercases attribute names, so `DATA-TESTID`
+renders as `data-testid`. The helper removes the reserved key
+case-insensitively at runtime in production and passes the props through
+unchanged in the E2E lane, so `{...omitTestIdAttribute(rest)}` is the supported
+forwarding form; prop order, getters, `ref`, handlers and ARIA are preserved.
+Anything else on a DOM element is refused with `UNSAFE_SPREAD` and
+coordinates. Forward through a component otherwise. Do not rely on
+mutation-through-rest tricks: they are not analysed and predictably fail as
+`RAW_ATTRIBUTE` or `UNSAFE_SPREAD`.
 
 ### What fails the build
 
@@ -474,18 +484,21 @@ All diagnostics carry `file:line:col`:
 - `DANGLING_REFERENCE` - a removed name still read in the rewritten module
   (post-transform net);
 - `RETAINED_ATTRIBUTE` - the attribute name reaches an emitted chunk, the HTML
-  entry, a `public/` HTML/SVG file, or an inline module script that writes HTML;
+  entry, a `public/` HTML/SVG file, an inline module script that writes HTML,
+  or a static `__html` string in React `dangerouslySetInnerHTML`;
 - `RETAINED_TEST_ID` - a test ID value the analysis planned to remove still
   appears (as a quoted literal) in an emitted chunk;
 - `UNANALYZED_MODULE` - the bundle carries an application module the analysis
   could not read. A verbatim query import (`?raw`, `?url`, `?inline`, `?worker`)
   of a module carrying test-metadata markers fails - the raw copy would ship
   unstripped, even when the same file is also imported normally. Markers are
-  STRUCTURAL, not name-based: a package-helper import used beyond its binding
-  (an alias `defineTestId as declare` counts), a generated-registry import, a
-  JSX attribute with the policed name, or a string literal equal to the
-  attribute / containing an HTML tag that carries it; a local function merely
-  NAMED like a helper is not a marker. A `?raw` import of a SAFE module (no
+  STRUCTURAL, not name-based: a package-helper NAME used beyond its binding
+  (an alias `defineTestId as declare` counts, and so do SUPPORTED re-export
+  chains through local barrels and the root package subpaths
+  `playwright-elements/testids` / `playwright-elements`), a
+  generated-registry import, a JSX attribute with the policed name, or a string
+  literal equal to the attribute / containing an HTML tag that carries it; a
+  local function merely NAMED like a helper is not a marker. A `?raw` import of a SAFE module (no
   markers) keeps Vite's semantics and passes; a plain cache-busting query
   (`?v=1`) is an ordinary import.
 
@@ -899,6 +912,23 @@ the attribute entirely.
 <div [attr.data-testid]="testIdValue(sid('my-id'))"></div>
 <!-- Vue -->
 <div :data-testid="testIdValue(sid('my-id'))"></div>
+```
+
+#### `omitTestIdAttribute<P extends object>(props: P, attribute?: string, strip?: boolean): P`
+
+The verified forwarding helper for DOM elements. Returns `props` unchanged when
+test IDs are enabled (the E2E lane); when stripping is on (production) returns a
+shallow copy without the reserved attribute, compared **case-insensitively** -
+the HTML parser lowercases attribute names, so `DATA-TESTID` renders as
+`data-testid`. Prop order, getters, `ref`, handlers and ARIA props are
+preserved. The strict Vite adapter recognizes this call by symbol and allows
+its spread on a DOM element (it rewrites the call in production to force the
+strip); every other opaque or rest spread on a DOM element is `UNSAFE_SPREAD`.
+
+```tsx
+function Card({ title, ...rest }: Props) {
+  return <h1 title={title} {...omitTestIdAttribute(rest)}>Ready</h1>;
+}
 ```
 
 ### Strippable attributes

@@ -23,7 +23,7 @@ the install command and exits 2). Node >= 22 or Bun for the bin.
 | --- | --- | --- |
 | `@playwright-elements/testids` | everything below (re-export) | browser/node |
 | `@playwright-elements/testids/builder` | `sid`, `factory`, `bareFactory`, `ns`, `unsafeId`, `testIdProps`, `testIdValue`, `isIdFactory`, `assertNoPrefixCollisions`, `defineTestId`, `testIdPathToValue` + types | browser/node |
-| `@playwright-elements/testids/strippable` | `TEST_IDS_ENABLED`, `createStrippableAttribute`, `createTestIds`, `testIds`, `quote` | browser/node |
+| `@playwright-elements/testids/strippable` | `TEST_IDS_ENABLED`, `quote`, `createStrippableAttribute`, `testIds`, `createTestIds`, `omitTestIdAttribute` + types | browser/node |
 | `@playwright-elements/testids/selectors` | `testIdSelector`, `testIdPrefixSelector`, `testIdContainsSelector`, `testIdEndsWithSelector` (CSS strings) | browser/node |
 | `@playwright-elements/testids/registry` | `defineTestIdScope`, `isTestIdScope` + scope types | browser/node |
 | `@playwright-elements/testids/vite` | `testIdsPlugin` (strict production stripping) | **node only** (Vite config) |
@@ -109,6 +109,13 @@ Legacy builders (`sid`, `factory`, `bareFactory`, `ns`, `unsafeId`,
 - `testIdProps(id, attr?)` → `{ [attr]: id }`, or frozen `{}` when stripped —
   the attribute is absent from the DOM, not empty. `testIdValue(id)` → `id` or
   `undefined` (Angular/Vue binding).
+- `omitTestIdAttribute(props, attribute?, strip?)` → the verified forwarding
+  helper for DOM elements: `props` unchanged when test IDs are enabled (E2E
+  lane); a shallow copy without the reserved attribute, compared
+  CASE-INSENSITIVELY (HTML lowercases attribute names, so `DATA-TESTID` counts),
+  when stripping. Spread it on a DOM element (`{...omitTestIdAttribute(rest)}`);
+  the strict adapter recognizes the call by symbol and forces the strip in
+  production builds. Prop order, getters, `ref`, handlers, ARIA preserved.
 - `TEST_IDS_ENABLED` decision (build-time foldable, one module constant):
   `PE_TESTIDS=on` → emit even in production builds (E2E lane);
   `PE_TESTIDS=off` → strip in ANY mode (incl. dev);
@@ -291,23 +298,32 @@ export default defineConfig({
     whitespace-aware (`!key.trim()`, `key.trim() === ''`,
     `key.trim().length === 0`) and whose branch throws or returns. The guard
     must be UNCONDITIONAL (only blocks between the `if` and the stamp's
-    container — a guard inside a branch that may not run does not count) and
-    the checked binding must be IMMUTABLE (`const` or a parameter; a `let`
-    reassigned after the guard does not count). The guard is app code: it
-    survives and runs in BOTH modes, so an invalid key throws in production
-    too. A `keyCodec` `number` segment must be provably finite — `NaN` and
-    `Infinity` are invalid segments: a literal is checked, a dynamic value
-    needs a recognizable `Number.isFinite(x)` guard in the same unconditional
-    position. Composite `keyCodec` keys keep the wire format; compute them
+    container — a guard inside a branch that may not run does not count),
+    must test the SAME SYMBOL the stamp reads (a shadowed binding or a
+    different `let` alias proves nothing — guards match by symbol, through
+    const-to-const chains only), and the checked binding must be IMMUTABLE:
+    `const`, or a parameter that is never assigned in its function (a
+    reassigned parameter or `let` ships an unguarded value). The guard is app
+    code: it survives and runs in BOTH modes, so an invalid key throws in
+    production too. A `keyCodec` `number` segment must be provably finite —
+    `NaN` and `Infinity` are invalid segments: a literal is checked, a dynamic
+    value needs a NEGATED `Number.isFinite(x)` guard (`if (!Number.isFinite(x))
+    throw …`, or `=== false`) in the same unconditional position on the same
+    immutable symbol — a POSITIVE `Number.isFinite(x)` guard throws on finite
+    values and lets NaN through, so it is not a guard. Composite `keyCodec` keys keep the wire format; compute them
     outside the JSX. Public factories keep their runtime behavior.
   - A `defineTestId` / `defineTestIdScope` declaration is validated with the
     CLI grammar BEFORE it is removed: an option that runs code at module
     evaluation (`defineTestId('app.root', { note: note() })`) fails with
     `SIDE_EFFECT` and the declaration is KEPT, so its side effect runs in both
-    modes. The option VALUES are validated too (non-empty path/value/prefix,
-    no trailing separator in `prefix`, `type` one of `static`/`factory`/`bare`,
-    `keyCodec` only with a factory and a non-empty `string`/`number` tuple,
-    scope name/parent/target non-empty): a statically invalid value such as
+    modes. The options are NORMALIZED first, the way the CLI grammar sees them
+    (computed keys with a static name like `{ ['value']: '' }`, spreads of
+    const-bound objects like `{ ...options }`, any option order - `type` is
+    read before `keyCodec` is checked), then the VALUES are validated
+    (non-empty path/value/prefix, no trailing separator in `prefix`, `type` one
+    of `static`/`factory`/`bare`, `keyCodec` only with a factory and a
+    non-empty `string`/`number` tuple, scope name/parent/target non-empty): a
+    statically invalid value such as
     `defineTestId('app.root', { value: '' })` fails with `SIDE_EFFECT` and the
     declaration is KEPT, so the runtime error it would throw runs in both
     modes (the CLI `generate` rejects it with exit 2; the strict build
@@ -325,17 +341,23 @@ export default defineConfig({
   there can carry the policed attribute under a runtime-computed key that no
   artifact scan can see (`['data','testid'].join(...)` passed through a
   component): only a statically readable object literal (checked key by key,
-  NESTED spreads included — an opaque nested spread inside the literal,
-  `{...{ title: 'safe', ...attrs }}`, is `UNSAFE_SPREAD` too) or a REST binding
-  from a destructuring that BINDS THE RESERVED ATTRIBUTE OUT
-  (`const { 'data-testid': _testId, ...rest } = props; <button {...rest}>`; with
-  a configured custom `attribute` the bound key is the DOM property name,
-  `el.propertyName ?? el.name`) is allowed — a rest that does not bind it out
-  still carries it and fails. The rest's own later writes are still checked.
-  Anything else on a DOM element fails with `UNSAFE_SPREAD` and `file:line:col`.
-  For deliberate forwarding through a component, project the props or pass a
-  helper verified separately (spread order, getters, `ref`, handlers, ARIA;
-  control fixture `dom-spread-forward-control`). Do not rely on
+  NESTED spreads included — an opaque or rest spread nested inside the literal,
+  `{...{ title: 'safe', ...attrs }}`, is `UNSAFE_SPREAD` too, and a key written
+  into a rest object after its declaration is refused like a direct write) or a
+  call to the VERIFIED helper `omitTestIdAttribute(props)` (recognized by
+  symbol, through imports, aliases and re-exports) is allowed. A rest binding
+  is refused outright on a DOM element: binding one exact-case key out
+  (`const { 'data-testid': _t, ...rest } = props`) does NOT exclude other case
+  variants — the HTML parser lowercases attribute names, so `DATA-TESTID`
+  renders as the policed attribute. The helper strips the reserved key
+  case-insensitively at runtime in production (the strict build rewrites the
+  call to force the strip, because the runtime flag is not folded the same way
+  by every bundler) and passes props through unchanged in the E2E lane, so
+  `{...omitTestIdAttribute(rest)}` is the supported forwarding form; prop order,
+  getters, `ref`, handlers and ARIA are preserved (control fixtures
+  `dom-spread-helper-uppercase`, `dom-spread-forward-control`). Anything else
+  on a DOM element fails with `UNSAFE_SPREAD` and `file:line:col`. For
+  deliberate forwarding through a component, project the props. Do not rely on
   mutation-through-rest tricks: they are not analysed and predictably fail as
   `RAW_ATTRIBUTE` or `UNSAFE_SPREAD`.
   Attribute names and keys are compared as the DOM compares them
@@ -370,12 +392,15 @@ export default defineConfig({
   query import (`?raw`, `?url`, `?inline`, `?worker`) of a module carrying
   test-metadata markers — even alongside a normal import of the same file —
   fails as `UNANALYZED_MODULE` because the raw copy ships verbatim. Markers are
-  STRUCTURAL, not name-based: a package-helper import used beyond its binding
-  (including an alias `defineTestId as declare` or a namespace member call), a
-  generated-registry import, a JSX attribute with the policed name, or a string
-  literal equal to the attribute / containing an HTML tag that carries it. A
-  local function merely NAMED like a helper (`function factory() {}`) is not a
-  marker. A `?raw` import of a SAFE module (no markers) keeps Vite's semantics
+  STRUCTURAL, not name-based: a package-helper NAME used beyond its binding -
+  directly imported, aliased (`defineTestId as declare`), a namespace member
+  call, or reached through SUPPORTED re-export chains (`export { defineTestId as
+  make } from the package` in a barrel, then `import { make } from './barrel'`)
+  or the root package subpaths (`playwright-elements/testids`,
+  `playwright-elements`) - plus a generated-registry import, a JSX attribute
+  with the policed name, or a string literal equal to the attribute /
+  containing an HTML tag that carries it. A local function merely NAMED like a
+  helper (`function factory() {}`) is not a marker. A `?raw` import of a SAFE module (no markers) keeps Vite's semantics
   and passes (`raw-safe-module`); a plain `?v=1` on a script `src` is cache
   busting. There is
   no `allow` list in 1.1.0: import the module normally, or drop the query.
@@ -516,7 +541,7 @@ export default defineConfig({
 | `TYPESCRIPT_MISSING` (exit 2) | compiler API unavailable | `npm i -D typescript` |
 | `RAW_ATTRIBUTE` / `UNSAFE_STAMP` / `SIDE_EFFECT` / `TESTID_IN_BUSINESS_CODE` / `DANGLING_REFERENCE` | strict build violations | use the supported stamp form, hoist the key into a `const`, add a recognizable guard for dynamic string keys, keep IDs out of business logic |
 | `UNSAFE_SPREAD` | an opaque spread directly on a DOM element (not a literal, not a rest binding) can carry the attribute under a runtime-computed key | enumerate the props (`{...{ id: props.id }}`), project them (`const { id, ...rest } = props; {...rest}`), or forward through a component |
-| `RETAINED_ATTRIBUTE` | the policed attribute name reaches an emitted chunk, the HTML entry, a `public/` file, or an inline script writing HTML | replace the raw attribute / statically readable spread key; an opaque spread that really carries it at runtime must be projected or forwarded via a verified helper |
+| `RETAINED_ATTRIBUTE` | the policed attribute name reaches an emitted chunk, the HTML entry, a `public/` file, an inline script writing HTML, or a static `__html` string in React `dangerouslySetInnerHTML` | replace the raw attribute / statically readable spread key; an opaque spread that really carries it at runtime must be projected or forwarded via `omitTestIdAttribute`; render `dangerouslySetInnerHTML` content as JSX instead |
 | `RETAINED_TEST_ID` | a test ID the analysis planned to remove still appears (quoted) in an emitted chunk | find the module that kept it, or set `verify: 'off'` if the literal is your own data |
 | `UNANALYZED_MODULE` | the bundle carries an application module the analysis could not read — a query import (`?raw`/`?url`/…) of a module with test-metadata markers, or an import injected by another build step | import the module normally, or drop the query; a `?raw` of a marker-free module is fine |
 | `DECLARATION_PATH` / `DECLARATION_GRAMMAR` / `DECLARATION_TYPE` / `UNKNOWN_OPTION` / `DUPLICATE_OPTION` | declaration grammar violation | use literal options only |
