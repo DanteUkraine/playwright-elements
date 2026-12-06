@@ -16,7 +16,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ts from 'typescript';
-import { transformMacroModule, parseJsxModule, isMacroModuleId, STAMP_RUNTIME_MODULE } from '../src/vite/macro';
+import { transformMacroModule, parseJsxModule, isMacroModuleId, STAMP_RUNTIME_MODULE } from '../lib/vite/macro';
 import { buildLane, namesDiagnostic } from './strict-lanes';
 import { prepareFixture } from './toolchain';
 
@@ -77,7 +77,7 @@ test.describe('transformMacroModule: dev/E2E lane injects the shared runtime', (
     expect(result.code).toContain("{...{ role: 'list' }}");
     expect(result.code).toContain("const key = rowId + '/x';");
     // the injected helper really produces the attribute value
-    const { stampProps } = require('../src/stamp') as typeof import('../src/stamp');
+    const { stampProps } = require('../lib/stamp') as typeof import('../lib/stamp');
     expect(stampProps('app.list', 'tech')).toEqual({ 'data-testid': 'pe1.app.list@4:tech' });
   });
 
