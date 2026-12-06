@@ -1,0 +1,21 @@
+{
+  "title": "a static HTML string in dangerouslySetInnerHTML that carries the policed attribute is refused with RETAINED_ATTRIBUTE and coordinates",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-root"
+    }
+  }
+}

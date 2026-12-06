@@ -1,0 +1,16 @@
+{
+  "title": "an alias CHAIN (const a = render; const b = a; b()) still hides the read-before-init: refused with SIDE_EFFECT",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "oracle": "build"
+  }
+}

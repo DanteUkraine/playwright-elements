@@ -1,0 +1,16 @@
+{
+  "title": "passing the closure into a synchronous callback (invoke(render)) runs it before the key init, and the narrow contract cannot prove when: refused",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "oracle": "build"
+  }
+}

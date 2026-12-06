@@ -1,5 +1,5 @@
 {
-  "title": "rest projection on a DOM element is the allowed forwarding: prop order, ref, handlers and ARIA behave the same in both lanes",
+  "title": "the verified omitTestIdAttribute helper forwards a rest onto a DOM element: prop order, ref, handlers and ARIA behave the same in both lanes",
   "status": "fixed",
   "expect": {
     "prod": {
@@ -33,9 +33,7 @@
       }
     ],
     "forbiddenInProd": [
-      "app-card",
-      "testIdProps",
-      "defineTestId"
+      "app-card"
     ]
   }
 }

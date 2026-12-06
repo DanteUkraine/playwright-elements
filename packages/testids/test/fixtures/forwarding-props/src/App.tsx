@@ -1,21 +1,20 @@
-import { defineTestId, testIdProps } from '@playwright-elements/testids';
+import { defineTestId, omitTestIdAttribute, testIdProps } from '@playwright-elements/testids';
 
 const heroId = defineTestId('app.hero');
 
 /**
- * Opaque JSX spread on a DOM element: the value comes from elsewhere, so the
- * strict build cannot read its keys - it is allowed through (forwarding is
- * legitimate) and the emitted artifacts are scanned for the attribute name
- * instead. The element renders no test attribute in production.
+ * Forwarding through a component onto its DOM element goes through the
+ * verified helper: it strips the reserved attribute case-insensitively in
+ * production, so a runtime-computed key (`DATA-TESTID`) cannot leak it.
  */
-function Box({ children, 'data-testid': _testId, ...rest }: { children?: unknown } & Record<string, unknown>) {
-  return <div {...rest}>{children}</div>;
+function Box({ children, ...rest }: { children?: unknown } & Record<string, unknown>) {
+  return <div {...omitTestIdAttribute(rest)}>{children}</div>;
 }
 
 /** Explicit projection: pick the props that may be forwarded. */
-function Projected({ id, label, 'data-testid': _testId, ...rest }: { id: string; label: string } & Record<string, unknown>) {
+function Projected({ id, label, ...rest }: { id: string; label: string } & Record<string, unknown>) {
   return (
-    <button type="button" data-own-id={id} {...rest}>
+    <button type="button" data-own-id={id} {...omitTestIdAttribute(rest)}>
       {label}
     </button>
   );

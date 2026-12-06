@@ -1,5 +1,5 @@
 {
-  "title": "rest projection on a DOM element is the allowed forwarding; a statically readable key is policed, an opaque spread on a DOM element is refused",
+  "title": "the verified omitTestIdAttribute helper is the allowed forwarding on a DOM element; a statically readable key is policed, an opaque spread on a DOM element is refused",
   "status": "fixed",
   "expect": {
     "prod": {
@@ -27,9 +27,7 @@
       }
     },
     "forbiddenInProd": [
-      "app-hero",
-      "testIdProps",
-      "defineTestId"
+      "app-hero"
     ]
   }
 }

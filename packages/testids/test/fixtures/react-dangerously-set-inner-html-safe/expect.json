@@ -1,0 +1,24 @@
+{
+  "title": "control: safe markup in dangerouslySetInnerHTML passes, and the same attribute-bearing string as a TEXT child renders as text (not an attribute)",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Safe",
+      "p": "<span data-testid=\"text-only\">Shown as text</span>"
+    },
+    "attributes": {
+      "h1": "app-root"
+    },
+    "forbiddenInProd": [
+      "app-root",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

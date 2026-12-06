@@ -1,0 +1,21 @@
+{
+  "title": "a guard on `raw` does not prove `const key = raw` when raw is a reassigned let: the value reaching the stamp changed after the guard",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}
