@@ -53,14 +53,14 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFil
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import process from 'node:process';
 import { makeHelperResolver, unwrapped } from '../cli/resolve';
-import { GENERATOR_HEADER } from '../cli/model';
+import { DECLARATION_MODULES, GENERATOR_HEADER } from '../cli/model';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
 import { findHtmlAttribute, scanHtmlScripts } from './html';
 import { applyMapSanitizing, sanitizeInlineMaps, type MapLike } from './maps';
 import { pathKey } from './paths';
-import { makeCarriesTestId, makeGeneratedRegistryRoot, makeHandwrittenRegistryChecker, makeStampProver, plainDataValue, staticKeyExpression, staticKeyName } from './prove';
+import { makeCarriesTestId, makeGeneratedRegistryRoot, makeHandwrittenRegistryChecker, makeStampProver, plainDataValue, rootIdentifierOf, staticKeyExpression, staticKeyName } from './prove';
 import { makeCanonical } from './symbols';
 import { testIdPathToValue } from '../builder';
 
@@ -247,12 +247,98 @@ const MARKER_HELPERS: ReadonlySet<string> = new Set([
   'assertNoPrefixCollisions',
   'isIdFactory',
   'testIdPathToValue',
+  'omitTestIdAttribute',
 ]);
+
+/**
+ * Module specifiers whose exports are the testids helpers: the scoped package
+ * (and its subpaths), the `playwright-elements/testids` subpath of the root
+ * package, and the root package itself (it re-exports the testids module).
+ */
+const MARKER_PACKAGE_MODULES: ReadonlySet<string> = new Set([...DECLARATION_MODULES, 'playwright-elements']);
+
+/** Per-plugin cache: file -> (name visible in that file -> package helper name). */
+const helperNamesCache = new Map<string, Map<string, string>>();
+
+/** Resolves a relative specifier to a source file on disk, like the import walk. */
+const resolveRelativeFile = (specifier: string, containingFile: string): string | undefined => {
+  if (!specifier.startsWith('.')) return undefined;
+  const base = join(dirname(containingFile), specifier);
+  for (const candidate of [base, ...PROBE_EXTENSIONS.map((ext) => base + ext), ...PROBE_INDEX_SUFFIXES.map((s) => base + s)]) {
+    if (SOURCE_RE.test(candidate) && existsSync(candidate)) return pathKey(candidate);
+  }
+  return undefined;
+};
+
+/**
+ * The package-origin helper names visible in a file: direct imports from the
+ * testids packages AND names reached through SUPPORTED re-export chains —
+ * `export { defineTestId as make } from '@playwright-elements/testids'` in a
+ * barrel, then `import { make } from './barrel'` in another file, is still the
+ * package helper by symbol, so a ?raw copy of that file carries test metadata.
+ * The relative import/export graph is walked from disk, depth-capped and
+ * cycle-safe (the cache doubles as the in-progress marker).
+ */
+const packageHelperNamesIn = (ts: Ts, fileName: string, code: string, seen: Set<string>): Map<string, string> => {
+  const cached = helperNamesCache.get(fileName);
+  if (cached) return cached;
+  const map = new Map<string, string>();
+  helperNamesCache.set(fileName, map);
+  if (seen.has(fileName)) return map;
+  seen.add(fileName);
+  const kind = /\.(tsx|jsx)$/.test(fileName) ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sf = ts.createSourceFile(fileName, code, ts.ScriptTarget.Latest, true, kind);
+  const namesOfModule = (spec: string): Map<string, string> | undefined => {
+    if (MARKER_PACKAGE_MODULES.has(spec)) {
+      // The package modules export every MARKER_HELPERS member under its own name.
+      return new Map([...MARKER_HELPERS].map((h) => [h, h] as [string, string]));
+    }
+    const target = resolveRelativeFile(spec, fileName);
+    if (!target) return undefined;
+    let targetCode: string;
+    try {
+      targetCode = readFileSync(target, 'utf8');
+    } catch {
+      return undefined;
+    }
+    return packageHelperNamesIn(ts, target, targetCode, seen);
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
+      const names = namesOfModule(stmt.moduleSpecifier.text);
+      const clause = stmt.importClause;
+      if (!names || !clause || clause.isTypeOnly || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) continue;
+      for (const el of clause.namedBindings.elements) {
+        if (el.isTypeOnly) continue;
+        const imported = (el.propertyName ?? el.name).text;
+        const helper = names.get(imported);
+        if (helper) map.set(el.name.text, helper);
+      }
+    } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteralLike(stmt.moduleSpecifier) && !stmt.isTypeOnly) {
+      const names = namesOfModule(stmt.moduleSpecifier.text);
+      if (!names) continue;
+      if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) {
+          if (el.isTypeOnly) continue;
+          const inTarget = (el.propertyName ?? el.name).text;
+          const helper = names.get(inTarget);
+          if (helper) map.set(el.name.text, helper);
+        }
+      } else {
+        // `export * from './barrel'` re-exports everything the target exposes.
+        for (const [k, v] of names) map.set(k, v);
+      }
+    }
+  }
+  return map;
+};
 
 const hasTestIdMarkers = (ts: Ts, fileName: string, code: string, attribute: string): boolean => {
   const kind = /\.(tsx|jsx)$/.test(fileName) ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const sf = ts.createSourceFile(fileName, code, ts.ScriptTarget.Latest, true, kind);
-  const localHelpers = new Set<string>();
+  // Package-origin helper names in THIS file, through direct imports and
+  // supported re-export chains alike (see packageHelperNamesIn).
+  const localHelpers = new Set<string>(packageHelperNamesIn(ts, fileName, code, new Set<string>()).keys());
   const nsHelpers: string[] = [];
   let registryImport = false;
   for (const stmt of sf.statements) {
@@ -261,15 +347,10 @@ const hasTestIdMarkers = (ts: Ts, fileName: string, code: string, attribute: str
     if (!ts.isStringLiteralLike(spec)) continue;
     const mod = spec.text;
     if (mod.includes('registry.generated')) registryImport = true;
-    if (!/^@playwright-elements\/testids(\/|$)/.test(mod)) continue;
+    if (!MARKER_PACKAGE_MODULES.has(mod)) continue;
     const clause = stmt.importClause;
-    if (!clause || !clause.namedBindings) continue;
-    if (ts.isNamedImports(clause.namedBindings)) {
-      for (const el of clause.namedBindings.elements) {
-        const imported = el.propertyName ? el.propertyName.text : el.name.text;
-        if (MARKER_HELPERS.has(imported)) localHelpers.add(el.name.text);
-      }
-    } else if (ts.isNamespaceImport(clause.namedBindings)) {
+    if (!clause || clause.isTypeOnly || !clause.namedBindings) continue;
+    if (ts.isNamespaceImport(clause.namedBindings)) {
       nsHelpers.push(clause.namedBindings.name.text);
     }
   }
@@ -826,11 +907,31 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       canonical,
       isGeneratedRegistryRoot: undefined as unknown as (expression: import('typescript').Expression) => boolean,
       chainRootsAtHandwrittenRegistry: undefined as unknown as (expression: import('typescript').Expression) => boolean,
+      generatedRootExportName: undefined as ((expression: import('typescript').Expression) => string | undefined) | undefined,
     };
     const isGeneratedRegistryRoot = makeGeneratedRegistryRoot(proveCtx, GENERATOR_HEADER);
     const chainRootsAtHandwrittenRegistry = makeHandwrittenRegistryChecker(proveCtx);
     proveCtx.isGeneratedRegistryRoot = isGeneratedRegistryRoot;
     proveCtx.chainRootsAtHandwrittenRegistry = chainRootsAtHandwrittenRegistry;
+    // The exported name (`ids`/`keys`) of the generated-registry root, resolved
+    // by SYMBOL, so an aliased import (`import { keys as encode } …`) still
+    // selects the codec branch - not the local alias spelling.
+    proveCtx.generatedRootExportName = (expression) => {
+      const node = unwrapped(ts, expression);
+      const rootId = rootIdentifierOf(ts, node);
+      if (!rootId) return undefined;
+      const symbol = canonical(checker.getSymbolAtLocation(rootId));
+      for (const decl of symbol?.declarations ?? []) {
+        if (
+          ts.isVariableDeclaration(decl) &&
+          ts.isIdentifier(decl.name) &&
+          decl.getSourceFile().text.startsWith(GENERATOR_HEADER)
+        ) {
+          return decl.name.text;
+        }
+      }
+      return undefined;
+    };
     const { proveId, provePlain } = makeStampProver(proveCtx);
     const carriesTestIdExpr = makeCarriesTestId(proveCtx);
 
@@ -1153,14 +1254,16 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       literal: import('typescript').ObjectLiteralExpression,
       file: string,
       source: import('typescript').SourceFile,
+      dom: boolean,
     ): SpreadProblem | undefined => {
       for (const property of literal.properties) {
         if (ts.isSpreadAssignment(property)) {
-          // A nested spread inherits the full rule: an opaque hole
+          // A nested spread inherits the FULL rule - the same one as a direct
+          // spread on the same element: an opaque hole
           // (`{...{ title: 'safe', ...attrs }}` with attrs built at runtime) can
-          // carry the policed attribute under a computed key, so it is refused
-          // like a top-level opaque spread on a DOM element.
-          const inner = checkSpread(property.expression, file, source, true);
+          // carry the policed attribute under a computed key, and a nested
+          // rest's later writes are checked too.
+          const inner = checkSpread(property.expression, file, source, true, dom);
           if (inner) return inner;
           continue;
         }
@@ -1178,24 +1281,20 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     };
 
     /**
-     * How readable a spread expression is: an inline or const-bound object
-     * literal (`literal`), a rest binding from a destructuring pattern
-     * (`rest`), or anything else (`opaque` - a parameter, a call, a member).
+     * The verified forwarding mechanism: a spread of
+     * `omitTestIdAttribute(props)` (recognized by symbol, through imports,
+     * aliases and re-exports). The helper removes the reserved attribute
+     * case-insensitively at runtime in production - the HTML parser lowercases
+     * attribute names, so binding out one exact-case key in a destructuring
+     * (`{ 'data-testid': _t, ...rest }`) does NOT exclude `DATA-TESTID` from
+     * `rest`, and no static scan sees a runtime-computed key.
      */
-    const spreadKind = (spread: import('typescript').Expression): 'literal' | 'rest' | 'opaque' => {
-      const node = unwrapped(ts, spread);
-      if (ts.isObjectLiteralExpression(node)) return 'literal';
-      if (ts.isIdentifier(node)) {
-        const symbol = canonical(checker.getSymbolAtLocation(node));
-        for (const decl of symbol?.declarations ?? []) {
-          if (ts.isVariableDeclaration(decl) && decl.initializer) {
-            return ts.isObjectLiteralExpression(unwrapped(ts, decl.initializer)) ? 'literal' : 'opaque';
-          }
-          if (ts.isBindingElement(decl) && decl.dotDotDotToken) return 'rest';
-        }
-      }
-      return 'opaque';
-    };
+    const isForwardHelperCall = (node: import('typescript').Node): boolean =>
+      ts.isCallExpression(node) &&
+      !node.questionDotToken &&
+      resolveHelper(node.expression) === 'omitTestIdAttribute' &&
+      node.arguments.length === 1 &&
+      !ts.isSpreadElement(node.arguments[0]);
 
     /**
      * A rest binding forwards safely only when its destructuring explicitly
@@ -1293,15 +1392,26 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       file: string,
       source: import('typescript').SourceFile,
       nested = false,
+      dom = false,
     ): SpreadProblem | undefined => {
       const node = unwrapped(ts, spread);
-      if (ts.isObjectLiteralExpression(node)) return checkObjectLiteral(node, file, source);
+      // The verified forwarding helper is allowed everywhere, including nested.
+      if (isForwardHelperCall(node)) return undefined;
+      if (ts.isObjectLiteralExpression(node)) return checkObjectLiteral(node, file, source, dom);
       if (ts.isIdentifier(node)) {
         const symbol = canonical(checker.getSymbolAtLocation(node));
         for (const decl of symbol?.declarations ?? []) {
           if (ts.isBindingElement(decl) && decl.dotDotDotToken) {
-            // A rest binding nested inside a statically read literal must
-            // explicitly exclude the policed attribute, like one on a DOM element.
+            // The rest's own later writes are always checked - direct or nested.
+            const writes = checkLocalWrites(node, decl, source);
+            if (writes) return writes;
+            // On a DOM element a rest binding is refused outright: binding one
+            // exact-case key out (`{ 'data-testid': _t, ...rest }`) does not
+            // exclude other case variants (`DATA-TESTID` renders as the policed
+            // attribute after the HTML parser lowercases it), so use
+            // {...omitTestIdAttribute(rest)} instead. Nested inside a literal on
+            // a component, the rest must at least bind the policed key out.
+            if (dom) return { kind: 'opaque', node };
             if (nested && !restExcludesAttribute(decl)) return { kind: 'opaque', node };
             return undefined;
           }
@@ -1312,19 +1422,22 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           }
           const init = unwrapped(ts, decl.initializer);
           if (ts.isObjectLiteralExpression(init)) {
-            const problem = checkObjectLiteral(init, file, source) ?? checkLocalWrites(node, decl, source);
+            const problem = checkObjectLiteral(init, file, source, dom) ?? checkLocalWrites(node, decl, source);
             if (problem) return problem;
             return undefined;
           }
           // Anything else (a call, an import, a parameter) is opaque: allowed at
-          // the top level (forwarding through a component), refused when nested
-          // inside a literal the build otherwise reads key by key.
-          return nested ? { kind: 'opaque', node } : undefined;
+          // the top level of a COMPONENT (forwarding through a component), refused
+          // when nested inside a literal the build otherwise reads key by key, and
+          // always refused on a DOM element.
+          return nested || dom ? { kind: 'opaque', node } : undefined;
         }
-        return undefined;
+        // An identifier that resolved to no literal/rest/const declaration at all
+        // (a parameter, an import): opaque under the same rule.
+        return nested || dom ? { kind: 'opaque', node } : undefined;
       }
       // Calls, member accesses, conditionals, JSX props: opaque forwarding.
-      return nested ? { kind: 'opaque', node } : undefined;
+      return nested || dom ? { kind: 'opaque', node } : undefined;
     };
 
     // Pass A: JSX stamps (testIdProps spreads, testIdValue bindings, raw attrs).
@@ -1364,6 +1477,29 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
                   continue;
                 }
               }
+              // React's dangerouslySetInnerHTML ships the __html string as real
+              // markup: a static HTML string carrying the policed attribute in it
+              // reaches the production DOM, so it is refused with coordinates.
+              if (attr.name.getText(source) === 'dangerouslySetInnerHTML' && init && ts.isJsxExpression(init) && init.expression) {
+                const expr = unwrapped(ts, init.expression);
+                if (ts.isObjectLiteralExpression(expr)) {
+                  for (const prop of expr.properties) {
+                    if (ts.isPropertyAssignment(prop) && prop.name.getText(source) === '__html') {
+                      const html = unwrapped(ts, prop.initializer);
+                      if (ts.isStringLiteralLike(html)) {
+                        const found = findHtmlAttribute(html.text, attribute);
+                        if (found) {
+                          errors.push({
+                            file,
+                            pos: prop.getStart(source),
+                            message: `RETAINED_ATTRIBUTE: dangerouslySetInnerHTML __html carries "${found.spelling}" as markup, and a strict build serves no test attributes; render the inner content as JSX (a stamp inside it is stripped) or remove the attribute from the string`,
+                          });
+                        }
+                      }
+                    }
+                  }
+                }
+              }
               if (isPolicedName(attr.name.getText(source))) {
                 errors.push({ file, pos: attr.getStart(source), message: `RAW_ATTRIBUTE: raw ${attribute} attribute is not allowed in a strict build; use {...testIdProps(id)}` });
                 continue;
@@ -1397,7 +1533,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
                   errors.push({
                     file,
                     pos: problem.node.getStart(source),
-                    message: `UNSAFE_SPREAD: an opaque spread here can carry "${attribute}" under a runtime-computed key, and a strict build cannot exclude it; enumerate the props explicitly ({...{ id: props.id }}), project them with the reserved key bound out (const { id, ${JSON.stringify(attribute)}: _testId, ...rest } = props; then {...rest}), or forward through a component`,
+                    message: `UNSAFE_SPREAD: an opaque spread here can carry "${attribute}" under a runtime-computed key, and a strict build cannot exclude it (HTML lowercases attribute names, so binding out one case variant is not enough); enumerate the props explicitly ({...{ id: props.id }}), strip the reserved key with the verified helper ({...omitTestIdAttribute(rest)} - it removes the attribute case-insensitively in production), or forward through a component`,
                   });
                 } else {
                   errors.push({
@@ -1407,46 +1543,18 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
                   });
                 }
               };
-              const problem = checkSpread(spread, file, source);
-              if (problem) pushSpreadProblem(problem);
-              // The DOM boundary: an opaque spread directly on a DOM element can
+              // The DOM boundary is part of the spread rule itself (the `dom`
+              // flag): an opaque or rest spread directly on a DOM element can
               // carry the policed attribute under a runtime-computed key, which
-              // no artifact scan can see. Statically readable spreads are
-              // checked key by key above; a rest binding from a destructuring is
-              // the explicit projection pattern and is allowed (its own later
-              // writes are still checked). Everything else on a DOM element is
-              // refused with coordinates; on components it stays allowed -
-              // forwarding lands on the component's own DOM element, which this
-              // rule covers.
+              // no artifact scan can see, so only a statically readable literal
+              // (checked key by key, nested spreads included) or the verified
+              // {...omitTestIdAttribute(props)} helper is allowed there. On
+              // components opaque forwarding stays allowed - it lands on the
+              // component's own DOM element, which this rule covers.
               const tag = node.tagName;
-              if (ts.isIdentifier(tag) && /^[a-z]/.test(tag.text)) {
-                const kind = spreadKind(spread);
-                if (kind === 'opaque') {
-                  errors.push({
-                    file,
-                    pos: attr.getStart(source),
-                    message: `UNSAFE_SPREAD: an opaque spread on a DOM element can carry "${attribute}" under a runtime-computed key, and a strict build cannot exclude it; enumerate the props explicitly ({...{ id: props.id }}), project them (const { id, ...rest } = props; then {...rest}), or forward through a component`,
-                  });
-                } else if (kind === 'rest') {
-                  const id = unwrapped(ts, spread);
-                  if (ts.isIdentifier(id)) {
-                    const symbol = canonical(checker.getSymbolAtLocation(id));
-                    for (const decl of symbol?.declarations ?? []) {
-                      if (ts.isBindingElement(decl)) {
-                        // On a DOM element a rest binding is the explicit
-                        // projection pattern only when it binds the policed
-                        // attribute OUT of the rest: `{ title, 'data-testid':
-                        // _t, ...rest }`. A plain `...rest` can carry the
-                        // attribute from the caller under a computed key.
-                        const restProblem =
-                          checkLocalWrites(id, decl, source) ??
-                          (restExcludesAttribute(decl) ? undefined : ({ kind: 'opaque', node: decl } as SpreadProblem));
-                        if (restProblem) pushSpreadProblem(restProblem);
-                      }
-                    }
-                  }
-                }
-              }
+              const dom = ts.isIdentifier(tag) && /^[a-z]/.test(tag.text);
+              const problem = checkSpread(spread, file, source, false, dom);
+              if (problem) pushSpreadProblem(problem);
               continue;
             }
             const [idArg, attrArg, ...extra] = spread.arguments;
@@ -1553,6 +1661,64 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     ): string | undefined => {
       const args = init.arguments;
       const nonEmpty = (s: string): boolean => s.trim() !== '';
+      /**
+       * Normalizes an options object literal into a name -> value map, the way
+       * the CLI grammar sees it: computed keys with a static name
+       * (`{ ['value']: '' }`) resolve to that name, and a spread of a const-bound
+       * object literal (`const options = { value: '' } as const;
+       * defineTestId('app.root', { ...options })`) merges its properties.
+       * Returns undefined when a key or spread cannot be resolved statically
+       * (the plain-data proof of the arguments already refuses those forms).
+       */
+      const normalizeOptions = (
+        opts: import('typescript').ObjectLiteralExpression,
+        depth: number,
+      ): Map<string, import('typescript').Node> | undefined => {
+        if (depth > 8) return undefined;
+        const out = new Map<string, import('typescript').Node>();
+        const addFrom = (obj: import('typescript').ObjectLiteralExpression, d: number): boolean => {
+          if (d > 8) return false;
+          for (const prop of obj.properties) {
+            if (ts.isSpreadAssignment(prop)) {
+              const e = unwrapped(ts, prop.expression);
+              if (ts.isObjectLiteralExpression(e)) {
+                if (!addFrom(e, d + 1)) return false;
+                continue;
+              }
+              if (ts.isIdentifier(e)) {
+                const symbol = canonical(checker.getSymbolAtLocation(e));
+                let merged = false;
+                for (const decl of symbol?.declarations ?? []) {
+                  if (ts.isVariableDeclaration(decl) && decl.initializer && (decl.parent.flags & ts.NodeFlags.Const) !== 0) {
+                    const initObj = unwrapped(ts, decl.initializer);
+                    if (ts.isObjectLiteralExpression(initObj)) {
+                      if (!addFrom(initObj, d + 1)) return false;
+                      merged = true;
+                    }
+                  }
+                }
+                if (!merged) return false;
+                continue;
+              }
+              return false;
+            }
+            if (ts.isPropertyAssignment(prop)) {
+              // staticKeyName resolves computed keys with a static name too.
+              const name = staticKeyName(ts, checker, (x) => unwrapped(ts, x), prop.name);
+              if (name === undefined) return false;
+              out.set(name, prop.initializer);
+              continue;
+            }
+            if (ts.isShorthandPropertyAssignment(prop)) {
+              out.set(prop.name.text, prop.name);
+              continue;
+            }
+            return false;
+          }
+          return true;
+        };
+        return addFrom(opts, 0) ? out : undefined;
+      };
       if (helper === 'defineTestId') {
         const pathNode = args.length >= 1 ? unwrapped(ts, args[0]) : undefined;
         if (pathNode && ts.isStringLiteralLike(pathNode) && !nonEmpty(pathNode.text)) {
@@ -1560,23 +1726,22 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         }
         const opts = args.length >= 2 ? unwrapped(ts, args[1]) : undefined;
         if (!opts || !ts.isObjectLiteralExpression(opts)) return undefined;
+        const map = normalizeOptions(opts, 0);
+        if (!map) return undefined;
+        // Read `type` FIRST, whatever order the options were written in.
         let type = 'static';
-        for (const prop of opts.properties) {
-          if (!ts.isPropertyAssignment(prop)) continue;
-          const key = prop.name;
-          const keyText =
-            ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key) ? key.text : undefined;
-          if (keyText === undefined) continue;
-          const val = unwrapped(ts, prop.initializer);
-          if (keyText === 'type') {
-            if (ts.isStringLiteralLike(val)) {
-              if (!['static', 'factory', 'bare'].includes(val.text)) {
-                return `option "type" must be 'static', 'factory' or 'bare', got "${val.text}"`;
-              }
-              type = val.text;
+        const typeNode = map.get('type');
+        if (typeNode) {
+          const tv = unwrapped(ts, typeNode as import('typescript').Expression);
+          if (ts.isStringLiteralLike(tv)) {
+            if (!['static', 'factory', 'bare'].includes(tv.text)) {
+              return `option "type" must be 'static', 'factory' or 'bare', got "${tv.text}"`;
             }
-            continue;
+            type = tv.text;
           }
+        }
+        for (const [keyText, valueNode] of map) {
+          const val = unwrapped(ts, valueNode as import('typescript').Expression);
           if ((keyText === 'value' || keyText === 'prefix') && ts.isStringLiteralLike(val)) {
             if (!nonEmpty(val.text)) return `option "${keyText}" must be a non-empty string`;
             if (keyText === 'prefix' && val.text.endsWith('-')) return `a factory prefix cannot end in a hyphen ("${val.text}")`;
@@ -1596,19 +1761,51 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       // defineTestIdScope: { name, parent, target, ... } — non-empty strings.
       const opts = args.length >= 1 ? unwrapped(ts, args[0]) : undefined;
       if (!opts || !ts.isObjectLiteralExpression(opts)) return undefined;
-      for (const prop of opts.properties) {
-        if (!ts.isPropertyAssignment(prop)) continue;
-        const key = prop.name;
-        const keyText =
-          ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key) ? key.text : undefined;
-        if (keyText === undefined || !['name', 'parent', 'target'].includes(keyText)) continue;
-        const val = unwrapped(ts, prop.initializer);
+      const map = normalizeOptions(opts, 0);
+      if (!map) return undefined;
+      for (const [keyText, valueNode] of map) {
+        if (!['name', 'parent', 'target'].includes(keyText)) continue;
+        const val = unwrapped(ts, valueNode as import('typescript').Expression);
         if (ts.isStringLiteralLike(val) && !nonEmpty(val.text)) {
           return `option "${keyText}" must be a non-empty string`;
         }
       }
       return undefined;
     };
+
+    // Pass A2: verified forwarding calls — in a strict (stripping) build the
+    // runtime flag is not folded the same way by every bundler (rolldown-vite
+    // leaves a `typeof process` guard that evaluates to "enabled" in the
+    // browser), so the adapter pins the strip explicitly:
+    // `omitTestIdAttribute(rest)` -> `omitTestIdAttribute(rest, <attr>, true)`.
+    // The attribute is injected as a fold-proof char reduction so no minifier
+    // re-creates the literal in the chunk (the artifact scan refuses it).
+    const attrExpr =
+      attribute === 'data-testid'
+        ? 'void 0'
+        : `[${[...attribute].map((c) => JSON.stringify(c)).join(',')}].reduce((a, c) => a + c, '')`;
+    for (const [file, source] of sources) {
+      const visitHelperCalls = (node: import('typescript').Node): void => {
+        if (
+          ts.isCallExpression(node) &&
+          !node.questionDotToken &&
+          resolveHelper(node.expression) === 'omitTestIdAttribute' &&
+          node.arguments.length >= 1 &&
+          node.arguments.length <= 2 &&
+          !node.arguments.some((a) => ts.isSpreadElement(a))
+        ) {
+          const argsText = node.arguments.map((a) => a.getText(source)).join(', ');
+          const extra = node.arguments.length === 1 ? `${attrExpr}, ` : '';
+          edits(file).push({
+            start: node.getStart(source),
+            end: node.getEnd(),
+            replacement: `${node.expression.getText(source)}(${argsText}, ${extra}true)`,
+          });
+        }
+        ts.forEachChild(node, visitHelperCalls);
+      };
+      visitHelperCalls(source);
+    }
 
     // Pass B: defineTestId / defineTestIdScope declarations — remove only when
     // every program-wide reference is consumed by a stamp, an import/export

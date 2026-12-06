@@ -58,6 +58,8 @@ export interface ProveContext {
   canonical: (symbol: Symbol | undefined) => Symbol | undefined;
   /** Expression whose root identifier resolves into a generated registry module. */
   isGeneratedRegistryRoot: (expression: Expression) => boolean;
+  /** When the root resolves into a generated registry, the exported name there (`ids`, `keys`, ...), by symbol - not the local alias spelling. */
+  generatedRootExportName?: (expression: Expression) => string | undefined;
   /** Member chain rooted at a hand-written registry proven to be plain builder data. */
   chainRootsAtHandwrittenRegistry: (expression: Expression) => boolean;
 }
@@ -119,19 +121,115 @@ const localBindingOf = (
   return undefined;
 };
 
-/** Names a guard may test for this key binding: the key itself plus simple const aliases (`const key = raw`). */
-const guardNamesOf = (ctx: ProveContext, id: import('typescript').Identifier, depth: number): string[] => {
-  const names = [id.text];
-  if (depth > MAX_DEPTH) return names;
+/**
+ * The canonical symbols a key guard may test for: the key's own symbol plus the
+ * symbols of simple const-alias initializers (`const key = raw`). Guards match
+ * by SYMBOL, not by name, so a shadowed binding (`{ const key = 'safe'; if
+ * (!key.trim()) throw … }`) or a different binding (`let raw = 'valid'; …;
+ * const key = raw`) never counts for the stamp's key.
+ */
+const keySymbolsOf = (ctx: ProveContext, id: import('typescript').Identifier, _depth: number): Set<Symbol> => {
   const { ts, checker, canonical, unwrapped } = ctx;
-  const symbol = canonical(checker.getSymbolAtLocation(id));
-  for (const decl of symbol?.declarations ?? []) {
-    if (ts.isVariableDeclaration(decl) && decl.initializer && (decl.parent.flags & ts.NodeFlags.Const) !== 0) {
-      const init = unwrapped(decl.initializer);
-      if (ts.isIdentifier(init) && !names.includes(init.text)) return [...names, ...guardNamesOf(ctx, init, depth + 1)];
+  const symbols = new Set<Symbol>();
+  const add = (node: import('typescript').Identifier, d: number): void => {
+    if (d > MAX_DEPTH) return;
+    const symbol = canonical(checker.getSymbolAtLocation(node));
+    if (!symbol || symbols.has(symbol)) return;
+    symbols.add(symbol);
+    for (const decl of symbol.declarations ?? []) {
+      if (ts.isVariableDeclaration(decl) && decl.initializer && (decl.parent.flags & ts.NodeFlags.Const) !== 0) {
+        const init = unwrapped(decl.initializer);
+        // Only follow const -> const chains: a `let` alias can be reassigned
+        // between its own guard and the stamp, so its guard proves a
+        // different value than the const captured.
+        if (ts.isIdentifier(init)) {
+          const initSymbol = canonical(checker.getSymbolAtLocation(init));
+          const initConst = (initSymbol?.declarations ?? []).some(
+            (dd) => ts.isVariableDeclaration(dd) && (dd.parent.flags & ts.NodeFlags.Const) !== 0,
+          );
+          if (initConst) add(init, d + 1);
+        }
+      }
+    }
+  };
+  add(id, 0);
+  return symbols;
+};
+
+/** True when the expression references an identifier resolving to one of the symbols. */
+const referencesSymbol = (ctx: ProveContext, node: Node, symbols: ReadonlySet<Symbol>): boolean => {
+  const { ts, checker, canonical } = ctx;
+  let found = false;
+  const visit = (n: Node): void => {
+    if (found) return;
+    if (ts.isIdentifier(n)) {
+      const s = canonical(checker.getSymbolAtLocation(n));
+      if (s && symbols.has(s)) found = true;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(node);
+  return found;
+};
+
+/**
+ * True when the symbol is never written after its declaration: a `const`
+ * binding (incl. const destructuring), or a parameter that no assignment,
+ * `++`/`--` or `delete` in its function writes. A reassigned parameter or a
+ * `let` is mutable, so a guard cannot prove the value that reaches the stamp.
+ */
+const isImmutableSymbol = (ctx: ProveContext, symbol: Symbol): boolean => {
+  const { ts, checker, canonical } = ctx;
+  for (const decl of symbol.declarations ?? []) {
+    if (ts.isVariableDeclaration(decl)) {
+      if ((decl.parent.flags & ts.NodeFlags.Const) === 0) return false;
+    } else if (ts.isBindingElement(decl)) {
+      const vd = decl.parent.parent;
+      if (ts.isVariableDeclaration(vd)) {
+        if ((vd.parent.flags & ts.NodeFlags.Const) === 0) return false;
+      } else if (!ts.isParameter(vd)) {
+        return false;
+      }
+      // parameter destructuring: fall through to the write scan below
+    } else if (ts.isParameter(decl)) {
+      // fall through to the write scan below
+    } else {
+      return false;
     }
   }
-  return names;
+  const firstDecl = symbol.declarations?.[0];
+  if (!firstDecl) return false;
+  const scope = enclosingFunction(ts, firstDecl);
+  let free = true;
+  const visit = (n: Node): void => {
+    if (!free) return;
+    if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      n.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      ts.isIdentifier(n.left) &&
+      canonical(checker.getSymbolAtLocation(n.left)) === symbol
+    ) {
+      free = false;
+      return;
+    }
+    if (
+      (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+      (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) &&
+      ts.isIdentifier(n.operand) &&
+      canonical(checker.getSymbolAtLocation(n.operand)) === symbol
+    ) {
+      free = false;
+      return;
+    }
+    if (ts.isDeleteExpression(n) && ts.isIdentifier(n.expression) && canonical(checker.getSymbolAtLocation(n.expression)) === symbol) {
+      free = false;
+      return;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(scope);
+  return free;
 };
 
 /** The literal a const identifier is bound to (through simple const chains), or undefined. */
@@ -151,7 +249,7 @@ const constLiteralOf = (ctx: ProveContext, id: import('typescript').Identifier, 
 };
 
 /** The leftmost identifier of a member chain (`ids.app.retry` -> `ids`). */
-const rootIdentifierOf = (ts: Ts, node: Expression): import('typescript').Identifier | undefined => {
+export const rootIdentifierOf = (ts: Ts, node: Expression): import('typescript').Identifier | undefined => {
   let current = node;
   while (
     ts.isPropertyAccessExpression(current) ||
@@ -271,30 +369,46 @@ const keyInitRefusal = (ts: Ts, stamp: Node, binding: Node): string | undefined 
         }
         return c;
       };
-      const collectAliases = (n: Node): void => {
+      // Alias CHAINS count: `const a = render; const b = a; b()` calls render
+      // just the same, so collection repeats until the name set is stable.
+      const collectAliases = (n: Node): boolean => {
+        let grew = false;
         if (
           ts.isVariableDeclaration(n) &&
           ts.isIdentifier(n.name) &&
           n.initializer &&
           ts.isIdentifier(strip(n.initializer)) &&
-          (strip(n.initializer) as import('typescript').Identifier).text === name
+          callNames.has((strip(n.initializer) as import('typescript').Identifier).text) &&
+          !callNames.has(n.name.text)
         ) {
           callNames.add(n.name.text);
+          grew = true;
         }
-        ts.forEachChild(n, collectAliases);
+        ts.forEachChild(n, (c) => {
+          if (collectAliases(c)) grew = true;
+        });
+        return grew;
       };
-      collectAliases(source);
+      for (let i = 0; i < MAX_DEPTH && collectAliases(source); i++) {
+        // fixpoint
+      }
       let calledEarly = false;
       const visit = (n: Node): void => {
         if (calledEarly) return;
-        if (
-          ts.isCallExpression(n) &&
-          ts.isIdentifier(n.expression) &&
-          callNames.has(n.expression.text) &&
-          n.getStart(source) < declPos
-        ) {
-          calledEarly = true;
-          return;
+        if (ts.isCallExpression(n) && n.getStart(source) < declPos) {
+          // A direct call of the closure or any alias …
+          if (ts.isIdentifier(n.expression) && callNames.has(n.expression.text)) {
+            calledEarly = true;
+            return;
+          }
+          // … or the closure PASSED INTO another call (`invoke(render)`): a
+          // synchronous callback runs it just the same, and the narrow
+          // contract cannot prove when - so any early argument reference
+          // refuses.
+          if (n.arguments.some((a) => [...callNames].some((cn) => referencesName(ts, a, cn)))) {
+            calledEarly = true;
+            return;
+          }
         }
         ts.forEachChild(n, visit);
       };
@@ -313,14 +427,21 @@ const keyInitRefusal = (ts: Ts, stamp: Node, binding: Node): string | undefined 
   return undefined;
 };
 
-/** `k.trim()` where `k` is the named identifier. */
-const isTrimCallOn = (ts: Ts, e: Node, name: string): boolean =>
-  ts.isCallExpression(e) &&
-  !e.questionDotToken &&
-  ts.isPropertyAccessExpression(e.expression) &&
-  e.expression.name.text === 'trim' &&
-  ts.isIdentifier(e.expression.expression) &&
-  e.expression.expression.text === name;
+/** `k.trim()` where `k` resolves to one of the key symbols. */
+const isTrimCallOn = (ctx: ProveContext, e: Node, symbols: ReadonlySet<Symbol>): boolean => {
+  const { ts, checker, canonical } = ctx;
+  return (
+    ts.isCallExpression(e) &&
+    !e.questionDotToken &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    e.expression.name.text === 'trim' &&
+    ts.isIdentifier(e.expression.expression) &&
+    (() => {
+      const s = canonical(checker.getSymbolAtLocation(e.expression.expression as import('typescript').Identifier));
+      return !!s && symbols.has(s);
+    })()
+  );
+};
 
 const isEmptyStringLiteral = (ts: Ts, n: Node): boolean => ts.isStringLiteralLike(n) && n.text === '';
 
@@ -330,7 +451,8 @@ const isEmptyStringLiteral = (ts: Ts, n: Node): boolean => ts.isStringLiteralLik
  * `k.trim().length === 0`). `k === ''` alone is NOT sufficient - it misses
  * whitespace-only keys, which the factory also rejects.
  */
-const isSufficientKeyTest = (ts: Ts, test: Node, name: string): boolean => {
+const isSufficientKeyTest = (ctx: ProveContext, test: Node, symbols: ReadonlySet<Symbol>): boolean => {
+  const { ts } = ctx;
   const disjuncts: Node[] = [];
   const collect = (n: Node): void => {
     if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
@@ -345,7 +467,7 @@ const isSufficientKeyTest = (ts: Ts, test: Node, name: string): boolean => {
   collect(test);
   return disjuncts.some((d) => {
     if (ts.isPrefixUnaryExpression(d) && d.operator === ts.SyntaxKind.ExclamationToken) {
-      return isTrimCallOn(ts, d.operand, name);
+      return isTrimCallOn(ctx, d.operand, symbols);
     }
     if (
       ts.isBinaryExpression(d) &&
@@ -353,11 +475,11 @@ const isSufficientKeyTest = (ts: Ts, test: Node, name: string): boolean => {
     ) {
       const l = d.left;
       const r = d.right;
-      if (isEmptyStringLiteral(ts, r) && isTrimCallOn(ts, l, name)) return true;
-      if (isEmptyStringLiteral(ts, l) && isTrimCallOn(ts, r, name)) return true;
+      if (isEmptyStringLiteral(ts, r) && isTrimCallOn(ctx, l, symbols)) return true;
+      if (isEmptyStringLiteral(ts, l) && isTrimCallOn(ctx, r, symbols)) return true;
       const lengthZero = (n: Node): boolean => ts.isNumericLiteral(n) && n.text === '0';
-      if (lengthZero(r) && ts.isPropertyAccessExpression(l) && l.name.text === 'length' && isTrimCallOn(ts, l.expression, name)) return true;
-      if (lengthZero(l) && ts.isPropertyAccessExpression(r) && r.name.text === 'length' && isTrimCallOn(ts, r.expression, name)) return true;
+      if (lengthZero(r) && ts.isPropertyAccessExpression(l) && l.name.text === 'length' && isTrimCallOn(ctx, l.expression, symbols)) return true;
+      if (lengthZero(l) && ts.isPropertyAccessExpression(r) && r.name.text === 'length' && isTrimCallOn(ctx, r.expression, symbols)) return true;
     }
     return false;
   });
@@ -381,8 +503,28 @@ const referencesName = (ts: Ts, node: Node, name: string): boolean => {
  * parity when the stamp (and the factory's own runtime check) is stripped in
  * production.
  */
-/** `Number.isFinite(k)` (optionally negated, possibly one disjunct of `||`) on the named identifier. */
-const isFiniteTest = (ts: Ts, test: Node, name: string): boolean => {
+/**
+ * A finiteness guard disjunct on one of the key symbols. Only the NEGATED
+ * form counts - `!Number.isFinite(x)` or `Number.isFinite(x) === false` - because
+ * the guard's branch must run when the value is INVALID. A bare positive
+ * `Number.isFinite(x)` disjunct throws on finite values and lets NaN through:
+ * wrong polarity, not a guard.
+ */
+const isFiniteTest = (ctx: ProveContext, test: Node, symbols: ReadonlySet<Symbol>): boolean => {
+  const { ts, checker, canonical } = ctx;
+  const isFiniteCallOn = (e: Node): boolean =>
+    ts.isCallExpression(e) &&
+    !e.questionDotToken &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    e.expression.name.text === 'isFinite' &&
+    ts.isIdentifier(e.expression.expression) &&
+    e.expression.expression.text === 'Number' &&
+    e.arguments.length === 1 &&
+    ts.isIdentifier(e.arguments[0]) &&
+    (() => {
+      const s = canonical(checker.getSymbolAtLocation(e.arguments[0] as import('typescript').Identifier));
+      return !!s && symbols.has(s);
+    })();
   const disjuncts: Node[] = [];
   const collect = (n: Node): void => {
     if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
@@ -396,27 +538,34 @@ const isFiniteTest = (ts: Ts, test: Node, name: string): boolean => {
   };
   collect(test);
   return disjuncts.some((d) => {
-    const e = ts.isPrefixUnaryExpression(d) && d.operator === ts.SyntaxKind.ExclamationToken ? d.operand : d;
-    return (
-      ts.isCallExpression(e) &&
-      !e.questionDotToken &&
-      ts.isPropertyAccessExpression(e.expression) &&
-      e.expression.name.text === 'isFinite' &&
-      ts.isIdentifier(e.expression.expression) &&
-      e.expression.expression.text === 'Number' &&
-      e.arguments.length === 1 &&
-      ts.isIdentifier(e.arguments[0]) &&
-      e.arguments[0].text === name
-    );
+    let e: Node = d;
+    let negated = false;
+    if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+      negated = true;
+      e = e.operand;
+    } else if (
+      ts.isBinaryExpression(e) &&
+      (e.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken || e.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken)
+    ) {
+      // `false` is a keyword token, not an identifier.
+      const isFalse = (n: Node): boolean => n.kind === ts.SyntaxKind.FalseKeyword;
+      const falseSide = isFalse(e.left) ? e.left : isFalse(e.right) ? e.right : undefined;
+      if (falseSide) {
+        negated = true;
+        e = falseSide === e.left ? e.right : e.left;
+      }
+    }
+    return negated && isFiniteCallOn(e);
   });
 };
 
 const findGuardWhere = (
-  ts: Ts,
+  ctx: ProveContext,
   stamp: Node,
-  names: readonly string[],
-  testOk: (test: Node, name: string) => boolean,
+  symbols: ReadonlySet<Symbol>,
+  testOk: (test: Node, symbols: ReadonlySet<Symbol>) => boolean,
 ): boolean => {
+  const { ts } = ctx;
   const source = stamp.getSourceFile();
   const stampPos = stamp.getStart(source);
   // Containers whose statements provably run before the stamp: the bodies of the
@@ -436,10 +585,8 @@ const findGuardWhere = (
     const walk = (node: Node): void => {
       if (found) return;
       if (ts.isIfStatement(node) && node.getStart(source) < stampPos) {
-        const hit = names.find(
-          (name) => referencesName(ts, node.expression, name) && testOk(node.expression, name),
-        );
-        if (hit !== undefined) {
+        const hit = referencesSymbol(ctx, node.expression, symbols) && testOk(node.expression, symbols);
+        if (hit) {
           // The guard must be UNCONDITIONAL: only blocks between the if and
           // its container root. A guard nested in another `if` (or a loop, a
           // try) may never run, so it proves nothing.
@@ -472,12 +619,12 @@ const findGuardWhere = (
 };
 
 /** A whitespace-aware emptiness guard (`if (!key.trim()) throw …`) before the stamp. */
-export const findKeyGuard = (ts: Ts, stamp: Node, names: readonly string[]): boolean =>
-  findGuardWhere(ts, stamp, names, (test, name) => isSufficientKeyTest(ts, test, name));
+export const findKeyGuard = (ctx: ProveContext, stamp: Node, symbols: ReadonlySet<Symbol>): boolean =>
+  findGuardWhere(ctx, stamp, symbols, (test, syms) => isSufficientKeyTest(ctx, test, syms));
 
-/** A finiteness guard (`if (!Number.isFinite(x)) throw …`) before the stamp. */
-export const findFiniteGuard = (ts: Ts, stamp: Node, names: readonly string[]): boolean =>
-  findGuardWhere(ts, stamp, names, (test, name) => isFiniteTest(ts, test, name));
+/** A negated finiteness guard (`if (!Number.isFinite(x)) throw …`) before the stamp. */
+export const findFiniteGuard = (ctx: ProveContext, stamp: Node, symbols: ReadonlySet<Symbol>): boolean =>
+  findGuardWhere(ctx, stamp, symbols, (test, syms) => isFiniteTest(ctx, test, syms));
 
 /** The key rule a factory applies at runtime (mirrors builder.ts / the emitted keyCodec encoder). */
 export type KeyRule = { kind: 'factory' } | { kind: 'bare' } | { kind: 'codec'; types: readonly string[] };
@@ -865,7 +1012,7 @@ export const makeStampProver = (ctx: ProveContext) => {
         const init = unwrapped(decl.initializer);
         if (ts.isCallExpression(init) && !init.questionDotToken) {
           const rule = keyRuleForCallee(init.expression);
-          if (rule.kind === 'codec') return proveKeyArgs(init.arguments, depth + 1, rule);
+          if (rule.kind === 'codec') return proveKeyArgs(init.arguments, depth + 1, rule, init);
         }
         if (ts.isIdentifier(init)) return codecConstVerdict(init, depth + 1);
       }
@@ -900,18 +1047,15 @@ export const makeStampProver = (ctx: ProveContext) => {
       const initReason = keyInitRefusal(ts, expr, binding as Node);
       if (initReason) return refuse(node, initReason);
       // A guard can only prove the value that reaches the stamp when the
-      // binding is immutable: a `let` reassigned after the check would ship a
-      // different, unguarded value. Parameters and const bindings (including
-      // const destructuring) are guardable.
-      const bindingNode = binding as Node;
-      let guardable = ts.isParameter(bindingNode);
-      if (ts.isBindingElement(bindingNode)) {
-        const vd = bindingNode.parent.parent;
-        guardable =
-          ts.isParameter(vd) || (ts.isVariableDeclaration(vd) && (vd.parent.flags & ts.NodeFlags.Const) !== 0);
-      } else if (ts.isVariableDeclaration(bindingNode)) {
-        guardable = (bindingNode.parent.flags & ts.NodeFlags.Const) !== 0;
-      }
+      // binding is IMMUTABLE: a `let` reassigned after the check, or a
+      // parameter that is assigned anywhere in its function, would ship a
+      // different, unguarded value. Guards also match by SYMBOL (below), so a
+      // shadowed or different binding's guard never counts for this key.
+      const keySymbols = keySymbolsOf(ctx, node, 0);
+      // Every symbol the guard may test must be immutable: `const key = raw`
+      // adds raw's symbol, and a reassigned `raw` would change the value after
+      // its own guard ran.
+      const immutable = keySymbols.size > 0 && [...keySymbols].every((s) => isImmutableSymbol(ctx, s));
       // A const bound to a literal is statically known: validate the literal
       // directly instead of asking for a runtime guard.
       const literal = constLiteralOf(ctx, node, 0);
@@ -930,12 +1074,21 @@ export const makeStampProver = (ctx: ProveContext) => {
         }
         // A dynamic number segment admits NaN/Infinity, which the codec encoder
         // rejects at runtime (E2E only once the stamp is stripped): require a
-        // recognizable finiteness guard that runs in BOTH modes.
-        if (want === 'number' && !findFiniteGuard(ts, expr, guardNamesOf(ctx, node, 0))) {
-          return refuse(
-            node,
-            `"${textOf(node)}" is a dynamic number key segment whose finiteness cannot be proven statically (a number type admits NaN and Infinity, which the codec rejects at runtime in the E2E lane only) - guard it before the stamp (e.g. if (!Number.isFinite(${node.text})) throw new Error(...)) so the check runs in both modes`,
-          );
+        // recognizable NEGATED finiteness guard (`if (!Number.isFinite(x)) throw`)
+        // on the same immutable binding, so the check runs in BOTH modes.
+        if (want === 'number') {
+          if (!immutable) {
+            return refuse(
+              node,
+              `"${textOf(node)}" is reassignable, so a finiteness guard cannot prove the number that reaches the stamp; make the segment a const or an unassigned parameter and guard it before the stamp`,
+            );
+          }
+          if (!findFiniteGuard(ctx, expr, keySymbols)) {
+            return refuse(
+              node,
+              `"${textOf(node)}" is a dynamic number key segment whose finiteness cannot be proven statically (a number type admits NaN and Infinity, which the codec rejects at runtime in the E2E lane only) - guard it before the stamp (e.g. if (!Number.isFinite(${node.text})) throw new Error(...)) so the check runs in both modes`,
+            );
+          }
         }
       }
       // A const bound to a proven codec-encoder call is valid by construction;
@@ -945,13 +1098,13 @@ export const makeStampProver = (ctx: ProveContext) => {
         if (codec) return codec;
       }
       if (rule.kind === 'factory' && typeIncludesString(ts, type)) {
-        if (!guardable) {
+        if (!immutable) {
           return refuse(
             node,
-            `"${textOf(node)}" is reassignable, so a guard cannot prove the value that reaches the stamp; make the key a const or parameter and validate it before the stamp`,
+            `"${textOf(node)}" is reassignable, so a guard cannot prove the value that reaches the stamp; make the key a const or an unassigned parameter and validate it before the stamp`,
           );
         }
-        if (!findKeyGuard(ts, expr, guardNamesOf(ctx, node, 0))) {
+        if (!findKeyGuard(ctx, expr, keySymbols)) {
           return refuse(
             node,
             `"${textOf(node)}" is a dynamic key whose validity the factory checks at runtime in the E2E lane only; the strict build removes the stamp and with it that check - validate explicitly before the stamp with an UNCONDITIONAL guard (e.g. if (!${node.text}.trim()) throw new Error(...)) so the check runs in both modes`,
@@ -981,13 +1134,13 @@ export const makeStampProver = (ctx: ProveContext) => {
     return refuse(node, `"${textOf(node)}" cannot be proven free of side effects; compute it into a const before the element`);
   };
 
-  const proveKeyArgs = (args: readonly Node[], depth: number, rule: KeyRule): ProveVerdict => {
+  const proveKeyArgs = (args: readonly Node[], depth: number, rule: KeyRule, callNode: Node): ProveVerdict => {
     for (const arg of args) {
       if (ts.isSpreadElement(arg)) return refuse(arg, 'a spread argument cannot be proven; pass the key parts explicitly');
     }
     if (rule.kind === 'codec' && args.length !== rule.types.length) {
       return refuse(
-        args[0] ?? args[args.length - 1],
+        args[0] ?? args[args.length - 1] ?? callNode,
         `key arity ${args.length} does not match the codec arity ${rule.types.length} - the E2E lane would throw while production strips the stamp`,
       );
     }
@@ -1002,7 +1155,7 @@ export const makeStampProver = (ctx: ProveContext) => {
   const keyRuleForCallee = (callee: Expression): KeyRule => {
     const node = unwrapped(callee);
     const path = staticChainPath(ts, node);
-    if (path && ctx.isGeneratedRegistryRoot(node) && path[0] === 'keys') {
+    if (path && ctx.isGeneratedRegistryRoot(node) && ctx.generatedRootExportName?.(node) === 'keys') {
       const types = codecTypesOf(ts, checker, node);
       if (types) return { kind: 'codec', types };
     }
@@ -1032,7 +1185,7 @@ export const makeStampProver = (ctx: ProveContext) => {
           const verdict = provePlain(arg, depth + 1);
           if (!verdict.ok) return verdict;
         }
-        return proveKeyArgs(call.arguments, depth, keyRuleForCallee(callee));
+        return proveKeyArgs(call.arguments, depth, keyRuleForCallee(callee), call);
       }
       return refuse(call, `"${textOf(call)}" calls code that cannot be proven free of side effects; compute it into a const before the element`);
     }
@@ -1055,7 +1208,7 @@ export const makeStampProver = (ctx: ProveContext) => {
         if (ts.isVariableDeclaration(decl) && decl.initializer) {
           const init = unwrapped(decl.initializer);
           if (ts.isCallExpression(init) && resolveHelper(init.expression) === 'defineTestId') {
-            return proveKeyArgs(call.arguments, depth, ruleFromDefineTestIdOptions(ts, init));
+            return proveKeyArgs(call.arguments, depth, ruleFromDefineTestIdOptions(ts, init), call);
           }
         }
       }
@@ -1074,7 +1227,7 @@ export const makeStampProver = (ctx: ProveContext) => {
         );
       }
       if (ctx.isGeneratedRegistryRoot(callee) || ctx.chainRootsAtHandwrittenRegistry(callee)) {
-        return proveKeyArgs(call.arguments, depth, keyRuleForCallee(callee));
+        return proveKeyArgs(call.arguments, depth, keyRuleForCallee(callee), call);
       }
       return refuse(
         call,
