@@ -56,6 +56,9 @@ test('the packed release candidate works end to end in a clean consumer', async 
     cpSync(installed, keep, { recursive: true, dereference: true });
     rmSync(join(consumer, 'node_modules/@playwright-elements'), { recursive: true, force: true });
     cpSync(join(prepareToolchain(), 'node_modules'), join(consumer, 'node_modules'), { recursive: true, dereference: false });
+    // The toolchain layer leaves a symlink to this package; Node 22's cpSync
+    // cannot copy a directory onto a symlink (ENOTDIR), so replace the link.
+    rmSync(installed, { recursive: true, force: true });
     cpSync(keep, installed, { recursive: true, dereference: true });
     expect(existsSync(join(installed, 'lib/vite/index.js'))).toBe(true);
     expect(existsSync(join(installed, 'lib/stamp.js'))).toBe(true);
