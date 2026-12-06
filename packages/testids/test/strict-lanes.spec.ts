@@ -158,6 +158,15 @@ const withoutTextContent = (text: string): string =>
  */
 const USES_ATTRIBUTE = /data-testid\s*[=:]|["'`]data-testid["'`]/;
 
+/**
+ * The rest-exclusion pattern (`{ 'data-testid': _t, ...rest }`) legitimately
+ * carries the quoted name as a destructuring binding KEY (identifier value);
+ * that emits no attribute, so those occurrences are stripped before the use
+ * check. An object-literal property (`{ 'data-testid': 'x' }`) is a real
+ * attribute write and is NOT stripped.
+ */
+const KEY_POSITION_NAME = /([{,]\s*)["'`]data-testid["'`]\s*:\s*[A-Za-z_$][\w$]*/g;
+
 const assertLane = (
   lane: string,
   result: { status: number; output: string },
@@ -205,7 +214,7 @@ for (const { name, manifest } of fixtures) {
       assertLane('e2e', e2e, manifest.expect.e2e ?? { build: 'ok' });
 
       const prodArtifact = prod.status === 0 ? withoutTextContent(withoutComments(distText(app.dir, 'prod'))) : '';
-      expect(USES_ATTRIBUTE.test(prodArtifact), 'production artifact must carry no test attribute use').toBe(false);
+      expect(USES_ATTRIBUTE.test(prodArtifact.replace(KEY_POSITION_NAME, '$1')), 'production artifact must carry no test attribute use').toBe(false);
       for (const marker of manifest.expect.forbiddenInProd ?? []) {
         expect(prodArtifact, `production artifact must not contain "${marker}"`).not.toContain(marker);
       }

@@ -513,7 +513,7 @@ test.describe('the narrow stamp argument contract', () => {
 
     const code = await rewritten(
       {
-        'src/App.tsx': "function testIdProps(id: unknown) { return { title: String(id) }; }\n\nconst Card = ({ ...rest }: object) => <section {...rest} />;\n\nexport const App = () => <Card {...testIdProps('app-hero')} />;\n",
+        'src/App.tsx': "function testIdProps(id: unknown) { return { title: String(id) }; }\n\nconst Card = ({ 'data-testid': _t, ...rest }: object) => <section {...rest} />;\n\nexport const App = () => <Card {...testIdProps('app-hero')} />;\n",
       },
       'src/App.tsx',
     );
@@ -657,6 +657,190 @@ export const App = () => <h1 {...testIdProps(retryId(key))}>a</h1>;
     });
     expect(bad.failure).toContain('SIDE_EFFECT');
     expect(bad.failure).toContain('segment');
+  });
+
+  test('a guard inside a conditional branch proves nothing; a reassigned let key is refused too', async () => {
+    const conditional = await analyse({
+      ...DECL,
+      'src/App.tsx': APP(`export const App = ({ row }: { row: { id: string } }) => {
+  const key: string = row.id;
+  if (row.id.length > 100) {
+    if (!key.trim()) throw new Error('empty key');
+  }
+  return <h1 {...testIdProps(retryId(key))}>a</h1>;
+};`),
+    });
+    expect(conditional.failure).toContain('SIDE_EFFECT');
+    expect(conditional.failure).toContain('UNCONDITIONAL guard');
+
+    const reassigned = await analyse({
+      ...DECL,
+      'src/App.tsx': APP(`export const App = ({ row }: { row: { id: string; alt: string } }) => {
+  let key = row.alt;
+  if (!key.trim()) throw new Error('empty key');
+  key = row.id;
+  return <h1 {...testIdProps(retryId(key))}>a</h1>;
+};`),
+    });
+    expect(reassigned.failure).toContain('SIDE_EFFECT');
+    expect(reassigned.failure).toContain('reassignable');
+
+    // Control: an unconditional guard on a const still passes.
+    const control = await rewritten(
+      {
+        ...DECL,
+        'src/App.tsx': APP(`export const App = ({ row }: { row: { id: string } }) => {
+  const key: string = row.id;
+  if (!key.trim()) throw new Error('empty key');
+  return <h1 {...testIdProps(retryId(key))}>a</h1>;
+};`),
+      },
+      'src/App.tsx',
+    );
+    expect(control).toContain('<h1 >a</h1>');
+    assertParses(control);
+  });
+
+  test('a closure called through a const alias still hides the early read (TDZ via alias)', async () => {
+    const analysis = await analyse({
+      ...DECL,
+      'src/App.tsx': APP(`export const App = () => {
+  function render() {
+    return <h1 {...testIdProps(retryId(key))}>a</h1>;
+  }
+  const launch = render;
+  const view = launch();
+  const key = 'w1';
+  return view;
+};`),
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('temporal dead zone');
+  });
+
+  test('a call inside the registry path is refused (ids.app.retry(key())[0])', async () => {
+    const analysis = await analyse({
+      'src/testIds/registry.generated.ts': REGISTRY,
+      'src/testIds/index.ts': "export * from '@/testIds/registry.generated';\n",
+      'src/App.tsx': `${IMPORTS}let label = 'Before';\nfunction key() { label = 'Changed'; return 'w1'; }\n\nexport const App = () => <h1 {...testIdProps(ids.card.shell(key())[0] as never)}>{label}</h1>;\n`,
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('fully static registry path');
+  });
+
+  test('a declaration whose literal VALUE is invalid at runtime is refused, not removed', async () => {
+    const analysis = await analyse({
+      'src/App.tsx': `import { defineTestId, testIdProps } from '@playwright-elements/testids';\nconst id = defineTestId('app.root', { value: '' });\nexport const App = () => <h1 {...testIdProps(id)}>a</h1>;\n`,
+    });
+    expect(analysis.failure).toContain('SIDE_EFFECT');
+    expect(analysis.failure).toContain('non-empty string');
+
+    const badType = await analyse({
+      'src/App.tsx': `import { defineTestId, testIdProps } from '@playwright-elements/testids';\nconst id = defineTestId('app.root', { type: 'nope' });\nexport const App = () => <h1 {...testIdProps(id)}>a</h1>;\n`,
+    });
+    expect(badType.failure).toContain('SIDE_EFFECT');
+    expect(badType.failure).toContain("'static', 'factory' or 'bare'");
+
+    // Control: a valid literal value passes and the declaration is removed.
+    const control = await rewritten(
+      {
+        'src/App.tsx': `import { defineTestId, testIdProps } from '@playwright-elements/testids';\nconst id = defineTestId('app.root', { value: 'app-root' });\nexport const App = () => <h1 {...testIdProps(id)}>a</h1>;\n`,
+      },
+      'src/App.tsx',
+    );
+    expect(control).toContain('<h1 >a</h1>');
+    expect(control).not.toContain('defineTestId');
+    assertParses(control);
+  });
+
+  test('a rest spread on a DOM element must bind the reserved attribute out; a nested opaque spread in a literal is refused', async () => {
+    const plainRest = await refusal({
+      'src/App.tsx': "export const App = (props: Record<string, unknown>) => {\n  const { title, ...rest } = props;\n  return <h1 {...rest}>a</h1>;\n};\n",
+    });
+    expect(diagnostics(plainRest).join('\n')).toContain('UNSAFE_SPREAD');
+
+    const excludedRest = await rewritten(
+      {
+        'src/App.tsx': "export const App = (props: Record<string, unknown>) => {\n  const { title, 'data-testid': _t, ...rest } = props;\n  return <h1 {...rest}>a</h1>;\n};\n",
+      },
+      'src/App.tsx',
+    );
+    expect(excludedRest).toContain('<h1 {...rest}>a</h1>');
+    assertParses(excludedRest);
+
+    const nested = await refusal({
+      'src/App.tsx': "const attrs = Object.fromEntries([['x', 'y']]) as Record<string, unknown>;\nexport const App = () => <h1 {...{ title: 'safe', ...attrs }}>a</h1>;\n",
+    });
+    expect(diagnostics(nested).join('\n')).toContain('UNSAFE_SPREAD');
+
+    // Control: a fully literal nested spread is fine.
+    const nestedLiteral = await rewritten(
+      {
+        'src/App.tsx': "export const App = () => <h1 {...{ title: 'safe', ...{ id: 'x' } }}>a</h1>;\n",
+      },
+      'src/App.tsx',
+    );
+    expect(nestedLiteral).toContain("id: 'x'");
+    assertParses(nestedLiteral);
+  });
+
+  test('a dynamic number codec segment needs a Number.isFinite guard; the codec resolves by the leaf segment', async () => {
+    const SIBLING_REGISTRY = [
+      '// Generated by generate-registry. Edit the defineTestId declarations to update this file.',
+      "import { assertNoPrefixCollisions, factory, sid } from '@playwright-elements/testids/builder'",
+      '',
+      'export const ids = {',
+      '  app: {',
+      '    alpha: factory<"app.alpha">("app-alpha"),',
+      '    beta: factory<"app.beta">("app-beta"),',
+      '  },',
+      '} as const',
+      '',
+      'assertNoPrefixCollisions(ids)',
+      '',
+      'function encodeKeyV1(parts: readonly (string | number)[], types: readonly (\'string\' | \'number\')[]): string {',
+      "  if (parts.length !== types.length) throw new TypeError('Invalid test ID key arity')",
+      "  return 'v1' + types.map((type, index) => { const part = parts[index]; if (typeof part !== type || (typeof part === 'number' && !Number.isFinite(part))) throw new TypeError('Invalid test ID key segment'); const value = Object.is(part, -0) ? '-0' : String(part); return type[0] + value.length + ':' + value }).join('')",
+      '}',
+      'export const keys = {',
+      '  app: {',
+      "    alpha: (...parts: [string]) => encodeKeyV1(parts, ['string']),",
+      "    beta: (...parts: [string, number]) => encodeKeyV1(parts, ['string', 'number']),",
+      '  },',
+      '} as const',
+      '',
+    ].join('\n');
+    const files = {
+      'src/testIds/registry.generated.ts': SIBLING_REGISTRY,
+      'src/testIds/index.ts': "export * from '@/testIds/registry.generated';\n",
+      'src/testIds/declarations.ts': "import { defineTestId } from '@playwright-elements/testids';\nexport const alphaId = defineTestId('app.alpha', { type: 'factory', keyCodec: ['string'] });\nexport const betaId = defineTestId('app.beta', { type: 'factory', keyCodec: ['string', 'number'] });\n",
+    };
+    const app = (body: string) => `import { testIdProps } from '@playwright-elements/testids';\nimport { alphaId, betaId } from './testIds/declarations';\nimport { keys } from '@/testIds';\n\n${body}\n`;
+
+    // Leaf scheme: beta's codec is ['string','number'], not alpha's ['string'].
+    const sibling = await rewritten(
+      { ...files, 'src/App.tsx': app(`export const App = () => {\n  const key = keys.app.beta('w1', 1);\n  return <h1 {...testIdProps(betaId(key))}>a</h1>;\n};`) },
+      'src/App.tsx',
+    );
+    expect(sibling).toContain('<h1 >a</h1>');
+    assertParses(sibling);
+
+    // Dynamic number segment without a finiteness guard: refused.
+    const unguarded = await analyse({
+      ...files,
+      'src/App.tsx': app(`export const App = ({ n }: { n: number }) => {\n  const key = keys.app.beta('w1', n);\n  return <h1 {...testIdProps(betaId(key))}>a</h1>;\n};`),
+    });
+    expect(unguarded.failure).toContain('SIDE_EFFECT');
+    expect(unguarded.failure).toContain('NaN');
+
+    // With a recognizable Number.isFinite guard: passes.
+    const guarded = await rewritten(
+      { ...files, 'src/App.tsx': app(`export const App = ({ n }: { n: number }) => {\n  if (!Number.isFinite(n)) throw new Error('finite');\n  const key = keys.app.beta('w1', n);\n  return <h1 {...testIdProps(betaId(key))}>a</h1>;\n};`) },
+      'src/App.tsx',
+    );
+    expect(guarded).toContain('Number.isFinite');
+    expect(guarded).toContain('<h1 >a</h1>');
+    assertParses(guarded);
   });
 
   test('a key binding read before its initialization (TDZ) is refused; initialized before the call it passes', async () => {
@@ -846,15 +1030,15 @@ test.describe('the JSX spread rule', () => {
     }
   });
 
-  test('opaque spreads on components are allowed through (forwarding), and a rest projection on a DOM element is allowed', async () => {
+  test('opaque spreads on components are allowed through (forwarding), and a rest projection on a DOM element is allowed when it binds the reserved key out', async () => {
     const code = await rewritten(
       {
-        'src/App.tsx': `const Card = ({ ...rest }: Record<string, unknown>) => <section {...rest} />;
+        'src/App.tsx': `const Card = ({ 'data-testid': _t, ...rest }: Record<string, unknown>) => <section {...rest} />;
 export const App = (props: Record<string, unknown>) => {
   const local = { title: 'ok' };
   const pick = () => local;
   const cond = true;
-  const { id, ...rest } = props;
+  const { id, 'data-testid': _t2, ...rest } = props;
   return (
     <main>
       <Card {...props} />
@@ -877,7 +1061,7 @@ export const App = (props: Record<string, unknown>) => {
   test('a write into a rest spread with an unknown key is refused', async () => {
     const lines = await refusal({
       'src/App.tsx': `export const App = (props: Record<string, unknown>) => {
-  const { id, ...rest } = props;
+  const { id, 'data-testid': _t, ...rest } = props;
   const k = Math.random() > 0.5 ? 'data-testid' : 'title';
   rest[k] = 'marker';
   return <div {...rest} />;

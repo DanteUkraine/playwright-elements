@@ -466,6 +466,17 @@ test.describe('the documented consumer scan (hasTestIdAttr)', () => {
     expect(has('<textarea>x</textarea><div data-testid>')).toBe(true);
   });
 
+  test('a longer close-tag name does not end raw text, and noscript content is scanned', () => {
+    const has = scan();
+    // `</textarea-preview>` is a DIFFERENT tag: the textarea stays open, so the
+    // div inside is text — Chromium reports 0 attributes.
+    expect(has('<textarea>x</textarea-preview><div data-testid="x"></div></textarea>')).toBe(false);
+    // noscript IS scanned: with scripting disabled its content is DOM (1 attribute).
+    expect(has('<body><noscript><div data-testid="x"></div></noscript></body>')).toBe(true);
+    // A real close tag with attributes still ends the raw text.
+    expect(has('<textarea>x</textarea foo><div data-testid="y">')).toBe(true);
+  });
+
   test('the whole documented snippet compiles under tsc --strict against the installed vite types', async () => {
     test.setTimeout(300_000);
     const text = readFileSync(DOC, 'utf8');
