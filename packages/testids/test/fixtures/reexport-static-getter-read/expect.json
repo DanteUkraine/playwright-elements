@@ -1,0 +1,20 @@
+{
+  "title": "a static getter read at module evaluation keeps the re-exporting module running in both lanes",
+  "status": "fixed",
+  "reason": "`const boot = Init.boot` runs the getter when the module is imported; the read counted as inert, so production showed Original where E2E showed Initialized",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "title": "Initialized"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    }
+  }
+}

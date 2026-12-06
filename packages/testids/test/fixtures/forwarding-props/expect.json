@@ -1,0 +1,33 @@
+{
+  "title": "the verified omitTestIdAttribute helper is the allowed forwarding on a DOM element; a statically readable key is policed, an opaque spread on a DOM element is refused",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "main span": "Ready",
+      "button": "Send"
+    },
+    "attributes": {
+      "main span": "app-hero"
+    },
+    "parity": {
+      "main div": {
+        "class": "card",
+        "aria-label": "panel"
+      },
+      "button": {
+        "class": "btn",
+        "data-own-id": "p1",
+        "type": "button"
+      }
+    },
+    "forbiddenInProd": [
+      "app-hero"
+    ]
+  }
+}

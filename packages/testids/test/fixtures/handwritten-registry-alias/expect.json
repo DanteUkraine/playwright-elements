@@ -1,0 +1,22 @@
+{
+  "title": "a hand-written sid registry read through a const alias is membership, not business code: the alias leaves the production bundle",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-legacy"
+    },
+    "forbiddenInProd": [
+      "app-legacy",
+      "testIdProps"
+    ]
+  }
+}

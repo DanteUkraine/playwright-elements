@@ -15,6 +15,7 @@
  * @packageDocumentation
  */
 
+import { DEFAULT_TEST_ID_ATTRIBUTE } from './attribute';
 import { testIds, quote } from './strippable';
 import type { TestId, IdFactory } from './builder';
 
@@ -57,11 +58,11 @@ export const testIdSelector = (id: TestId | string, attr?: string): string =>
 export const testIdPrefixSelector = (factory: IdFactory, attr?: string): string => {
   if (!factory.prefix) {
     throw new Error(
-      `${attr ?? 'data-testid'}: prefixSelector requires a non-empty prefix`,
+      `${attr ?? DEFAULT_TEST_ID_ATTRIBUTE}: prefixSelector requires a non-empty prefix`,
     );
   }
   const quoted = quote(`${factory.prefix}-`);
-  return `[${attr ?? 'data-testid'}^=${quoted}]`;
+  return `[${attr ?? DEFAULT_TEST_ID_ATTRIBUTE}^=${quoted}]`;
 };
 
 /**
@@ -79,7 +80,7 @@ export const testIdPrefixSelector = (factory: IdFactory, attr?: string): string 
  * @returns CSS attribute selector string
  */
 export const testIdContainsSelector = (fragment: string, attr?: string): string =>
-  `[${attr ?? 'data-testid'}*=${quote(fragment)}]`;
+  `[${attr ?? DEFAULT_TEST_ID_ATTRIBUTE}*=${quote(fragment)}]`;
 
 /**
  * Builds a CSS attribute selector matching any test ID ending with a suffix.
@@ -96,4 +97,4 @@ export const testIdContainsSelector = (fragment: string, attr?: string): string 
  * @returns CSS attribute selector string
  */
 export const testIdEndsWithSelector = (suffix: string, attr?: string): string =>
-  `[${attr ?? 'data-testid'}$=${quote(suffix)}]`;
+  `[${attr ?? DEFAULT_TEST_ID_ATTRIBUTE}$=${quote(suffix)}]`;

@@ -1,0 +1,22 @@
+{
+  "title": "a getter installed through a chain of aliases is still a getter",
+  "status": "fixed",
+  "reason": "`const a = row; const b = a; Object.defineProperty(b, 'id', …)` writes into row's object through two hops; a single-hop alias scan missed it, and production showed Before where E2E showed Read",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Read"
+    },
+    "attributes": {
+      "h1": "app-retry-w2"
+    }
+  }
+}

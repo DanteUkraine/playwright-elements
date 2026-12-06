@@ -1,0 +1,29 @@
+{
+  "$comment": "Ratchet for test/ci/check-test-traceability.sh and test/ci/check-no-skip.sh. Entries here are KNOWN gaps, not permissions: they may only shrink. Adding an entry requires a reviewer to accept an untested public element or a conditional skip. when an element becomes tested, remove it here in the same commit - both guards fail on a stale baseline.",
+  "untested": [],
+  "conditionalSkips": {},
+  "coverage": [
+    {
+      "name": "vite adapter (strict)",
+      "prefix": "packages/testids/lib/vite/",
+      "min": 90,
+      "target": 91
+    },
+    {
+      "name": "cli (generate-registry)",
+      "prefix": "packages/testids/lib/cli/",
+      "min": 95,
+      "target": 95
+    },
+    {
+      "name": "browser modules",
+      "prefix": "packages/testids/src/",
+      "exclude": [
+        "packages/testids/src/cli/",
+        "packages/testids/src/vite/"
+      ],
+      "min": 98,
+      "target": 95
+    }
+  ]
+}

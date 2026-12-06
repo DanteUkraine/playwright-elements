@@ -1,0 +1,21 @@
+{
+  "title": "a dynamic number codec segment admits NaN/Infinity, which the encoder rejects at runtime: without a Number.isFinite guard the strict build refuses",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-v1s2:w1n2:42"
+    }
+  }
+}

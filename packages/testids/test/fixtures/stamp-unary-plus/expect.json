@@ -1,0 +1,22 @@
+{
+  "title": "unary plus inside a stamp: strict refuses, the E2E lane keeps the coercion",
+  "status": "fixed",
+  "reason": "`+value` is a ToPrimitive on an object, so removing the stamp removed the valueOf() call; production showed Before where E2E showed Coerced",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Coerced"
+    },
+    "attributes": {
+      "h1": "app-retry-7"
+    }
+  }
+}

@@ -20,6 +20,7 @@
  */
 
 import type { TestId, IdFactory } from './builder';
+import { DEFAULT_TEST_ID_ATTRIBUTE } from './attribute';
 
 /**
  * R2/R3/R4 — the ONE decision, made once at module scope.
@@ -59,11 +60,32 @@ export const TEST_IDS_ENABLED: boolean =
 const NOTHING: Readonly<Record<string, string>> = Object.freeze({});
 
 /**
- * Quote a value for a CSS attribute selector. Escapes backslashes and
- * double-quotes, then wraps in double quotes.
+ * Quote a value for a CSS attribute selector.
+ *
+ * A CSS string may not contain a raw control character: a literal newline in
+ * the value made `querySelector` throw a SyntaxError in every engine while the
+ * attribute itself was perfectly legal, so control characters (U+0001–U+001F,
+ * U+007F) are written as `\XX ` hex escapes. Backslashes and double-quotes are
+ * escaped as before. The ID's own bytes never change — only their CSS spelling —
+ * so the selector still matches the exact attribute value. U+0000 is the one
+ * exception: it has no CSS spelling at all (`\00` decodes to U+FFFD), so `quote`
+ * throws instead of emitting a selector that would match the wrong element.
  */
-export const quote = (value: string): string =>
-  `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+export const quote = (value: string): string => {
+  // U+0000 has no CSS spelling: a `\00` hex escape decodes to U+FFFD per the
+  // CSS spec, so the escaped selector would match a DIFFERENT attribute value
+  // (the one containing U+FFFD). No attribute selector can express NUL, so the
+  // value is rejected explicitly instead of producing a wrong selector.
+  if (value.includes('\x00')) {
+    throw new Error(
+      'a CSS attribute selector cannot express U+0000: a `\\00` hex escape decodes to U+FFFD, so the selector would match the wrong element; remove the NUL from the test ID',
+    );
+  }
+  return `"${value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/[\x01-\x1f\x7f]/g, (char) => `\\${char.charCodeAt(0).toString(16).padStart(2, '0')} `)}"`;
+};
 
 /**
  * A strippable attribute handler. Created by `createStrippableAttribute`.
@@ -168,7 +190,46 @@ export const createStrippableAttribute = <Name extends string = string>(
 // ---------------------------------------------------------------------------
 
 /** Canonical strippable attribute for `data-testid`. */
-export const testIds = createStrippableAttribute('data-testid');
+export const testIds = createStrippableAttribute(DEFAULT_TEST_ID_ATTRIBUTE);
+
+/**
+ * Verified forwarding helper for DOM elements: returns `props` unchanged when
+ * test IDs are enabled (the E2E lane), and a shallow copy WITHOUT the reserved
+ * attribute — compared case-insensitively, because the HTML parser lowercases
+ * attribute names, so `DATA-TESTID` renders as `data-testid` — when stripping
+ * is on (production). Spread it directly on a DOM element:
+ *
+ * ```tsx
+ * function Card({ title, ...rest }: Props) {
+ *   return <h1 title={title} {...omitTestIdAttribute(rest)}>Ready</h1>;
+ * }
+ * ```
+ *
+ * The strict Vite adapter recognizes this call by symbol and allows the
+ * spread on a DOM element; every other opaque or rest spread there is
+ * refused (`UNSAFE_SPREAD`), because no static analysis can exclude the
+ * reserved key under a runtime-computed name. Prop order, getters, `ref`,
+ * handlers and ARIA props are preserved (a spread reads them the same way).
+ *
+ * @param props - The props object to forward
+ * @param attribute - The reserved attribute name (defaults to `data-testid`)
+ * @param strip - Force stripping on. The strict Vite adapter passes `true` in
+ *   production builds, because the runtime flag is not folded the same way by
+ *   every bundler; defaults to the runtime `TEST_IDS_ENABLED` flag.
+ */
+export const omitTestIdAttribute = <P extends object>(
+  props: P,
+  attribute: string = DEFAULT_TEST_ID_ATTRIBUTE,
+  strip: boolean = !TEST_IDS_ENABLED,
+): P => {
+  if (!strip) return props;
+  const reserved = attribute.toLowerCase();
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(props)) {
+    if (key.toLowerCase() !== reserved) out[key] = (props as Record<string, unknown>)[key];
+  }
+  return out as P;
+};
 
 /**
  * A5 — factory for a configurable attribute name. Returns the bound helpers

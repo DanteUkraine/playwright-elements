@@ -1,0 +1,22 @@
+{
+  "title": "an accessor installed with Object.defineProperty after the literal",
+  "status": "fixed",
+  "reason": "the constant was still holding its initialiser textually, so the read looked like plain data while `Object.defineProperty` had replaced the field with a getter",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Read"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

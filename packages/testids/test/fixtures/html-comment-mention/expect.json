@@ -1,0 +1,19 @@
+{
+  "title": "a comment that mentions the attribute is not an attribute",
+  "status": "fixed",
+  "reason": "`<!-- For test IDs, data-testid is assigned by JSX. -->` failed the entry check, so a correct build was refused for a comment",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    }
+  }
+}

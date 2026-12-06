@@ -1,0 +1,24 @@
+{
+  "title": "a spread whose value is chosen by a conditional expression",
+  "status": "fixed",
+  "reason": "only a bare literal or identifier was followed, so `{...(ready ? attrs() : {})}` produced no member to inspect and the attribute reached the DOM",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "UNSAFE_SPREAD",
+        "RAW_ATTRIBUTE",
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "runtime-marker"
+    }
+  }
+}

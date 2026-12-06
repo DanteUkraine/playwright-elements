@@ -1,0 +1,20 @@
+{
+  "title": "a computed class member name in a re-exporting module keeps running in both lanes",
+  "status": "fixed",
+  "reason": "`class Init { [(document.title = ..., 'key')]() {} }` computes the member name when the class is defined, even for an instance member; the module counted as declaration-only",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "title": "Initialized"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    }
+  }
+}

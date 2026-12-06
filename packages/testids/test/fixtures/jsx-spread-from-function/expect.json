@@ -1,0 +1,24 @@
+{
+  "title": "a spread built by a local helper with a runtime key is refused",
+  "status": "fixed",
+  "reason": "`<h1 {...attrs()}>` returned `{ [key]: ... }` with `key` joined at runtime: the literal was not inspected, the build exited 0 and Chromium found the attribute",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "UNSAFE_SPREAD",
+        "RAW_ATTRIBUTE",
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    }
+  }
+}

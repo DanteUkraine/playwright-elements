@@ -1,0 +1,12 @@
+{
+  "title": "a module reached only through a stamp keeps its side effect in both lanes",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-hero" },
+    "parity": { "html": { "data-boot": "initialized" } },
+    "forbiddenInProd": ["app-hero", "testIdProps"]
+  }
+}

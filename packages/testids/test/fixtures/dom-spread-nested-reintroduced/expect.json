@@ -1,0 +1,24 @@
+{
+  "title": "a key written into a rest object after its declaration is refused even when the rest is spread NESTED inside a literal on a DOM element (same rule as a direct spread)",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE",
+        "UNSAFE_SPREAD"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h1": "nested-reintroduced-marker",
+      "h2": "app-root"
+    }
+  }
+}

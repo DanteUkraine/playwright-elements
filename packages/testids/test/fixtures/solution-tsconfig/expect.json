@@ -1,0 +1,24 @@
+{
+  "title": "a solution-style root tsconfig must not switch the analysis off",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "raw-marker"
+    },
+    "forbiddenInProd": [
+      "raw-marker"
+    ]
+  }
+}

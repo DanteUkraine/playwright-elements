@@ -1,0 +1,26 @@
+{
+  "title": "a write to a named non-attribute key of a spread object is safe: both lanes keep it",
+  "status": "fixed",
+  "reason": "`attrs.title = 'updated'` cannot add data-testid; a scan that refused every write blocked a valid build with zero test attributes in production",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h2": "app-retry-w1"
+    },
+    "parity": {
+      "h1": {
+        "aria-label": "panel",
+        "title": "updated"
+      }
+    }
+  }
+}

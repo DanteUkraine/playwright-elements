@@ -1,0 +1,9 @@
+{
+  "title": "a module imported with ?raw ships its source, so the build refuses it",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["UNANALYZED_MODULE"] },
+    "e2e": { "build": "ok" },
+    "text": { "pre": "raw-loaded" }
+  }
+}

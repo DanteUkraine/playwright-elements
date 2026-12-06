@@ -1,0 +1,12 @@
+{
+  "title": "a CSS class that spells the test ID value is not a residue",
+  "status": "fixed",
+  "reason": "the artifact scan searched for the value literal, so `className=\"app-root\"` looked like a surviving test ID",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "main": "ready" },
+    "parity": { "main": { "class": "app-root", "id": "board-root" } },
+    "forbiddenInProd": ["app-hero", "defineTestId"]
+  }
+}

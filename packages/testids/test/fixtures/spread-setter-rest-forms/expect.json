@@ -1,0 +1,32 @@
+{
+  "title": "spread writes that run an attribute-adding setter or hit a rest parameter — element access, Reflect.set, a shorthand-method descriptor, a helper call in the setter, and items[1] — fail the strict build",
+  "status": "fixed",
+  "reason": "every spelling of the write runs the setter (`attrs['title'] = v`, `Reflect.set(attrs, 'title', v)`), a descriptor may spell `set` as a shorthand method, the setter's effect can pass through a local helper (`writeMarker(this)`), and a rest parameter maps `items[1]` to the second argument",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "one",
+      "h2": "two",
+      "h3": "three",
+      "h4": "four",
+      "h5": "five",
+      "h6": "six"
+    },
+    "attributes": {
+      "h1": "element-marker",
+      "h2": "reflect-marker",
+      "h3": "shorthand-marker",
+      "h4": "helper-marker",
+      "h5": "rest-marker",
+      "h6": "app-retry-w1"
+    }
+  }
+}

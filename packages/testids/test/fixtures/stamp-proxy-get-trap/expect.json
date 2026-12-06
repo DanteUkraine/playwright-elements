@@ -1,0 +1,22 @@
+{
+  "title": "a read off a Proxy runs the get trap: strict refuses, the E2E lane keeps it",
+  "status": "fixed",
+  "reason": "`retryId(row.id)` with `row = new Proxy(...)` deletes the trap call with the stamp; production showed Before where E2E showed ProxyGet",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "ProxyGet"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

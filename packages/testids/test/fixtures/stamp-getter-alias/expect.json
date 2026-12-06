@@ -1,0 +1,22 @@
+{
+  "title": "a getter installed through an alias of the stamped object is still a getter",
+  "status": "fixed",
+  "reason": "`Object.defineProperty(alias, ...)` mutates the object `row` holds; matching only the literal's own binding missed it, and production showed Before where E2E showed Read",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Read"
+    },
+    "attributes": {
+      "h1": "app-retry-w2"
+    }
+  }
+}

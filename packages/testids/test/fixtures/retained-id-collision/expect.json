@@ -1,0 +1,13 @@
+{
+  "title": "application data that spells the test ID value is not a residue",
+  "status": "fixed",
+  "reason": "the artifact scan searched for the value literal, so the app's own comparison string (`echo === 'app-hero'`) looked like a leaked test ID; a value the application also carries as data is not evidence, while the attribute name stays absolutely refused",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-hero" },
+    "requiredInProd": ["app-hero"],
+    "forbiddenInProd": ["data-testid", "defineTestId"]
+  }
+}

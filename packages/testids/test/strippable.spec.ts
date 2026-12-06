@@ -2,6 +2,8 @@ import { test, expect } from '@playwright/test';
 import {
   createStrippableAttribute,
   createTestIds,
+  omitTestIdAttribute,
+  quote,
   testIds,
   TEST_IDS_ENABLED,
 } from '../src/strippable';
@@ -141,5 +143,59 @@ test.describe('createStrippableAttribute', () => {
       const attr = createStrippableAttribute('data-testid', { enabled: true });
       expect(attr.selector('back\\slash')).toBe('[data-testid="back\\\\slash"]');
     });
+  });
+});
+
+test.describe('quote (CSS attribute selector value)', () => {
+  test('wraps the value in double quotes', () => {
+    expect(quote('plain')).toBe('"plain"');
+    expect(quote('')).toBe('""');
+  });
+
+  test('escapes backslashes before quotes, so the selector stays parseable', () => {
+    expect(quote('say "hi"')).toBe('"say \\"hi\\""');
+    // Backslash first: quoting 'a\"' must not leave a dangling escape.
+    expect(quote('back\\slash')).toBe('"back\\\\slash"');
+    expect(quote('mixed\\"x')).toBe('"mixed\\\\\\"x"');
+  });
+
+  test('matches the escaping used by a strippable selector', () => {
+    const attr = createStrippableAttribute('data-testid', { enabled: true });
+    expect(attr.selector('id"q')).toBe(`[data-testid=${quote('id"q')}]`);
+  });
+});
+
+test.describe('omitTestIdAttribute (verified forwarding helper)', () => {
+  test('strip=true removes the reserved key case-insensitively and keeps the rest in order', () => {
+    const out = omitTestIdAttribute({ title: 'a', 'data-testid': 'x', 'DATA-TESTID': 'y', 'Data-TestId': 'z', id: 'b' }, 'data-testid', true);
+    expect(out).toEqual({ title: 'a', id: 'b' });
+    expect(Object.keys(out)).toEqual(['title', 'id']);
+  });
+
+  test('strip=false (the runtime default when enabled) returns the same object', () => {
+    const props = { 'data-testid': 'x', title: 'a' };
+    expect(omitTestIdAttribute(props, 'data-testid', false)).toBe(props);
+  });
+
+  test('the default flag keeps props when test IDs are enabled', () => {
+    const props = { 'data-testid': 'x', title: 'a' };
+    const out = omitTestIdAttribute(props);
+    if (TEST_IDS_ENABLED) expect(out).toBe(props);
+    else expect(out).toEqual({ title: 'a' });
+  });
+
+  test('a custom attribute is stripped, others kept', () => {
+    const out = omitTestIdAttribute({ 'data-qa': 'x', 'DATA-QA': 'y', title: 'a' }, 'data-qa', true);
+    expect(out).toEqual({ title: 'a' });
+  });
+
+  test('getters are read once, like a spread would, and ref/handlers/ARIA pass through', () => {
+    let reads = 0;
+    const props = { get label() { reads++; return 'L'; }, ref: () => undefined, onClick: () => undefined, 'aria-label': 'x' };
+    const out = omitTestIdAttribute(props, 'data-testid', true) as typeof props;
+    expect(reads).toBe(1);
+    expect(out.label).toBe('L');
+    expect(out['aria-label']).toBe('x');
+    expect(typeof out.onClick).toBe('function');
   });
 });

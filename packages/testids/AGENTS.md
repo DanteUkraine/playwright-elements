@@ -1,0 +1,579 @@
+# AGENTS.md — `@playwright-elements/testids` v1.1.0 agent guide
+
+Exhaustive, machine-readable instructions for using this package **autonomously
+in any project** (with or without Playwright, with npm or Bun, with Vite or
+another bundler). Humans: start at `README.md` in this package; the site page
+is `docs/test_ids.md` in the `playwright-elements` repo.
+
+## 0. Install
+
+```bash
+npm install -D @playwright-elements/testids        # IDs only, zero-dep, no Playwright
+# or for the full framework (adds $byTestId* WebElement selectors):
+npm install -D playwright-elements
+```
+
+Requires TypeScript in the project for the CLI (`npm i -D typescript`, any
+supported version >= 5; if missing, the CLI prints `TYPESCRIPT_MISSING` with
+the install command and exits 2). Node >= 22 or Bun for the bin.
+
+## 1. Entry points (import map)
+
+| Import | Contents | Environment |
+| --- | --- | --- |
+| `@playwright-elements/testids` | everything below (re-export) | browser/node |
+| `@playwright-elements/testids/builder` | `sid`, `factory`, `bareFactory`, `ns`, `unsafeId`, `testIdProps`, `testIdValue`, `isIdFactory`, `assertNoPrefixCollisions`, `defineTestId`, `testIdPathToValue` + types | browser/node |
+| `@playwright-elements/testids/strippable` | `TEST_IDS_ENABLED`, `quote`, `createStrippableAttribute`, `testIds`, `createTestIds`, `omitTestIdAttribute` + types | browser/node |
+| `@playwright-elements/testids/selectors` | `testIdSelector`, `testIdPrefixSelector`, `testIdContainsSelector`, `testIdEndsWithSelector` (CSS strings) | browser/node |
+| `@playwright-elements/testids/registry` | `defineTestIdScope`, `isTestIdScope` + scope types | browser/node |
+| `@playwright-elements/testids/vite` | `testIdsPlugin` (strict production stripping) | **node only** (Vite config) |
+| `generate-registry` (bin) | CLI, see §4 | **node only** |
+
+Full-package equivalents: `playwright-elements` (main), `playwright-elements/testids`,
+`playwright-elements/testIds/builder`, `playwright-elements/testIds/selectors`,
+`playwright-elements/testIds/registry`. The full package adds Playwright-bound
+`$byTestId`, `$byTestIdPrefix`, `$byTestIdContaining`, `$byTestIdEndingWith`.
+
+## 2. Declaring IDs — `defineTestId` (v1.1.0, recommended)
+
+Declare next to the component. It is a typed runtime value AND a statically
+analyzable declaration for the CLI. No JSON manifests.
+
+```tsx
+import { defineTestId, testIdProps } from '@playwright-elements/testids';
+
+const retryId = defineTestId('weather.retry', { type: 'factory' });
+const locationId = defineTestId('weather.locationName');            // static (default)
+const rawId = defineTestId('raw.entity', { type: 'bare' });         // whole ID is the key
+
+<section {...testIdProps(defineTestId('weather.hero', { type: 'factory' })(cardId))}>
+  <p {...testIdProps(locationId)}>{city}</p>
+  <button {...testIdProps(retryId(cardId))} onClick={retry}>Retry</button>
+</section>
+```
+
+Grammar (strictly validated by the CLI; violations get `file:line:col`):
+
+- `path`: string literal, dot-separated, 1–64 segments, each a TS identifier;
+  `__proto__`/`constructor`/`prototype` are rejected (`DECLARATION_PATH`).
+- `type`: `'static'` (default) | `'factory'` | `'bare'`.
+- `value` (static only): explicit DOM value. `prefix` (factory only): explicit
+  prefix, must not end with `-`.
+- Default value/prefix = `testIdPathToValue(path)` — deterministic kebab-case:
+  `weather.locationName` → `weather-location-name`, `marketWatchlist.row` →
+  `market-watchlist-row`, `HTTPRequest.x` → `http-request-x`, `range24h.a` →
+  `range24h-a`. Labels, file names, line numbers, list indices, random values
+  are never used.
+- `kind`: explicit brand (overrides path). `kind: 'string'` means
+  `TestId<'string'>`. `kindMode: 'generic'` keeps `TestId<string>`. `kind` and
+  `kindMode` are mutually exclusive.
+- `sharedKind: true`: documented shared brand for several entries (required on
+  ALL entries sharing a brand, else `DUPLICATE_KIND`).
+- `aliases` (factory only): `[{ target: 'other.path', reason: '...' }]` —
+  directed prefix-overlap permission, required in each direction for equal
+  prefixes (`INVALID_ALIAS` / `PREFIX_COLLISION` otherwise). Rendered into
+  `aliasPrefixes` and cross-checked by `assertNoPrefixCollisions`.
+- `keySamples`: `[1, '1', ['BTC', 42]]` — serialized key samples checked for
+  collisions (`KEY_COLLISION`, `INVALID_KEY`). Plain factory: `f(1) === f('1')`;
+  `bare(0) === '0'`. A sample is a value the factory really emits, so it is also
+  matched against other factories' `prefix + '-'` selectors: a bare
+  `keySamples: ['items-row-x']` inside `defineTestId('items.row', { type:
+  'factory' })` fails with `PREFIX_COLLISION` and both declaration locations.
+  Bare keys that are not declared as samples are outside static checking.
+- `keyCodec` (factory only): `['string', 'number']` — composite key tuple.
+  Emits `keys.<path>(symbol, time)` with strict tuple typing; wire format
+  `v1` + segments `<s|n><UTF-16 length>:<value>` (`-0` ≠ `0`, number ≠ string,
+  length guards against separator/Unicode collisions). Codec is versioned;
+  a generator upgrade never changes an already-declared serialization.
+  A `keySamples` tuple is only serializable through a codec, so a tuple without
+  `keyCodec` — or one whose arity does not match it — is a `DECLARATION_TYPE`
+  at the declaration, not a failure inside the encoder.
+- `note`: free-form string carried into the generated registry.
+- Options accept ONLY literals: strings, finite numbers, arrays, literal
+  objects, parens, `as const`/`satisfies`. Unknown fields, duplicate keys,
+  computed values, spreads → `UNKNOWN_OPTION` / `DUPLICATE_OPTION` /
+  `DECLARATION_GRAMMAR` with coordinates.
+
+Declaration sites recognized: top-level `const`, `const` inside a component,
+shared `*.testids.ts`, inline in JSX as above. Named/aliased/namespace imports
+and limited re-export chains count; a shadowed local function does NOT.
+Importing the same symbol into several components is ONE declaration; two
+independent declarations of the same path → `DUPLICATE_PATH` (both locations
+reported).
+
+Legacy builders (`sid`, `factory`, `bareFactory`, `ns`, `unsafeId`,
+`testIdProps`, `testIdValue`) keep working unchanged — see README API reference.
+
+## 3. Emission & runtime flags
+
+- `testIdProps(id, attr?)` → `{ [attr]: id }`, or frozen `{}` when stripped —
+  the attribute is absent from the DOM, not empty. `testIdValue(id)` → `id` or
+  `undefined` (Angular/Vue binding).
+- `omitTestIdAttribute(props, attribute?, strip?)` → the verified forwarding
+  helper for DOM elements: `props` unchanged when test IDs are enabled (E2E
+  lane); a shallow copy without the reserved attribute, compared
+  CASE-INSENSITIVELY (HTML lowercases attribute names, so `DATA-TESTID` counts),
+  when stripping. Spread it on a DOM element (`{...omitTestIdAttribute(rest)}`);
+  the strict adapter recognizes the call by symbol and forces the strip in
+  production builds. Prop order, getters, `ref`, handlers, ARIA preserved.
+- `TEST_IDS_ENABLED` decision (build-time foldable, one module constant):
+  `PE_TESTIDS=on` → emit even in production builds (E2E lane);
+  `PE_TESTIDS=off` → strip in ANY mode (incl. dev);
+  otherwise `NODE_ENV !== 'production'` → emit. Selectors NEVER strip (they read).
+- Custom attribute: `testIdProps(id, 'data-pw')` in JSX +
+  `use: { testIdAttribute: 'data-pw' }` in Playwright config + `--attribute data-pw`
+  for the CLI + `attribute: 'data-pw'` for the Vite plugin. The attribute choice
+  never changes ID values or brands.
+
+## 4. CLI — `generate-registry` (scriptable bin)
+
+```bash
+npx generate-registry                     # == generate; scans nearest tsconfig (fallback: src/)
+npx generate-registry check               # read-only CI gate; creates nothing
+npx generate-registry --project packages/app/tsconfig.json --out packages/app/src/reg.ts
+npx generate-registry --attribute data-pw --no-selectors
+npx generate-registry migrate --from src/testIds/index.ts   # legacy ids registry -> JSON declarations (stdout)
+npx generate-registry discover            # JSX inventory (stdout: JSON)
+npx generate-registry --format json       # machine-readable diagnostics
+npx generate-registry --version           # prints package version
+# npm scripts:
+#   "scripts": { "testids": "generate-registry", "testids:check": "generate-registry check" }
+```
+
+- Default output: `src/testIds/registry.generated.ts`. Exclusions from the
+  default scan: generated output, tests (`*.test.*`/`*.spec.*`), `*.d.ts`,
+  node_modules, build artifacts. Monorepo: `--project <tsconfig>` per app;
+  several apps in one DOM can share one aggregate scan. A solution-style root
+  tsconfig (`"files": []` + `references`) is followed automatically — no
+  explicit `--project` needed — and the flags may precede the command:
+  `generate-registry --project tsconfig.json --out registry.ts` runs generate.
+  Each referenced project is analyzed with its OWN resolution context (one
+  ts.Program per project, references given as `./app` or `./app/tsconfig.json`
+  both work, nested references are followed), so two subprojects may map the
+  same alias (`@kit`) to different modules without the reference order changing
+  the result; a declarations file shared by several projects is counted once,
+  and two independent declarations of one ID still fail with `DUPLICATE_PATH`.
+- generate/check keep stdout EMPTY on success; diagnostics go to stderr.
+  Exit codes: `0` success · `1` check drift/missing (`OUT_OF_DATE`) · `2`
+  arguments/declarations/incomplete migration, and any project file the
+  compiler cannot read or parse (`TSCONFIG`) · `3` I/O or lock.
+- `migrate --from <file>`: parses ONLY that file (its own noResolve program), so
+  syntax errors in unrelated project sources never block it. It parses a legacy
+  `export const ids = {...} as const`
+  via AST WITHOUT executing it — `sid` (multi-arg join), `factory` +
+  `aliasPrefixes` → directed aliases, `bareFactory`, local `ns<K>()`,
+  `unsafeId('literal')` (kept as externally-owned static with a note),
+  comments → `note`, `<string>` → `kindMode: 'generic'`, `'string'` →
+  `kind: 'string'`, repeated kinds → `sharedKind`. Literal arguments are
+  evaluated with the PUBLIC builder's rules, not with a local join:
+  `sid('market', '', 'label')` → `market-label` (empty parts drop), and an
+  argument the builder would throw on (`sid('')`, empty first part) is reported
+  as unsupported instead of guessed. A comment above a declaration is kept as
+  `note` and never costs it its `aliasPrefixes`; pending aliases are resolved
+  by dot path, so a moved or annotated declaration keeps its directed alias. Unsupported expressions →
+  `MIGRATE_UNSUPPORTED`, result marked `incomplete: true`, exit 2, source file
+  untouched. Values and prefixes that are empty, whitespace-only, or (factory)
+  end in a hyphen are diagnosed the same way — exactly the records `generate`
+  refuses — with coordinates. Syntax errors → `MIGRATE_SYNTAX`, exit 2.
+- `discover`: JSX inventory with statuses `registered` (statically bound to a
+  registry entry) | `candidate` (raw `data-testid` literal, literal `sid(...)`)
+  | `missing` (interactive element/component without a recognized stamp) |
+  `unresolved` (computed/unknown). Both inline forms resolve to a path -
+  `defineTestId('a.b')` used as the ID and `defineTestId('a.b')(key)` - and so
+  does a declaration reached through a barrel re-export. `unresolved` always
+  carries the reason that names the shape: a computed raw attribute, a stamp for
+  another attribute, `testIdProps()` without an ID, a registry path that is not
+  in the generated module, or a builder call that does not match the entry type.
+  Depth-limited tracing; `.map()`/React `key` never define an ID. No mass codemod
+  in this version. Every candidate of one element is reported
+  (`<button data-testid="first" {...testIdProps(sid('second'))} />` yields both
+  `first` and `second`), while a byte-identical record from a file shared by two
+  referenced subprojects is deduplicated.
+- Safe write: output must stay inside the project root, never a symlink or
+  hardlink to an input (`UNSAFE_OUTPUT`/`PATH_OUTSIDE_ROOT`), existing files
+  need the generator ownership header (`UNOWNED_OUTPUT`), exclusive `.lock`
+  (`OUTPUT_LOCKED`, exit 3), temp file in the same dir + atomic rename,
+  unchanged content keeps bytes AND mtime, a failed run leaves the previous
+  artifact intact. `check` is fully read-only (no file, dir, or lock).
+
+### Generated module API (default `src/testIds/registry.generated.ts`)
+
+```ts
+import { ids, selectors, selectorScopes, testIdAttribute, keys } from './testIds/registry.generated';
+ids.weather.hero('w1');                  // TestId<'weather.hero'> = 'weather-hero-w1'
+selectors.weather.hero.exact('w1');      // '[data-testid="weather-hero-w1"]'
+selectors.weather.hero.family();         // '[data-testid^="weather-hero-"]'  (factories only)
+// static: exact() only; bare: exact(key) only
+selectorScopes.weatherHeroLocation({ parentKey: 'w1' });  // { parent, target }
+keys.crypto.sparkPoint('BTC', 42);       // 'v1s3:BTCn2:42'  (keyCodec entries)
+testIdAttribute;                         // 'data-testid' or the --attribute value
+```
+
+Emission is deterministic (byte-identical across runs/order; UTF-8, LF,
+trailing newline, escaped literals; no timestamps/absolute paths). Values in
+the generated module match runtime `defineTestId` byte-for-byte (one shared
+kebab normalization). Full package: pair `ids` with `$byTestId(...)` /
+`$byTestIdPrefix(...)` and `.with({...})` in page objects.
+
+### Scopes — `defineTestIdScope` (`/registry`)
+
+```ts
+import { defineTestIdScope } from '@playwright-elements/testids/registry';
+export const weatherHeroLocation = defineTestIdScope({
+  name: 'weatherHeroLocation', parent: 'weather.hero', target: 'weather.locationName',
+  // parentMode / mode: 'exact' (default) | 'family' (family requires a factory)
+});
+```
+
+The CLI validates scope names (unique), targets (exist), modes, and cycles
+(`DUPLICATE_SCOPE`, `INVALID_SCOPE`, `SCOPE_CYCLE`) and emits `selectorScopes`.
+In tests, narrow to the parent first, then query the target inside it.
+
+## 5. Strict production builds — `@playwright-elements/testids/vite`
+
+```ts
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+
+export default defineConfig({
+  plugins: [testIdsPlugin({ strip: 'strict' }), react()],   // attribute: 'data-pw' optional
+});
+```
+
+- Runs `enforce: 'pre'` (AST transform BEFORE JSX lowering) and analyzes the
+  Vite module graph once with the TS checker. Helpers are recognized BY SYMBOL
+  through the package's imports (aliases and re-export chains resolve; a local
+  same-name helper or a shadowed local `ids` proves nothing).
+- Validated against Vite 5.4.21 and 8.4.1, `@vitejs/plugin-react` 6.3.1, React
+  19.3.1 and TypeScript 6.0.3 (pinned in `test/toolchain.ts`) on Node 22/24/26.
+  Peers stay open (`vite >=5`, `typescript >=5`) — do not narrow them to the
+  tested set.
+- Removes in build mode: supported `testIdProps` JSX spreads and `testIdValue`
+  attribute bindings, `defineTestId`/`defineTestIdScope` declarations, bindings
+  that removed stamps alone read when their initializer is deletable, and the
+  imports left unused — so the library, the registry module and the values leave
+  the browser graph entirely. Preserves `onClick`, `key`, `ref`, ARIA, other
+  spreads and their order, and unrelated module side effects. Flag priority
+  matches the runtime emitter: `PE_TESTIDS=on` keeps attributes even in a
+  production build (E2E lane), `PE_TESTIDS=off` strips even in dev, otherwise
+  stripping applies to `vite build` only.
+- **The narrow stamp contract.** A stamp is `{...testIdProps(id)}` (plus an
+  optional attribute name equal to the configured `attribute`) or
+  `attr={testIdValue(id)}`. The ID must be one of: a primitive literal; a
+  `defineTestId`/`defineTestIdScope` declaration (imported under any name); a
+  member of the generated registry (`ids.card.shell`, `keys.items.row`) or of a
+  hand-written registry proven to be plain builder data; a factory call over
+  one of those (`retryId(key)`, `ids.app.retry(key)`). A registry read must be
+  a fully STATIC member path: `ids.app.root` is fine; a computed segment, a
+  call, a dynamic index or an opaque alias anywhere on the path
+  (`ids.app[pick()]`, `ids.app.retry(key())[0]`) fails with `SIDE_EFFECT` -
+  the only call allowed is the factory call in the stamp's top position
+  (`ids.app.retry(key)`). The codec of a factory is resolved by the LEAF
+  segment (`ids.app.beta`), not by the first scheme found in the shared
+  namespace.
+  - A KEY inside a factory call must be a primitive literal or an
+    already-initialized local binding / parameter of a primitive type
+    (`string | number | boolean` or a literal union). The supported shape is
+    `const key = row.id; <button {...testIdProps(ids.app.retry(key))}>`: the key
+    computation stays in the code and runs in BOTH modes, in the same branch
+    and order; only the stamp is removed in production.
+  - Anything else inside the stamp — a property read (`ids.app.retry(row.id)`),
+    a call (`ids.app.retry(normalize(row.id))`), a template, a conditional, an
+    operator, a mutation, `new`, `await` — fails with `SIDE_EFFECT` and
+    `file:line:col`. Advice: compute the key into a `const` before the element.
+    TS wrappers (`as`, `satisfies`, parens, `!`) are transparent.
+  - Key VALIDITY is enforced wherever it can be proven, so both lanes behave
+    the same. A statically invalid literal key — `retryId('')`,
+    `retryId('   ')`, a codec call with wrong arity or a wrongly typed segment —
+    fails with `SIDE_EFFECT` before the stamp is removed. A `const`-bound
+    literal key needs no further proof. Any other dynamic key must be provably
+    initialized before the stamp reads it (a binding the enclosing call runs
+    before its declaration fails — TDZ, also through a `const` alias of the
+    call: `const launch = render; launch()`; positive controls: declare before
+    the call, or pass the key as a parameter). A `string`-typed key — a `string` still admits `''`
+    (`const key: string = document.documentElement.dataset.key ?? ''` passes TS
+    and Vite but throws at runtime in the E2E lane) — needs a RECOGNIZABLE
+    GUARD: an `if` before the stamp whose test checks emptiness
+    whitespace-aware (`!key.trim()`, `key.trim() === ''`,
+    `key.trim().length === 0`) and whose branch throws or returns. The guard
+    must be UNCONDITIONAL (only blocks between the `if` and the stamp's
+    container — a guard inside a branch that may not run does not count),
+    must test the SAME SYMBOL the stamp reads (a shadowed binding or a
+    different `let` alias proves nothing — guards match by symbol, through
+    const-to-const chains only), and the checked binding must be IMMUTABLE:
+    `const`, or a parameter that is never assigned in its function (a
+    reassigned parameter or `let` ships an unguarded value). The guard is app
+    code: it survives and runs in BOTH modes, so an invalid key throws in
+    production too. A `keyCodec` `number` segment must be provably finite —
+    `NaN` and `Infinity` are invalid segments: a literal is checked, a dynamic
+    value needs a NEGATED `Number.isFinite(x)` guard (`if (!Number.isFinite(x))
+    throw …`, or `=== false`) in the same unconditional position on the same
+    immutable symbol — a POSITIVE `Number.isFinite(x)` guard throws on finite
+    values and lets NaN through, so it is not a guard. Composite `keyCodec` keys keep the wire format; compute them
+    outside the JSX. Public factories keep their runtime behavior.
+  - A `defineTestId` / `defineTestIdScope` declaration is validated with the
+    CLI grammar BEFORE it is removed: an option that runs code at module
+    evaluation (`defineTestId('app.root', { note: note() })`) fails with
+    `SIDE_EFFECT` and the declaration is KEPT, so its side effect runs in both
+    modes. The options are NORMALIZED first, the way the CLI grammar sees them
+    (computed keys with a static name like `{ ['value']: '' }`, spreads of
+    const-bound objects like `{ ...options }`, any option order - `type` is
+    read before `keyCodec` is checked), then the VALUES are validated
+    (non-empty path/value/prefix, no trailing separator in `prefix`, `type` one
+    of `static`/`factory`/`bare`, `keyCodec` only with a factory and a
+    non-empty `string`/`number` tuple, scope name/parent/target non-empty): a
+    statically invalid value such as
+    `defineTestId('app.root', { value: '' })` fails with `SIDE_EFFECT` and the
+    declaration is KEPT, so the runtime error it would throw runs in both
+    modes (the CLI `generate` rejects it with exit 2; the strict build
+    refuses independently of `generate`).
+- **JSX spreads and forwarding.** A statically readable spread is checked key
+  by key: an inline object literal (or a `const`-bound one) with a statically
+  known key equal to the policed attribute — in any case — is `RAW_ATTRIBUTE`;
+  so are a runtime-computed key (`let` keys count as computed), a `let`/`var`
+  spread object, and a direct same-file write into a spread object after its
+  declaration with a key not statically known to be safe. An OPAQUE spread
+  (`{...props}`, a helper result, a member access, a conditional) is ALLOWED ON
+  A COMPONENT: forwarding is legitimate, and the emitted artifacts are scanned
+  for the attribute name instead (`RETAINED_ATTRIBUTE`), which is the net. On a
+  DOM ELEMENT (a lowercase JSX tag) the boundary is explicit — an opaque spread
+  there can carry the policed attribute under a runtime-computed key that no
+  artifact scan can see (`['data','testid'].join(...)` passed through a
+  component): only a statically readable object literal (checked key by key,
+  NESTED spreads included — an opaque or rest spread nested inside the literal,
+  `{...{ title: 'safe', ...attrs }}`, is `UNSAFE_SPREAD` too, and a key written
+  into a rest object after its declaration is refused like a direct write) or a
+  call to the VERIFIED helper `omitTestIdAttribute(props)` (recognized by
+  symbol, through imports, aliases and re-exports) is allowed. A rest binding
+  is refused outright on a DOM element: binding one exact-case key out
+  (`const { 'data-testid': _t, ...rest } = props`) does NOT exclude other case
+  variants — the HTML parser lowercases attribute names, so `DATA-TESTID`
+  renders as the policed attribute. The helper strips the reserved key
+  case-insensitively at runtime in production (the strict build rewrites the
+  call to force the strip, because the runtime flag is not folded the same way
+  by every bundler) and passes props through unchanged in the E2E lane, so
+  `{...omitTestIdAttribute(rest)}` is the supported forwarding form; prop order,
+  getters, `ref`, handlers and ARIA are preserved (control fixtures
+  `dom-spread-helper-uppercase`, `dom-spread-forward-control`). Anything else
+  on a DOM element fails with `UNSAFE_SPREAD` and `file:line:col`. For
+  deliberate forwarding through a component, project the props. Do not rely on
+  mutation-through-rest tricks: they are not analysed and predictably fail as
+  `RAW_ATTRIBUTE` or `UNSAFE_SPREAD`.
+  Attribute names and keys are compared as the DOM compares them
+  (`DATA-TESTID` counts).
+- **Registries and module evaluation.** A hand-written registry needs positive
+  evidence: an object/array literal of statically named plain data or
+  package-builder calls (`sid`/`factory`/`bareFactory`/`unsafeId`/`ns`/
+  `defineTestId`) with at least one builder leaf; a module-level config object
+  of plain data (`WHITELIST_DOMAINS`, `feedUrls`) is application data, not a
+  registry. A generated registry is recognized by its ownership header.
+  Removal is driven by deleted stamps, never by "no references": a declaration
+  nothing reads stays, a shorthand `{ panel }` counts as a read, and in a Vite
+  library build the entry's export table (`export const`, later `export {}`,
+  `export {} from`, re-exports) is the public surface and is never removed. A
+  binding whose initializer cannot be deleted (`const key = row.id`) is KEPT,
+  so its computation — a getter read, a call, an exception — runs in both
+  modes; a stamp-only binding that carries a test ID but cannot be deleted (a
+  write inside the factory call) is refused with `SIDE_EFFECT` — split the
+  computation from the ID (`fixtures/hoisted-write-side-effect`,
+  `fixtures/hoisted-assignment-split`). When the last imported name of a
+  module goes, the import degrades to `import './x';` so the module still
+  evaluates — unless the module is this package, a generated registry, a
+  package declaring `"sideEffects": false`, or a verified test module (only
+  imports/exports of removable modules and `const` builder/plain-data
+  declarations). The post-transform net reads positions, not names
+  (`fixtures/dangling-member-name`).
+- **Analysed set.** The walk starts at the real entries (rollup input, library
+  entry, the module scripts of every HTML input — page-relative `src` resolves
+  against the page, root-relative against the Vite root) and follows static
+  imports, `import.meta.glob(...)` and template/concatenated `import()` with a
+  static directory prefix. A file Vite never loads is not analysed. A special
+  query import (`?raw`, `?url`, `?inline`, `?worker`) of a module carrying
+  test-metadata markers — even alongside a normal import of the same file —
+  fails as `UNANALYZED_MODULE` because the raw copy ships verbatim. Markers are
+  STRUCTURAL, not name-based: a package-helper NAME used beyond its binding -
+  directly imported, aliased (`defineTestId as declare`), a namespace member
+  call, or reached through SUPPORTED re-export chains (`export { defineTestId as
+  make } from the package` in a barrel, then `import { make } from './barrel'`)
+  or the root package subpaths (`playwright-elements/testids`,
+  `playwright-elements`) - plus a generated-registry import, a JSX attribute
+  with the policed name, or a string literal equal to the attribute /
+  containing an HTML tag that carries it. A local function merely NAMED like a
+  helper (`function factory() {}`) is not a marker. A `?raw` import of a SAFE module (no markers) keeps Vite's semantics
+  and passes (`raw-safe-module`); a plain `?v=1` on a script `src` is cache
+  busting. There is
+  no `allow` list in 1.1.0: import the module normally, or drop the query.
+- **FAILS the strict build (with `file:line:col`) on:** a raw attribute in JSX
+  or HTML or a statically readable spread key naming it (`RAW_ATTRIBUTE`);
+  wrong stamp argument count or attribute mismatch (`UNSAFE_STAMP`); an opaque
+  spread directly on a DOM element (`UNSAFE_SPREAD`);
+  side-effecting stamp argument or an un-deletable stamp-only ID binding
+  (`SIDE_EFFECT`); a test ID read outside a stamp (`TESTID_IN_BUSINESS_CODE`);
+  a removed name still read (`DANGLING_REFERENCE`); the attribute name or a
+  planned-removal test ID in an emitted chunk (`RETAINED_ATTRIBUTE` /
+  `RETAINED_TEST_ID`; `verify: 'off'` opts out of the value scan for your own
+  colliding literal). The value scan is collision-aware (`className="app-root"`
+  beside a test ID `app.root` is not residue); the attribute name is refused
+  unconditionally.
+- **HTML and artifacts.** The HTML entry is read as HTML: names are
+  case-insensitive and count only in the name position (`title="data-testid is
+  reserved"` is a value; a comment or a text node is not an attribute); names
+  are NOT entity-decoded (browsers keep `data-test&#105;d` literal), VALUES are
+  (`/extra/side&period;ts` loads `/extra/side.ts`), and a plain relative script
+  `src` (`src="extra/side.ts"`) resolves from the HTML page; the raw-text elements (`textarea`, `title`, `style`,
+  `script`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`) are text
+  while `<noscript>` IS scanned (scripting disabled parses it as DOM); SVG and
+  MathML switch the parser mode. Failures report `index.html:line:col`; HTML
+  and SVG files under `public/` (symlinks included) are scanned as sources
+  (`public/…:line:col`, skipped when `build.copyPublicDir: false`). The FINAL
+  HTML asset is scanned in memory in `generateBundle` (`order: 'post'`, after
+  every `transformIndexHtml` hook ran — even with `build.write: false`);
+  `closeBundle` re-scans every captured bundle (all rollup outputs; on
+  rollup/Vite 5.4.21 also the returned `output`); `writeBundle` scans every
+  emitted file on disk on both engines. API boundary: on rolldown-vite (Vite 8)
+  with `build.write: false` a later `generateBundle` hook mutates its own
+  bundle copy, which reaches the returned `output` but is invisible to earlier
+  plugins — a programmatic consumer verifies the returned `output` itself:
+
+  ```ts
+  const hasTestIdAttr = (html: string): boolean => {
+    // Raw-text elements hold text, never markup: a tag spelled inside
+    // <textarea>/<title>/<style>/<script>/<xmp>/<iframe>/<noembed>/<noframes> is not
+    // an attribute use; <noscript> IS scanned (scripting disabled parses it as
+    // DOM); <plaintext> has no close tag, the rest is text.
+    const rawText = /^(textarea|title|style|script|xmp|iframe|noembed|noframes)$/i;
+    for (let i = html.indexOf('<'); i !== -1; i = html.indexOf('<', i + 1)) {
+      if (html.startsWith('<!--', i)) { const e = html.indexOf('-->', i + 4); if (e === -1) return false; i = e + 2; continue; }
+      if (!/[a-zA-Z]/.test(html[i + 1] ?? '')) continue;
+      let quote = ''; let end = i + 1;
+      for (; end < html.length; end++) {
+        const ch = html[end];
+        if (quote) { if (ch === quote) quote = ''; }
+        else if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === '>') break;
+      }
+      const tag = html.slice(i + 1, end);
+      const name = /^[a-zA-Z][^\s/>]*/.exec(tag)?.[0] ?? '';
+      const inner = tag.slice(name.length);
+      for (const attr of inner.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*))?/g))
+        if (attr[1].toLowerCase() === 'data-testid') return true;
+      const lower = name.toLowerCase();
+      if (lower === 'plaintext') return false;
+      if (rawText.test(name)) {
+        // The close must be a REAL `</name>`: `</textarea-preview>` is a different tag.
+        const hay = html.toLowerCase();
+        let c = hay.indexOf(`</${lower}`, end + 1);
+        while (c !== -1 && !/[\s/>]/.test(hay[c + 2 + lower.length] ?? '')) c = hay.indexOf(`</${lower}`, c + 1);
+        if (c === -1) return false;
+        i = c - 1; continue;
+      }
+      i = end;
+    }
+    return false;
+  };
+  const out = await build({ build: { write: false } });
+  for (const o of Array.isArray(out) ? out : [out]) {
+    if (!('output' in o)) continue;
+    for (const chunk of o.output) {
+      const text = 'code' in chunk ? chunk.code : 'source' in chunk ? String(chunk.source) : '';
+      if (/\.html?$/i.test(chunk.fileName ?? '') && hasTestIdAttr(text)) throw new Error(`test attribute reached ${chunk.fileName}`);
+    }
+  }
+  ```
+
+  Source maps never return removed text: `sourcesContent` nulled, `names`
+  cleared, mapping name indexes rewritten so the map stays decodable — external
+  `.map` assets (string OR binary `Uint8Array` sources, e.g. a late hook writing
+  `new TextEncoder().encode(JSON.stringify(map))`) and inline
+  `sourceMappingURL` payloads alike (decoded, cleaned, re-encoded), in
+  `generateBundle`, `writeBundle` (on disk) and `closeBundle`.
+  An inline module script joins the graph with its static imports; a chunk
+  string literal that writes a tag carrying the attribute to an HTML SINK
+  (`innerHTML`/`outerHTML`, `insertAdjacentHTML`, `document.write`) is refused
+  (`RETAINED_ATTRIBUTE`) — including a literal reached through a local `const`
+  binding in the same module (`const markup = '<p data-testid="…">…';
+  el.insertAdjacentHTML('beforeend', markup)`), in inline module scripts and
+  in analysed sources alike — a TEXT sink (`textContent`) renders the string as
+  text and passes (`html-inline-module-textcontent-string` vs
+  `html-inline-module-html-string`). Artifact contract: production HTML/JS/CSS/lazy chunks
+  contain no test DOM attributes, values, prefixes, registry keys, scope
+  metadata, or generated module content. Prove it with unique control IDs in a
+  bundle scan — a green typecheck or a grep for one string is not proof.
+- **Integration requirement: the attribute is not application state.** A strict
+  production build serves no test attributes, so application code must never
+  read one. An animation keyed by `element.dataset.testid`, a persisted
+  `data-testid`, or a stored selector behaves differently in the E2E lane
+  (`PE_TESTIDS=on` keeps the attribute) and in production (it is gone) — the
+  same code with two behaviours, and the production one is the bug. Key by an
+  identifier the application owns (`data-card-id`, a store key, a row id) and
+  let the attribute stay a test hook. A product that compares the stamped
+  attribute (Info Board's board FLIP read `getAttribute('data-testid')`) must
+  pass a stable `data-card-id` from the card shell and read that instead — the
+  library cannot fix it, the attribute is genuinely gone from production.
+  Fixtures: `fixtures/dom-attribute-not-a-business-key`,
+  `fixtures/flip-drag-card-keys` with `test/flip-drag.spec.ts` (a real drag in
+  Chromium in both lanes: identical keys, zero attributes in production,
+  expected stamps in the E2E lane, `a b c` → `b a c`).
+- DOM-only mode (default, no plugin) remains for other bundlers/frameworks.
+  webpack/Babel adapter is a future addition — do not claim it works.
+- Tests: `test/vite-prove.spec.ts` (the proof rules), `test/vite-transform.spec.ts`
+  (through the adapter), `test/vite-plugin.spec.ts`, `test/vite-hooks.spec.ts`,
+  `test/vite-analysis.spec.ts`, `test/vite-collect.spec.ts`,
+  `test/vite-html-final.spec.ts` (both engines), and the `test/strict-lanes.spec.ts`
+  fixtures (prod vs `PE_TESTIDS=on` parity in Chromium).
+
+## 6. Diagnostics catalog (all carry `file:line:col`; `--format json` for machines)
+
+| Code | Meaning | Fix |
+| --- | --- | --- |
+| `DUPLICATE_PATH` | same path declared twice | keep one declaration; share via import |
+| `DUPLICATE_KIND` | brand reused without `sharedKind` on all entries | add `sharedKind: true` to each, or change kind |
+| `DUPLICATE_VALUE` | same static DOM value in two entries | change value; same-name fields under different roots are scoped in DOM |
+| `LEAF_AND_GROUP` | a path is both an ID and a group | restructure paths |
+| `PREFIX_COLLISION` | factory `prefix+'-'` matches another entry, including a declared `keySamples` value | rename, or add directed `aliases` with `reason` on both sides for equal prefixes |
+| `INVALID_ALIAS` | alias target missing/not overlapping/duplicate | point at a real overlapping entry |
+| `KEY_COLLISION` / `INVALID_KEY` | key sample serializes to a used value / a sample segment does not match its `keyCodec` type | fix samples or the codec (arity and the codec's presence are checked at the declaration, as `DECLARATION_TYPE`) |
+| `DUPLICATE_SCOPE` / `INVALID_SCOPE` / `SCOPE_CYCLE` | scope name/target/mode/cycle invalid | fix the scope declaration |
+| `OUT_OF_DATE` (exit 1) | check found drift/missing artifact | run `generate` and commit the result |
+| `UNOWNED_OUTPUT` / `UNSAFE_OUTPUT` / `PATH_OUTSIDE_ROOT` | unsafe output path | choose a fresh path inside the project |
+| `OUTPUT_LOCKED` (exit 3) | another run holds the lock | check the lock owner before removing a stale lock |
+| `TYPESCRIPT_MISSING` (exit 2) | compiler API unavailable | `npm i -D typescript` |
+| `RAW_ATTRIBUTE` / `UNSAFE_STAMP` / `SIDE_EFFECT` / `TESTID_IN_BUSINESS_CODE` / `DANGLING_REFERENCE` | strict build violations | use the supported stamp form, hoist the key into a `const`, add a recognizable guard for dynamic string keys, keep IDs out of business logic |
+| `UNSAFE_SPREAD` | an opaque spread directly on a DOM element (not a literal, not a rest binding) can carry the attribute under a runtime-computed key | enumerate the props (`{...{ id: props.id }}`), project them (`const { id, ...rest } = props; {...rest}`), or forward through a component |
+| `RETAINED_ATTRIBUTE` | the policed attribute name reaches an emitted chunk, the HTML entry, a `public/` file, an inline script writing HTML, or a static `__html` string in React `dangerouslySetInnerHTML` | replace the raw attribute / statically readable spread key; an opaque spread that really carries it at runtime must be projected or forwarded via `omitTestIdAttribute`; render `dangerouslySetInnerHTML` content as JSX instead |
+| `RETAINED_TEST_ID` | a test ID the analysis planned to remove still appears (quoted) in an emitted chunk | find the module that kept it, or set `verify: 'off'` if the literal is your own data |
+| `UNANALYZED_MODULE` | the bundle carries an application module the analysis could not read — a query import (`?raw`/`?url`/…) of a module with test-metadata markers, or an import injected by another build step | import the module normally, or drop the query; a `?raw` of a marker-free module is fine |
+| `DECLARATION_PATH` / `DECLARATION_GRAMMAR` / `DECLARATION_TYPE` / `UNKNOWN_OPTION` / `DUPLICATE_OPTION` | declaration grammar violation | use literal options only |
+
+## 7. CI integration (recommended)
+
+```yaml
+# GitHub Actions
+- run: npm run build
+- run: npx generate-registry check        # exit 1 blocks the PR on registry drift
+```
+
+```json
+{ "scripts": { "testids": "generate-registry", "testids:check": "generate-registry check" } }
+```
+
+Pre-commit: plain `check` reads the working tree; for partial staging use a
+full index snapshot or rely on CI at the commit.
+
+## 8. Testing your own usage
+
+- Runtime values: `defineTestId('weather.retry', { type: 'factory' })('w1') === 'weather-retry-w1'`;
+  generated `ids.weather.retry('w1')` is byte-identical.
+- Selectors work without Playwright: `testIdSelector(ids.weather.hero('w1'))`.
+  Selector strings escape CSS-special bytes (`\`, `"`) and control characters
+  (U+0001–U+001F, U+007F as `\XX ` hex escapes), so an ID containing a newline
+  still produces a selector every engine parses; the ID value itself is never
+  changed. U+0000 is the exception: it has no CSS spelling (`\00` decodes to
+  U+FFFD), so every selector builder THROWS on a value containing NUL instead of
+  emitting a selector that matches the wrong element.
+- DOM: `page.getByTestId(...)` (or `use.testIdAttribute`) in e2e; production
+  strict build → attribute absent; `PE_TESTIDS=on` production → present.
+- Type safety: `TestId<'weather.hero'>` rejects `TestId<'weather.retry'>` and
+  plain strings at compile time; the brand is structural, so two copies of
+  compatible package versions interoperate.

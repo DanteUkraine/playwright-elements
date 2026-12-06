@@ -1,0 +1,23 @@
+{
+  "title": "a rest spread on a DOM element is refused even when the destructuring binds the exact key out: HTML lowercases attribute names, so DATA-TESTID stays in rest and renders as data-testid",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "UNSAFE_SPREAD"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h1": "upper-marker",
+      "h2": "app-root"
+    }
+  }
+}

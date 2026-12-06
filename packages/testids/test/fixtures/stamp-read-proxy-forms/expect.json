@@ -1,0 +1,28 @@
+{
+  "title": "stamp reads whose effect comes from a Proxy-returning constructor, defineProperty in the constructor, Proxy['revocable'] and a shorthand-holder defineProperty are refused with SIDE_EFFECT",
+  "status": "fixed",
+  "reason": "a structural type or a readonly field describes the result of a read, not how it is produced; the construction and post-init writes decide, so the strip may not delete these reads",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "ProxyCtor",
+      "h2": "DefinedCtor",
+      "h3": "Holder",
+      "h4": "Holder"
+    },
+    "attributes": {
+      "h1": "app-retry-w1",
+      "h2": "app-retry-w2",
+      "h3": "app-retry-w3",
+      "h4": "app-retry-w3"
+    }
+  }
+}

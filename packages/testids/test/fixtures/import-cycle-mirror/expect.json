@@ -1,0 +1,11 @@
+{
+  "title": "mirror of the import cycle: when only the OTHER argument is mutated and the JSX spreads attrs, the build passes",
+  "status": "fixed",
+  "reason": "the cycle fixpoint must not over-taint: forwardA(other, key) writes other, so spreading attrs stays legal",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "one", "h2": "two" },
+    "attributes": { "h2": "app-retry-w1" }
+  }
+}

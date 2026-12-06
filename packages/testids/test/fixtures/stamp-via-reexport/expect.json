@@ -1,0 +1,11 @@
+{
+  "title": "a declaration reached through a re-export chain leaves the graph when only stamped",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-root" },
+    "forbiddenInProd": ["app-root", "testIdProps", "defineTestId"]
+  }
+}

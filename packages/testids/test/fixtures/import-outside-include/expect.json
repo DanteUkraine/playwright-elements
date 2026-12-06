@@ -1,0 +1,24 @@
+{
+  "title": "a module imported from outside tsconfig include is still in the Vite graph",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "section div": "widget-marker"
+    },
+    "forbiddenInProd": [
+      "widget-marker"
+    ]
+  }
+}

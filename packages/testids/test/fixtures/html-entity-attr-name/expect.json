@@ -1,0 +1,28 @@
+{
+  "title": "a character reference in an attribute NAME is not decoded (browsers keep the literal name), so the build accepts it and the page keeps it verbatim",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    },
+    "parity": {
+      "#probe": {
+        "data-test&#105;d": "kept-literal"
+      }
+    },
+    "forbiddenInProd": [
+      "app-hero",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

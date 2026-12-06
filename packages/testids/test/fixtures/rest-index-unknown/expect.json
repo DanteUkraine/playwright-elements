@@ -1,0 +1,23 @@
+{
+  "title": "a rest-parameter write through a runtime index stays conservative: every argument from the rest position on is refused in a spread",
+  "status": "fixed",
+  "reason": "the element index is not statically known, so the write can hit any argument from the rest position on and the spread of attrs fails with RAW_ATTRIBUTE",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "first",
+      "h2": "stamp"
+    },
+    "attributes": {
+      "h2": "app-retry-w1"
+    }
+  }
+}

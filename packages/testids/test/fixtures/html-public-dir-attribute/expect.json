@@ -1,0 +1,22 @@
+{
+  "title": "an attribute in a public/ HTML file fails the strict build even though Vite copies it outside generateBundle",
+  "status": "fixed",
+  "reason": "Vite copies public/ into the output directory verbatim after generateBundle, so the bundle asset scan never saw public/legacy.html; strict exited 0 and Chromium found public-marker in production",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

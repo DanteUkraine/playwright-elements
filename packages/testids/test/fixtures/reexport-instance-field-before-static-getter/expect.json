@@ -1,0 +1,11 @@
+{
+  "title": "an instance field declared before a same-named static getter does not hide the getter at module init",
+  "status": "fixed",
+  "reason": "the class member scan stopped at the first same-named member (the instance field) and read it as inert, so the re-exporting module was dropped and production kept Original instead of Initialized",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready", "title": "Initialized" },
+    "attributes": { "h1": "app-hero" }
+  }
+}

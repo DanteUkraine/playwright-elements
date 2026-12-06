@@ -1,7 +1,10 @@
 name: Publish Package to npm
 on:
+  # `published` fires when a draft release is published — the release notes and
+  # tag are final at that point, which is when the tag-vs-manifest check below
+  # can be trusted.
   release:
-    types: [created]
+    types: [published]
 permissions:
   id-token: write
   contents: read
@@ -25,26 +28,36 @@ jobs:
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
           echo "Release tag: $TAG"
-          if [[ "$TAG" == testids-v* ]]; then
+          if [[ "$TAG" == testids-* ]]; then
             echo "package=testids" >> "$GITHUB_OUTPUT"
-            echo "dir=packages/testids" >> "$GITHUB_OUTPUT"
+            DIR="packages/testids"
+            echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+            # testids-v1.1.0-rc2 names version 1.1.0-rc2
+            EXPECTED="${TAG#testids-}"
+            EXPECTED="${EXPECTED#v}"
             PKG_VERSION=$(node -p "require('./packages/testids/package.json').version")
           else
             echo "package=framework" >> "$GITHUB_OUTPUT"
-            echo "dir=." >> "$GITHUB_OUTPUT"
+            DIR="."
+            echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+            # v1.21.0 names version 1.21.0
+            EXPECTED="${TAG#v}"
             PKG_VERSION=$(node -p "require('./package.json').version")
           fi
           echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
 
-          # Determine dist-tag (rc, alpha, beta, next, or latest)
+          # The tag must name the version in the manifest. A wrong tag — e.g.
+          # testids-v1.1.0-rc3 against a 1.1.0-rc2 manifest — fails HERE, before
+          # anything is built or published.
+          if [[ "$EXPECTED" != "$PKG_VERSION" ]]; then
+            echo "::error::tag $TAG names version '$EXPECTED', but $DIR/package.json declares '$PKG_VERSION' — refusing to publish"
+            exit 1
+          fi
+          echo "tag $TAG matches $DIR/package.json ($PKG_VERSION)"
+
+          # Determine dist-tag: a release candidate goes to `rc`, anything else to `latest`
           if [[ $PKG_VERSION == *-rc* ]]; then
             echo "dist-tag=rc" >> "$GITHUB_OUTPUT"
-          elif [[ $PKG_VERSION == *-alpha* ]]; then
-            echo "dist-tag=alpha" >> "$GITHUB_OUTPUT"
-          elif [[ $PKG_VERSION == *-beta* ]]; then
-            echo "dist-tag=beta" >> "$GITHUB_OUTPUT"
-          elif [[ $PKG_VERSION == *-next* ]]; then
-            echo "dist-tag=next" >> "$GITHUB_OUTPUT"
           else
             echo "dist-tag=latest" >> "$GITHUB_OUTPUT"
           fi

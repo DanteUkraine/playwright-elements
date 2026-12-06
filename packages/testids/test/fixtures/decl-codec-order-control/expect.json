@@ -1,0 +1,24 @@
+{
+  "title": "option ORDER does not matter: { keyCodec: [...], type: 'factory' } validates with type read first - both lanes pass",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-v1s2:w1n1:1"
+    },
+    "forbiddenInProd": [
+      "app-retry",
+      "v1s2",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

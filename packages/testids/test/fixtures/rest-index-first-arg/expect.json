@@ -1,0 +1,20 @@
+{
+  "title": "a rest-parameter write items[1][key] maps to the SECOND call argument: spreading the first argument passes the strict build",
+  "status": "fixed",
+  "reason": "the analysis kept only the rest parameter's start position, so the write tainted every argument from there on and a correct spread of the first argument failed with RAW_ATTRIBUTE",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "first",
+      "h2": "stamp"
+    },
+    "attributes": {
+      "h2": "app-retry-w1"
+    }
+  }
+}

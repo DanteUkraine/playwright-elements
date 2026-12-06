@@ -1,0 +1,9 @@
+{
+  "title": "a write in an inner call of a builder chain must not vanish with the stamp",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["SIDE_EFFECT"] },
+    "e2e": { "build": "ok" },
+    "text": { "div": "Before After" }
+  }
+}

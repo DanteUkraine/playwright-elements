@@ -1,0 +1,10 @@
+{
+  "title": "a stamp that omits the attribute name fails when the project polices a custom attribute",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["UNSAFE_STAMP"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-hero" }
+  }
+}

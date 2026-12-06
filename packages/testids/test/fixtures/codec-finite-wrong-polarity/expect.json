@@ -1,0 +1,16 @@
+{
+  "title": "a POSITIVE Number.isFinite guard throws on finite values and lets NaN through - wrong polarity, not a guard: refused",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "oracle": "build"
+  }
+}

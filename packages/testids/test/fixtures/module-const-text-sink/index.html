@@ -1,0 +1,15 @@
+<!doctype html>
+<html data-attrname="data-test&#105;d">
+  <head><meta charset="utf-8" /><title>fixture</title></head>
+  <body>
+    <div id="root"></div>
+    <pre id="note"></pre>
+    <script type="module">
+      // The name comes from runtime data so the chunk carries no literal use.
+      const attr = document.documentElement.dataset.attrname ?? '';
+      const markup = `<p ${attr}="text-marker">Text</p>`;
+      document.getElementById('note').textContent = markup;
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

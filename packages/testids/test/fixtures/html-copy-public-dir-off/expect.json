@@ -1,0 +1,12 @@
+{
+  "title": "copyPublicDir: false disables the public/ scan because Vite copies nothing",
+  "status": "fixed",
+  "reason": "the scan keyed on publicDir only, so build.copyPublicDir: false still scanned files Vite never copies and blocked valid builds",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" },
+    "forbiddenInProd": ["public-marker"]
+  }
+}

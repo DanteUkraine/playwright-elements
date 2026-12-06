@@ -1,0 +1,16 @@
+{
+  "title": "a statically invalid factory key (empty string) is refused with SIDE_EFFECT before the stamp is removed; the E2E lane keeps the runtime throw of the public factory",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "oracle": "build"
+  }
+}

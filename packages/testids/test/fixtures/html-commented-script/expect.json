@@ -1,0 +1,12 @@
+{
+  "title": "a commented-out module script in the HTML entry is not an entry: its file is never analyzed and the build passes with a clean production DOM",
+  "status": "fixed",
+  "reason": "the entry scan read HTML as text, so a `<script>` inside an HTML comment entered the walk and the unused file's raw data-testid failed the strict build",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" },
+    "forbiddenInProd": ["unused-marker"]
+  }
+}

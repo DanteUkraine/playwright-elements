@@ -1,0 +1,16 @@
+{
+  "title": "a factory call with an empty argument list (through an as-cast) reports the arity mismatch at the CALL's coordinates instead of an internal error",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "oracle": "build"
+  }
+}

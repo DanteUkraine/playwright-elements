@@ -268,12 +268,19 @@ const submitId = button('submit'); // 'btn-submit'
 import { testIdProps } from 'playwright-elements';
 import { ids } from './testIds';
 
+// Hoist the read: strict stripping removes the stamp with its argument and
+// rejects one it cannot prove free of side effects (`SIDE_EFFECT`).
+const submitId = ids.button.submit;
+
 function MyButton() {
-  return <button {...testIdProps(ids.button.submit)}>Submit</button>;
+  return <button {...testIdProps(submitId)}>Submit</button>;
 }
 ```
 
-This spreads `data-testid="btn-submit"` onto the element.
+This spreads `data-testid="btn-submit"` onto the element. `PE_TESTIDS` decides
+whether that attribute reaches the DOM (default `on`), and
+`testIdsPlugin({ strip: 'strict' })` removes the whole stamp from a production
+build.
 
 ### How do I select elements by Test ID?
 
@@ -664,8 +671,11 @@ Use factories and prefix selectors:
 ```typescript
 const item = factory<'list.item'>('list-item');
 
-// In component
-<div {...testIdProps(item(product.id))} />
+// In component: compute the ID before the element, never inside the stamp.
+function ProductRow({ product }: { product: Product }) {
+  const itemId = item(product.id);
+  return <div {...testIdProps(itemId)} />;
+}
 
 // In test
 const allItems = $byTestIdPrefix(item);

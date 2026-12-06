@@ -1,0 +1,16 @@
+{
+  "title": "sample markup inside a textarea is text, not an attribute",
+  "status": "fixed",
+  "reason": "the scan read the content of textarea, script, style and title as markup, so a documentation sample was refused as a leaked attribute",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    }
+  }
+}

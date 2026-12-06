@@ -1,0 +1,16 @@
+{
+  "title": "a key binding read before its initialization (TDZ) is refused with SIDE_EFFECT; hoisted-key-control covers the initialized-before-call form",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "oracle": "build"
+  }
+}

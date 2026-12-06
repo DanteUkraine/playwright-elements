@@ -1,0 +1,17 @@
+{
+  "title": "a numeric literal key in a spread is a statically known name",
+  "status": "fixed",
+  "reason": "a numeric key fell through the name test, so `{ 0: 'Ready' }` was reported as a key computed at runtime and a valid element was refused",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "ready",
+      "p": "Ready"
+    }
+  }
+}

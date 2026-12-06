@@ -1,0 +1,17 @@
+{
+  "title": "a spread of a const-bound options object (const options = { value: '' } as const; { ...options }) merges for validation: refused, declaration KEPT",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "oracle": "build",
+    "generate": "skip"
+  }
+}

@@ -1,56 +1,58 @@
 #!/bin/bash
-# README Fence Pairing Check
-# 
-# This script checks that all code fences in the README are properly paired.
+# Markdown Fence Pairing Check
+#
+# Checks that all code fences in the given markdown files are properly paired.
 # Previously, a missing closing fence caused the entire Test IDs section
 # to render with inverted formatting (headings as code, examples as prose).
+#
+# Usage: check-readme-fences.sh [file ...]   (default: all published docs)
 
 set -e
 
 # Change to project root
 cd "$(dirname "$0")/../.."
 
-echo "=========================================="
-echo "README Fence Pairing Check"
-echo "=========================================="
-echo ""
-
-# First, check that the number of opening and closing fences match
-# Opening fences have language tags: ```ts, ```tsx, ```javascript, etc.
-OPENING_FENCES=$(grep -c -e '^```ts$' -e '^```typescript$' -e '^```tsx$' -e '^```javascript$' -e '^```json$' -e '^```html$' -e '^```bash$' README.md || true)
-# Closing fences are bare: ```
-CLOSING_FENCES=$(grep -c '^```$' README.md || true)
-
-echo "Opening fences (language-tagged): ${OPENING_FENCES}"
-echo "Closing fences (bare): ${CLOSING_FENCES}"
-echo ""
-
-if [ "$OPENING_FENCES" -ne "$CLOSING_FENCES" ]; then
-  echo "❌ FAILED: Fence count mismatch"
-  echo "Opening: ${OPENING_FENCES}, Closing: ${CLOSING_FENCES}"
-  exit 1
+FILES=("$@")
+if [ ${#FILES[@]} -eq 0 ]; then
+  FILES=(README.md packages/testids/README.md docs/test_ids.md)
 fi
 
-echo "✅ Fence counts match"
-echo ""
+check_file() {
+  local FILE="$1"
+  echo "------------------------------------------"
+  echo "Checking ${FILE}"
+  echo "------------------------------------------"
 
-# Now check for the specific bug: language-tagged fences appearing where closing fences should be
-echo "Checking fence pairing integrity..."
+  if [ ! -f "$FILE" ]; then
+    echo "❌ FAILED: ${FILE} not found"
+    return 1
+  fi
 
-# Use a simpler approach - create a temporary awk script file
-AWK_SCRIPT_FILE=$(mktemp)
-cat > "$AWK_SCRIPT_FILE" <<'AWKEOF'
-BEGIN {
-  inside = 0;
-  bad = 0;
-}
+  # Opening fences have language tags: ```ts, ```tsx, ```json, etc.
+  local OPENING_FENCES CLOSING_FENCES
+  OPENING_FENCES=$(grep -c -e '^```[a-zA-Z]' "$FILE" || true)
+  # Closing fences are bare: ```
+  CLOSING_FENCES=$(grep -c '^```$' "$FILE" || true)
+
+  echo "Opening fences (language-tagged): ${OPENING_FENCES}"
+  echo "Closing fences (bare): ${CLOSING_FENCES}"
+
+  if [ "$OPENING_FENCES" -ne "$CLOSING_FENCES" ]; then
+    echo "❌ FAILED: ${FILE} fence count mismatch (opening ${OPENING_FENCES}, closing ${CLOSING_FENCES})"
+    return 1
+  fi
+  echo "✅ Fence counts match"
+
+  # A language-tagged fence must never appear while a block is open, and no
+  # block may remain open at EOF.
+  local AWK_SCRIPT_FILE AWK_RESULT
+  AWK_SCRIPT_FILE=$(mktemp)
+  cat > "$AWK_SCRIPT_FILE" <<'AWKEOF'
+BEGIN { inside = 0; bad = 0; }
 /^```/ {
   lang = substr($0, 4);
-  if (!inside) {
-    inside = 1;
-    openline = NR;
-    current_lang = lang;
-  } else {
+  if (!inside) { inside = 1; openline = NR; }
+  else {
     if (lang != "") {
       printf "line %d: fence tagged \"%s\" closes the block opened at line %d — that block was never closed\n", NR, lang, openline;
       bad = 1;
@@ -59,62 +61,56 @@ BEGIN {
   }
 }
 END {
-  if (inside) {
-    printf "unclosed fence at EOF (opened line %d)\n", openline;
-    bad = 1;
-  }
+  if (inside) { printf "unclosed fence at EOF (opened line %d)\n", openline; bad = 1; }
   exit bad;
 }
 AWKEOF
+  AWK_RESULT=$(awk -f "$AWK_SCRIPT_FILE" "$FILE" 2>&1 || true)
+  rm "$AWK_SCRIPT_FILE"
 
-# Run the awk check
-AWK_RESULT=$(awk -f "$AWK_SCRIPT_FILE" README.md 2>&1 || true)
-rm "$AWK_SCRIPT_FILE"
+  if [ -n "$AWK_RESULT" ]; then
+    echo "❌ FAILED: ${FILE} fence pairing is incorrect"
+    echo "$AWK_RESULT"
+    return 1
+  fi
+  echo "✅ All fences are properly paired"
+  return 0
+}
 
-if [ -n "$AWK_RESULT" ]; then
-  echo "❌ FAILED: README fence pairing is incorrect"
-  echo ""
-  echo "$AWK_RESULT"
-  exit 1
-fi
-
-echo "✅ All fences are properly paired"
-echo ""
-
-# Additional check: verify specific lines
-# Line 79 should have a closing fence after login.test.ts
-# Line 137 should not have an orphaned bare fence
-
-echo "Checking specific lines..."
-
-# Check line 79 (login.test.ts opening fence)
-LINE_79=$(sed -n '79p' README.md)
-if [ -z "$LINE_79" ]; then
-  echo "⚠️  Line 79 not found (file may have changed)"
-else
-  echo "  Line 79: $LINE_79"
-fi
-
-# Check if there's a closing fence after the login.test.ts example
-# The opening fence should be at line 79, closing should be after line 89
-LINES_AFTER_79=$(sed -n '80,95p' README.md)
-if echo "$LINES_AFTER_79" | grep -q '^\`\`\`$'; then
-  echo "✅ Closing fence found after login.test.ts"
-else
-  echo "⚠️  No closing fence found after login.test.ts"
-fi
-
-# Check for orphaned bare fence at line 137
-LINE_137=$(sed -n '137p' README.md)
-if [ "$LINE_137" = "\`\`\`" ]; then
-  echo "❌ FAILED: Orphaned bare fence at line 137"
-  exit 1
-else
-  echo "✅ No orphaned bare fence at line 137"
-fi
-
-echo ""
 echo "=========================================="
-echo "✅ SUCCESS: README fences are correct"
+echo "Markdown Fence Pairing Check"
+echo "=========================================="
+echo ""
+
+FAILED=0
+for FILE in "${FILES[@]}"; do
+  if ! check_file "$FILE"; then
+    FAILED=1
+  fi
+done
+
+# Root-README-specific regression checks (only when README.md is checked)
+if printf '%s\n' "${FILES[@]}" | grep -qx 'README.md'; then
+  echo "------------------------------------------"
+  echo "Root README regression checks"
+  echo "------------------------------------------"
+  LINE_137=$(sed -n '137p' README.md)
+  if [ "$LINE_137" = "\`\`\`" ]; then
+    echo "❌ FAILED: Orphaned bare fence at line 137"
+    FAILED=1
+  else
+    echo "✅ No orphaned bare fence at line 137"
+  fi
+fi
+
+echo ""
+if [ "$FAILED" -ne 0 ]; then
+  echo "=========================================="
+  echo "❌ FAILED: fence checks failed"
+  echo "=========================================="
+  exit 1
+fi
+echo "=========================================="
+echo "✅ SUCCESS: all fences are correct"
 echo "=========================================="
 exit 0

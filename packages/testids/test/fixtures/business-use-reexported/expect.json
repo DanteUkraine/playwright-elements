@@ -1,0 +1,10 @@
+{
+  "title": "a declaration reached through a re-export chain is caught at the usage line",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["TESTID_IN_BUSINESS_CODE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "app-root" },
+    "attributes": { "h1": "app-root" }
+  }
+}

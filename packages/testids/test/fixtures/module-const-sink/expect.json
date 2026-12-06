@@ -1,0 +1,22 @@
+{
+  "title": "a bundled module that binds an HTML string to a const and passes it to an HTML sink is caught by the chunk scan (RETAINED_ATTRIBUTE)",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-hero",
+      "p": "module-const-marker"
+    }
+  }
+}

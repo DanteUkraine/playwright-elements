@@ -7,6 +7,164 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.21.0] - 2026-12-03
+
+The framework package now ships the `@playwright-elements/testids` 1.1.0 API.
+`playwright-elements` declares `^1.1.0-rc2` in this release; the range moves to
+`^1.1.0` when the standalone package leaves the candidate stage.
+
+### Added
+
+- **`playwright-elements/testIds/registry`**: `defineTestIdScope`,
+  `isTestIdScope` and the scope types (`TestIdScope`, `TestIdScopeInput`,
+  `TestIdScopeMode`, `TestIdScopePath`), mirroring
+  `@playwright-elements/testids/registry`. The `generate-registry` CLI validates
+  the same declarations and emits `selectorScopes`.
+- **`defineTestId` and `testIdPathToValue`** on both framework entries
+  (`playwright-elements` and `playwright-elements/testids`), with the declaration
+  types `TestIdEntryType`, `TestIdKeySegmentType`, `TestIdKeySample`,
+  `TestIdAliasDeclaration`, `DefineTestIdCommonOptions`,
+  `DefineTestIdKindOptions`, `DefineTestIdStaticOptions`,
+  `DefineTestIdFactoryOptions` and `DefineTestIdBareOptions`.
+
+### Changed
+
+- **`@playwright-elements/testids`** moved from `^1.0.0` to `^1.1.0-rc2`. The
+  legacy builders (`sid`, `factory`, `bareFactory`, `ns`, `unsafeId`,
+  `testIdProps`, `testIdValue`) and their selectors are unchanged: the brand is
+  structural, so IDs built by either version interoperate.
+
+---
+
+## [1.1.0-rc2] - 2026-12-03 — `@playwright-elements/testids` 1.1.0 second release candidate
+
+Second candidate. It closes defect classes that a green build did not catch, and
+it states the strict build's boundary explicitly. Note the behaviour changes
+relative to `1.1.0-rc1`: a strict build that passed there can fail here on
+purpose. The migration block at the end says what to adjust.
+
+### Fixed
+
+- **The strict build no longer changes the application's behaviour.** A stamp
+  argument counted as deletable as soon as the callee was recognized, so
+  `testIdProps(retryId(label += ' After'))` dropped the mutation and reading
+  `card.id` dropped a getter call: production rendered `Before` where the E2E
+  lane rendered `Before After`. Every argument is now proven recursively, or the
+  build fails with `SIDE_EFFECT` naming the sub-expression to hoist.
+- **A hand-written registry no longer ships with a green build.** A strict build
+  exited 0 while the artifact kept the test IDs: `const titleId = ids.hero.title`
+  over a `{ sid(...), factory(...) }` registry was never removed, because the
+  removal pass only accepted bindings that derived from the *generated* registry.
+  Such a binding, the registry declaration and the package entry now leave the
+  graph (`RETAINED_TEST_ID` guards the artifact if anything still slips through),
+  and a value your own code reads fails with `TESTID_IN_BUSINESS_CODE` instead of
+  shipping quietly.
+- **A hoisted declaration factory is a stamp, not business code.** The documented
+  advice "compute it into a `const` before the element" was rejected for
+  declarations: `const heroId = hero('w1')` (or `const id = locationName`) read as
+  a live use of the `defineTestId` declaration and failed with
+  `TESTID_IN_BUSINESS_CODE`, so the hoist threw away the declaration and could not
+  be used at all. A read inside a declarator whose own reads are all stamps is now
+  treated as part of the stamp chain.
+- **The bound stamp proves its argument.** `data-testid={testIdValue(bump())}`
+  deleted the attribute without asking the purity prover that the spread form
+  already uses, so the call vanished while `<h2 {...testIdProps(bump())}>` was
+  rejected 12 lines earlier. It reports the same `SIDE_EFFECT` now.
+- **A removed declaration cannot leave a dangling reference across modules.** An
+  imported ID used in business code (`<h1>{panel}</h1>`) kept its reference while
+  the declaration and the import were removed: production threw
+  `ReferenceError: panel is not defined`, the E2E lane rendered. References are
+  resolved through aliases, namespace imports and re-export chains before any
+  edit is planned; business use reports `TESTID_IN_BUSINESS_CODE` at the usage
+  line, and a post-transform net reports `DANGLING_REFERENCE`.
+- **The analysed set is the Vite module graph, not the tsconfig file list.** A
+  component outside `include`, or a solution-style root config, was skipped while
+  Vite bundled it and left `data-testid` in production; a co-located test Vite
+  never bundles could stop the build. Modules reached through
+  `import.meta.glob` or a template/concatenated `import()` with a static prefix
+  are analysed and stripped like any other; `UNANALYZED_MODULE` is reserved for
+  what cannot be read at all — a query import (`?raw`, `?url`, `?inline`) or an
+  import injected by another build step.
+- **A successful strict build cannot leave attributes in the DOM.** A statically
+  known key inside a JSX object spread is a raw attribute, and a stamp that omits
+  the attribute name is rejected when the project polices a custom `attribute`.
+- **Inline source maps no longer carry the removed source.** With
+  `build.sourcemap: 'inline'` the map travelled inside the script as base64 and
+  still contained the removed declaration and stamp, where no artifact scan could
+  see it. `sourcesContent` is nulled and `names` cleared in external and inline
+  maps alike.
+- **The generated registry can leave the production graph.** A local
+  `const key = keys.items.row('BTC', 42)` read only by stamps is removed with
+  them; previously the registry module shipped even though the DOM was clean.
+- **The CLI rejects a key sample that collides with another factory's selector
+  family** (`PREFIX_COLLISION`, both declaration locations), and **`migrate`
+  keeps the builder's own semantics**: `sid('market', '', 'label')` yields
+  `market-label` (it produced `market--label`), an argument the builder would
+  throw on is reported instead of guessed, and a comment above a declaration no
+  longer costs it its `aliasPrefixes`.
+- **The dev server never serves a stale module.** The plugin answered with the
+  plan it built at startup, so a request after an edit returned the old text; the
+  content on disk decides now.
+
+### Added
+
+- **The artifact is checked, not assumed** (`verify: 'artifacts'`, default in
+  strict): the plugin knows every ID the declarations and builder calls can emit
+  and refuses to write a chunk that still contains one, naming the declaration and
+  the file. `verify: 'off'` covers a literal that legitimately matches the app's
+  own data. `no-restricted-syntax` now also rejects `await await`, the shape an
+  `eslint --fix` run produced in the integration suite.
+- **The suite owns its contract**: a traceability guard (every runtime export of
+  every published entry point, every diagnostic code, CLI command, flag, exit
+  code and stripping mode is referenced by a test or recorded as a known gap), a
+  conditional-skip guard, and a coverage gate with per-group ratchets.
+- **A behaviour oracle for the strict lanes**: every fixture builds twice
+  (production and `PE_TESTIDS=on`), both builds are served, and the assertions
+  are the application's visible text, page errors, zero attributes in production
+  and exact attributes in the E2E lane — not the exit code of a build.
+- End-to-end coverage of the dev server and of inline source maps, which decode
+  the artifact instead of grepping it.
+
+### Changed
+
+- Literal `sid(...)`/`ns(...)` arguments in `migrate` follow the public builder:
+  empty parts are dropped.
+- The strict build fails where `1.1.0-rc1` passed. That is the intended
+  contract.
+
+### Migration from 1.1.0-rc1
+
+1. Run the strict build. A new failure is one of: `SIDE_EFFECT` (hoist the
+   expression into a `const` before the element), `TESTID_IN_BUSINESS_CODE` /
+   `DANGLING_REFERENCE` (stop using the ID as UI text), `RAW_ATTRIBUTE` (a raw
+   attribute, including a statically known key in a JSX spread), `UNSAFE_STAMP`
+   (pass the configured attribute name explicitly), `UNANALYZED_MODULE` (drop the
+   `?raw`/`?url` query or make the specifier static), `RETAINED_TEST_ID` (an ID
+   still reached a chunk: find the module that kept it, or set `verify: 'off'`
+   when the literal is your own data).
+2. Re-run `generate-registry check`. A `PREFIX_COLLISION` on a declared
+   `keySamples` value means the sample already matches another factory's selector
+   family: rename the sample, or declare a directed alias with a reason on both
+   sides.
+3. Regenerate anything `migrate` produced in the previous candidate: literal
+   `sid(...)` arguments now follow the builder, so a value with doubled
+   separators was wrong.
+4. The public API is unchanged: the DOM-only mode and the `/builder`,
+   `/selectors`, `/strippable`, `/registry`, `/vite` entry points keep their
+   surface and the structural brand.
+
+## [1.1.0-rc1] - 2026-11-30 — `@playwright-elements/testids` 1.1.0 release candidate
+
+### 🚀 Major Changes
+
+- **`defineTestId` declarations**: declare a test ID next to the component (`defineTestId('weather.retry', { type: 'factory' })`) — a typed runtime value and a statically analyzable declaration in one. Deterministic kebab-case path → value (`weather.locationName` → `weather-location-name`), brand from path or explicit `kind` / `kindMode: 'generic'`.
+- **`generate-registry` CLI bin** (works no-config via `npx generate-registry`, on Node ≥ 22 and Bun): scans the TS project, validates (duplicate paths/brands/values, prefix collisions with directed aliases, key samples, `keyCodec` v1 tuples, scope cycles) and deterministically emits a typed `registry.generated.ts` (`ids`, `selectors`, `selectorScopes`, `testIdAttribute`, `keys`). Modes `generate | check | migrate | discover`; exit codes `0/1/2/3`; `--format text|json`; safe atomic writes with lock and ownership header; `check` is read-only. No JSON manifests or generator config.
+- **`defineTestIdScope`** in the new browser-safe `/registry` entry (also re-exported as `playwright-elements/testIds/registry`) for scoped selectors.
+- **Strict production stripping** via `@playwright-elements/testids/vite` (`testIdsPlugin({ strip: 'strict' })`): AST-level removal of test-ID code and metadata from production bundles (not just the DOM attribute), with build-time errors for raw attributes, business-logic uses and unproven side effects; `PE_TESTIDS` priority matches the runtime emitter; published source maps are sanitized.
+- **Compatibility**: all 1.0.x APIs, entry points and the structural brand are unchanged; `playwright-elements/testids` and the full-package subpaths re-export the new helpers; `generate-index` is untouched. Browser entry points still load zero Node/TypeScript/Vite modules (purity guards extended, not weakened).
+
+---
+
 ## [1.20.0] - 2026-11-10
 
 ### 🔧 Tooling & Dependencies

@@ -1,0 +1,11 @@
+{
+  "title": "a constructor that installs a getter on `this` indirectly — through a local helper (`install(this)`) or an alias (`const instance = this`) — makes the field read in the stamp a SIDE_EFFECT",
+  "status": "fixed",
+  "reason": "the getter runs on every read of `row.id`; stripping the stamp would delete that read, so production printed Before while the E2E lane printed Installed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["SIDE_EFFECT"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Installed", "h2": "Installed" },
+    "attributes": { "h1": "app-retry-w1", "h2": "app-retry-w1" }
+  }
+}

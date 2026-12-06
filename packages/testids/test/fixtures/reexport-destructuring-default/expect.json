@@ -1,0 +1,22 @@
+{
+  "title": "a re-exporting module that initialises the page from a binding pattern default",
+  "status": "fixed",
+  "reason": "the declaration was judged by its initialiser alone, so a default inside the pattern was invisible; the import was dropped and production kept Original while E2E showed Initialized",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Initialized"
+    },
+    "attributes": {
+      "h1": "app-retry-x"
+    },
+    "forbiddenInProd": [
+      "app-retry-x"
+    ]
+  }
+}

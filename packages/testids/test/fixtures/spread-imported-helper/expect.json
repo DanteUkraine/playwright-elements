@@ -1,0 +1,27 @@
+{
+  "title": "mutations through IMPORTED helpers are traced across the module boundary: a setter calling writeMarker(this, key) and a decorate(attrs, key) call before the spread both fail the strict build",
+  "status": "fixed",
+  "reason": "the helper's body lives in another module, so the per-file parameter analysis never saw the write; production shipped the marker attribute",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "one",
+      "h2": "two",
+      "h3": "three",
+      "h4": "four"
+    },
+    "attributes": {
+      "h1": "imported-setter-marker",
+      "h2": "imported-mutation-marker",
+      "h4": "app-retry-w1"
+    }
+  }
+}

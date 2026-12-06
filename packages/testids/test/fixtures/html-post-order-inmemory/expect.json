@@ -1,0 +1,22 @@
+{
+  "title": "a post-order transformIndexHtml injection is caught in the in-memory final HTML too (build.write: false) — covered by vite-html-final.spec.ts on Vite 8 and 5.4.21",
+  "status": "fixed",
+  "reason": "generateBundle runs order post, after vite:build-html applied every transformIndexHtml hook, so the emitted asset is scanned even when nothing is written to disk",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

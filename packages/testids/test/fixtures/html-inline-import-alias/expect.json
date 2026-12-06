@@ -1,0 +1,12 @@
+{
+  "title": "an inline module import through a Vite resolve.alias (`import \"@extra/side\"`) resolves like Vite: extra/side.ts joins the graph (data-side=loaded, no UNANALYZED_MODULE)",
+  "status": "fixed",
+  "reason": "the inline-import resolver used only the TS resolver, which knows no Vite alias, so @extra/side stayed out of the graph and buildEnd reported UNANALYZED_MODULE although Vite built it",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" },
+    "parity": { "html": { "data-side": "loaded" } }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "title": "a write through an alias of a function parameter reaches the caller's object",
+  "status": "fixed",
+  "reason": "`const c = b; c.attrs = …` inside install() roots at the alias, not the parameter; the write-into check did not expand the parameter's alias set",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "UNSAFE_SPREAD",
+        "RAW_ATTRIBUTE",
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h2": "app-retry-w1"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "title": "an imported declaration used only for a stamp leaves the production graph",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-root" },
+    "forbiddenInProd": ["app-root", "testIdProps", "defineTestId"]
+  }
+}

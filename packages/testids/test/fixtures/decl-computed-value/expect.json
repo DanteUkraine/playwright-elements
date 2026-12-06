@@ -1,0 +1,17 @@
+{
+  "title": "a computed option key with a static name ({ ['value']: '' }) is the same option: the invalid value is refused and the declaration is KEPT (independent of generate)",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "oracle": "build",
+    "generate": "skip"
+  }
+}

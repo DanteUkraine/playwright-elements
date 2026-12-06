@@ -1,0 +1,11 @@
+{
+  "title": "an attribute a post-order transformIndexHtml injects is caught in the emitted HTML file",
+  "status": "fixed",
+  "reason": "only the source HTML was scanned at transformIndexHtml time; a post hook can rewrite the page afterwards, so the file written to disk is scanned in writeBundle too",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RETAINED_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

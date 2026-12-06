@@ -1,0 +1,21 @@
+{
+  "title": "an inline module that binds an HTML string to a local const and passes it to insertAdjacentHTML is refused with RETAINED_ATTRIBUTE at index.html coordinates",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    }
+  }
+}
