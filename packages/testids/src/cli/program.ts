@@ -19,7 +19,7 @@ import { emit } from './emit';
 import { migrate } from './migrate';
 import { render, renderStamps } from './render';
 import { resolveProject, resolveProjectRoot } from './scan';
-import { analyzeStamps, validateStamps, type StampRecord } from './stamps';
+import { analyzeStamps, dedupeStamps, validateStamps, type StampRecord } from './stamps';
 import { loadTypescript } from './tsload';
 import { byPath, validate } from './validate';
 
@@ -43,6 +43,19 @@ export async function run(options: RunOptions): Promise<void> {
     const attribute = options.attribute ?? 'data-testid';
     if (!ATTRIBUTE.test(attribute)) {
       throw new Failure([{ code: 'ARGUMENTS', location: 'cli', message: `--attribute must be a lowercase data-* name, got "${attribute}"` }], 2);
+    }
+    if (options.macro && attribute !== 'data-testid') {
+      // The reserved JSX stamp has no attribute argument, so macro mode can only
+      // stamp data-testid; declaring another attribute in the generated registry
+      // made the registry, the E2E lane and the selectors disagree.
+      throw new Failure(
+        [{
+          code: 'ARGUMENTS',
+          location: 'cli',
+          message: `--attribute ${JSON.stringify(attribute)} cannot be combined with --macro: the testIdProps stamp always writes data-testid, so a registry declaring another attribute would disagree with the DOM; drop the flag, or generate without --macro to use a custom attribute`,
+        }],
+        2,
+      );
     }
     const ts = await loadTypescript();
     const out = resolve(cwd, options.out ?? 'src/testIds/registry.generated.ts');
@@ -155,7 +168,9 @@ export async function run(options: RunOptions): Promise<void> {
           2,
         );
       }
-      const macroDiagnostics = [...uniqueDiagnostics, ...stampDiagnostics, ...validateStamps(stamps)];
+      // A file included by two referenced tsconfigs is analyzed twice; that is
+      // ONE declaration site, not a duplicate path.
+      const macroDiagnostics = [...uniqueDiagnostics, ...stampDiagnostics, ...validateStamps(dedupeStamps(stamps))];
       if (macroDiagnostics.length) throw new Failure(macroDiagnostics, 2);
       const contents = renderStamps(stamps, { attribute, selectors: options.selectors });
       const inputs = new Set<string>([

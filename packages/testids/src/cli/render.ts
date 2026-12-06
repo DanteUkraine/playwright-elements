@@ -189,16 +189,23 @@ export function renderStamps(stamps: readonly StampRecord[], options: RenderOpti
     ];
   });
   const header = MACRO_GENERATOR_HEADER;
-  return [
+  // `--no-selectors` is honoured here too: a project that disables selectors
+  // must not get a `selectors` export (and its selector imports) back.
+  const imports = options.selectors
+    ? `import { stampExactSelector, stampFamilySelector, stampId, stampSelector } from '@playwright-elements/testids/stamp';`
+    : `import { stampId } from '@playwright-elements/testids/stamp';`;
+  const lines = [
     header,
-    `import { stampExactSelector, stampFamilySelector, stampId, stampSelector } from '@playwright-elements/testids/stamp';`,
+    imports,
     `import type { TestId } from '@playwright-elements/testids/builder';`,
     '',
     `export const testIdAttribute = ${quoted(options.attribute)};`,
     '',
     `export const ids = {\n${treeSource(treeFrom(idLeaves), (value) => value)}\n} as const`,
     '',
-    `export const selectors = {\n${treeSource(treeFrom(selectorLeaves), (value) => value)}\n} as const`,
-    '',
-  ].join('\n');
+  ];
+  if (options.selectors) {
+    lines.push(`export const selectors = {\n${treeSource(treeFrom(selectorLeaves), (value) => value)}\n} as const`, '');
+  }
+  return lines.join('\n');
 }

@@ -315,3 +315,173 @@ test.describe('generate --macro: negative probes (exit 2, file:line:col)', () =>
     expect(result.diagnostics.some((d) => d.code === 'RAW_ATTRIBUTE')).toBe(true);
   });
 });
+
+test.describe('generate --macro: a key must be initialized when the stamp runs', () => {
+  let fx: Fixture;
+
+  test.beforeEach(() => {
+    fx = makeFixture(withApp());
+  });
+
+  test.afterEach(() => fx.cleanup());
+
+  test('a default parameter that reads a later parameter is refused with coordinates', () => {
+    fx.write(
+      'src/Bad.tsx',
+      `export function Bad(view = <div {...testIdProps('k.default', rowId)}>x</div>, rowId = 'AAPL') {
+  return view;
+}
+`,
+    );
+    const result = fx.runJson('generate', '--macro');
+    expect(result.status).toBe(2);
+    const diagnostic = result.diagnostics.find((d) => d.code === 'MACRO_KEY_BINDING');
+    expect(diagnostic).toBeDefined();
+    expect(diagnostic!.location).toContain('src/Bad.tsx');
+    expect(diagnostic!.location).toMatch(/:\d+:\d+$/);
+    expect(diagnostic!.message).toMatch(/temporal dead zone/);
+  });
+
+  test('the legal order (key declared before the initializer) generates', () => {
+    fx.write(
+      'src/Good.tsx',
+      `export function Good(rowId = 'AAPL', view = <div {...testIdProps('k.default', rowId)}>x</div>) {
+  return view;
+}
+`,
+    );
+    expect(fx.run('generate', '--macro').status).toBe(0);
+    expect(fx.read('src/testIds/registry.generated.ts')).toContain('default: (key: string): TestId<"k.default">');
+  });
+
+  test('a stamp inside its own initializer is refused', () => {
+    fx.write(
+      'src/Bad.tsx',
+      `export function Bad() {
+  const view = <div {...testIdProps('k.self', view)}>x</div>;
+  return view;
+}
+`,
+    );
+    const result = fx.runJson('generate', '--macro');
+    expect(result.status).toBe(2);
+    expect(result.diagnostics.map((d) => d.code)).toContain('MACRO_KEY_BINDING');
+  });
+});
+
+test.describe('generate --macro: valid string keys it used to reject', () => {
+  let fx: Fixture;
+
+  test.beforeEach(() => {
+    fx = makeFixture(withApp());
+  });
+
+  test.afterEach(() => fx.cleanup());
+
+  test('a destructured local const and a branded string parameter generate', () => {
+    fx.write(
+      'src/Keys.tsx',
+      `type RowId = string & { readonly __rowId: unique symbol };
+
+export function Rows({ row, rowId }: { row: { id: string }; rowId: RowId }) {
+  const { id } = row;
+  return (
+    <ul>
+      <li {...testIdProps('keys.destructured', id)}>{id}</li>
+      <li {...testIdProps('keys.branded', rowId)}>{rowId}</li>
+    </ul>
+  );
+}
+`,
+    );
+    const result = fx.run('generate', '--macro');
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+    const registry = fx.read('src/testIds/registry.generated.ts');
+    expect(registry).toContain('destructured: (key: string): TestId<"keys.destructured">');
+    expect(registry).toContain('branded: (key: string): TestId<"keys.branded">');
+  });
+});
+
+test.describe('generate --macro: macro-mode arguments are honoured or refused', () => {
+  let fx: Fixture;
+
+  test.beforeEach(() => {
+    fx = makeFixture(withApp());
+  });
+
+  test.afterEach(() => fx.cleanup());
+
+  test('--attribute cannot be combined with --macro (the stamp has no attribute argument)', () => {
+    const result = fx.runJson('generate', '--macro', '--attribute', 'data-qa');
+    expect(result.status).toBe(2);
+    expect(result.diagnostics[0].code).toBe('ARGUMENTS');
+    expect(result.diagnostics[0].message).toMatch(/cannot be combined with --macro/);
+    expect(fx.exists('src/testIds/registry.generated.ts')).toBe(false);
+    // Legacy (non-macro) generation keeps its custom attribute.
+    expect(fx.run('generate', '--attribute', 'data-qa').status).toBe(0);
+    expect(fx.read('src/testIds/registry.generated.ts')).toContain('export const testIdAttribute = "data-qa"');
+  });
+
+  test('--no-selectors is honoured in macro mode', () => {
+    const result = fx.run('generate', '--macro', '--no-selectors');
+    expect(result.status).toBe(0);
+    const registry = fx.read('src/testIds/registry.generated.ts');
+    expect(registry).toContain('export const ids = {');
+    expect(registry).not.toContain('export const selectors = {');
+    expect(registry).not.toContain('stampSelector');
+    // The default keeps emitting them.
+    expect(fx.run('generate', '--macro').status).toBe(0);
+    expect(fx.read('src/testIds/registry.generated.ts')).toContain('export const selectors = {');
+  });
+});
+
+test.describe('generate --macro: referenced tsconfigs judge the same declarations', () => {
+  const SUB = (include: string[]): string =>
+    JSON.stringify({
+      compilerOptions: {
+        jsx: 'react-jsx', module: 'esnext', moduleResolution: 'bundler', strict: true, skipLibCheck: true,
+      },
+      include,
+    });
+
+  let fx: Fixture;
+
+  test.afterEach(() => fx.cleanup());
+
+  test('one file shared by two subprojects is ONE declaration site', () => {
+    fx = makeFixture(
+      {
+        'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './app' }, { path: './web' }] }),
+        'app/tsconfig.json': SUB(['src', '../shared']),
+        'web/tsconfig.json': SUB(['src', '../shared']),
+        'shared/ids.tsx': `export const Shared = () => <div {...testIdProps('shared.one')}>x</div>;\n`,
+        'app/src/a.tsx': `import { Shared } from '../../shared/ids';\nexport const A = () => <section><Shared /></section>;\n`,
+        'web/src/b.tsx': `import { Shared } from '../../shared/ids';\nexport const B = () => <section><Shared /></section>;\n`,
+      },
+      { tsconfig: { files: [], references: [{ path: './app' }, { path: './web' }] } },
+    );
+    const result = fx.runJson('generate', '--macro');
+    expect(result.diagnostics).toEqual([]);
+    expect(result.status).toBe(0);
+  });
+
+  test('two independent declarations of one path still fail, with both locations', () => {
+    fx = makeFixture(
+      {
+        'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './app' }, { path: './web' }] }),
+        'app/tsconfig.json': SUB(['src']),
+        'web/tsconfig.json': SUB(['src']),
+        'app/src/a.tsx': `export const A = () => <div {...testIdProps('shared.one')}>a</div>;\n`,
+        'web/src/b.tsx': `export const B = () => <div {...testIdProps('shared.one')}>b</div>;\n`,
+      },
+      { tsconfig: { files: [], references: [{ path: './app' }, { path: './web' }] } },
+    );
+    const result = fx.runJson('generate', '--macro');
+    expect(result.status).toBe(2);
+    const duplicates = result.diagnostics.filter((d) => d.code === 'DUPLICATE_PATH');
+    expect(duplicates).toHaveLength(1);
+    expect(duplicates[0].location).toContain('src/b.tsx');
+    expect(duplicates[0].related).toContain('src/a.tsx');
+  });
+});

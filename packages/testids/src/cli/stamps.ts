@@ -66,6 +66,29 @@ const unwrapParens = (ts: TsApi, expression: import('typescript').Expression): i
   return current;
 };
 
+/** Parens plus the transparent TS wrappers (`as`, `satisfies`, `!`). */
+const unwrapExpression = (ts: TsApi, expression: import('typescript').Expression): import('typescript').Expression => {
+  let current = unwrapParens(ts, expression);
+  for (;;) {
+    if (ts.isAsExpression(current) || ts.isSatisfiesExpression?.(current) || ts.isNonNullExpression(current)) {
+      current = unwrapParens(ts, current.expression);
+      continue;
+    }
+    return current;
+  }
+};
+
+/** The name of an object-literal property or JSX attribute when it is statically known. */
+const staticPropertyName = (ts: TsApi, name: import('typescript').Node): string | undefined => {
+  if (ts.isIdentifier(name)) return name.text;
+  if (ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return name.text;
+  if (ts.isComputedPropertyName(name)) {
+    const inner = unwrapParens(ts, name.expression);
+    return ts.isStringLiteral(inner) || ts.isNumericLiteral(inner) ? inner.text : undefined;
+  }
+  return undefined;
+};
+
 /** The call expression when `node` is the callee of a macro call, else undefined. */
 const macroCallOf = (ts: TsApi, node: Node): import('typescript').CallExpression | undefined => {
   const parent = node.parent;
@@ -147,14 +170,24 @@ const isBindingName = (ts: TsApi, ident: import('typescript').Identifier): boole
   return false;
 };
 
-/** string, string literal, or a union made only of those — never `any`. */
+/**
+ * string, string literal, a union made only of those, or an intersection that is
+ * string-compatible (a branded `string & { readonly __brand: unique symbol }`)
+ * — never `any`, `unknown`, a non-string primitive or a union with undefined.
+ */
 const isStringLike = (ts: TsApi, type: Type): boolean => {
-  if (type.flags & ts.TypeFlags.Any) return false;
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
   if (type.flags & (ts.TypeFlags.String | ts.TypeFlags.StringLiteral)) return true;
-  if (type.flags & ts.TypeFlags.Union) {
-    return (type as unknown as { types: Type[] }).types.every((part) => isStringLike(ts, part));
-  }
-  return false;
+  const parts = (type as unknown as { types?: Type[] }).types;
+  if (!parts || !(type.flags & (ts.TypeFlags.Union | ts.TypeFlags.Intersection))) return false;
+  if (type.flags & ts.TypeFlags.Union) return parts.every((part) => isStringLike(ts, part));
+  // Intersection: at least one constituent must be string-like, and no
+  // constituent may be a primitive that cannot be a string (a brand is an
+  // object type, so it is allowed next to the string).
+  const incompatible = ts.TypeFlags.Number | ts.TypeFlags.NumberLiteral | ts.TypeFlags.Boolean |
+    ts.TypeFlags.BooleanLiteral | ts.TypeFlags.BigInt | ts.TypeFlags.BigIntLiteral |
+    ts.TypeFlags.ESSymbol | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
+  return parts.some((part) => isStringLike(ts, part)) && parts.every((part) => (part.flags & incompatible) === 0);
 };
 
 /**
@@ -202,18 +235,49 @@ export function analyzeStamps(
     const declaration = symbol?.declarations?.[0] ?? symbol?.valueDeclaration;
     let bound = false;
     const param = declaration ? enclosingParameter(ts, declaration) : undefined;
+    const enclosing = enclosingParameter(ts, call);
     if (param && ts.isParameter(param) && param.parent === fn) {
       bound = true;
-    } else if (
-      declaration &&
-      ts.isVariableDeclaration(declaration) &&
-      ts.isVariableDeclarationList(declaration.parent) &&
-      (declaration.parent.flags & ts.NodeFlags.Const) !== 0 &&
-      declaration.initializer !== undefined &&
-      isInside(declaration, fn) &&
-      declaration.getStart(sourceFile) < call.getStart(sourceFile)
-    ) {
-      bound = true;
+      // A default initializer runs before the parameters to its right exist, so
+      // a key declared later in the same list (or the parameter declaring this
+      // initializer) is in its temporal dead zone — tsc reports TS2373 for the
+      // same shape, and the browser throws at render time.
+      if (enclosing && ts.isParameter(enclosing) && enclosing.parent === fn) {
+        const owner = fn as unknown as { parameters?: readonly Node[] };
+        const parameters = owner.parameters ? Array.from(owner.parameters) : [];
+        const enclosingIndex = parameters.indexOf(enclosing);
+        const keyIndex = parameters.indexOf(param);
+        if (enclosingIndex >= 0 && keyIndex >= 0 && keyIndex >= enclosingIndex) {
+          error(
+            'MACRO_KEY_BINDING',
+            keyIdent,
+            `the instance key ${JSON.stringify(keyIdent.text)} is read inside the default initializer of parameter ${JSON.stringify((enclosing as { name?: Node }).name?.getText(sourceFile) ?? '')} but is declared ${keyIndex === enclosingIndex ? 'by that very parameter' : 'after it'}; a default initializer runs before the parameters to its right exist, so the key is in its temporal dead zone (tsc reports TS2373 here) — read only parameters declared BEFORE the initializer, or move the stamp into the function body`,
+          );
+          return;
+        }
+      }
+    } else if (declaration) {
+      // `const key = expr` and `const { key } = expr` are the same binding: the
+      // symbol of a destructured name declares a BindingElement inside the
+      // VariableDeclaration that owns the initializer.
+      const variable = ts.isBindingElement(declaration)
+        ? (declaration.parent && ts.isVariableDeclaration(declaration.parent.parent) ? declaration.parent.parent : undefined)
+        : ts.isVariableDeclaration(declaration)
+          ? declaration
+          : undefined;
+      if (
+        variable &&
+        ts.isVariableDeclarationList(variable.parent) &&
+        (variable.parent.flags & ts.NodeFlags.Const) !== 0 &&
+        variable.initializer !== undefined &&
+        isInside(variable, fn) &&
+        // The initializer must have FINISHED before the stamp runs: a stamp
+        // inside that very initializer reads the binding in its dead zone
+        // (`const view = <div {...testIdProps('a.b', view)} />`).
+        variable.initializer.getEnd() <= call.getStart(sourceFile)
+      ) {
+        bound = true;
+      }
     }
     if (!bound) {
       const what = declaration ? ts.SyntaxKind[declaration.kind] : 'an unresolved symbol';
@@ -297,16 +361,67 @@ export function analyzeStamps(
     stamps.push({ path: first.text, dynamic, keyName, location: position(call) });
   };
 
+  /**
+   * The object literal a spread expression statically denotes, if any: an inline
+   * literal, or one reached through a `const` binding (aliases included). A
+   * runtime-computed spread stays unresolved — the artifact scan is its net.
+   */
+  const objectLiteralOf = (
+    expression: import('typescript').Expression,
+    depth = 0,
+  ): import('typescript').ObjectLiteralExpression | undefined => {
+    if (depth > 4) return undefined;
+    const inner = unwrapExpression(ts, expression);
+    if (ts.isObjectLiteralExpression(inner)) return inner;
+    if (!ts.isIdentifier(inner)) return undefined;
+    const symbol = checker?.getSymbolAtLocation(inner);
+    const declaration = symbol?.declarations?.[0] ?? symbol?.valueDeclaration;
+    if (!declaration || !ts.isVariableDeclaration(declaration)) return undefined;
+    if (!ts.isVariableDeclarationList(declaration.parent) || (declaration.parent.flags & ts.NodeFlags.Const) === 0) return undefined;
+    if (!declaration.initializer) return undefined;
+    return objectLiteralOf(declaration.initializer, depth + 1);
+  };
+
+  /** Reports every statically readable property of `literal` that names the policed attribute. */
+  const scanSpreadLiteral = (
+    literal: import('typescript').ObjectLiteralExpression,
+    spread: import('typescript').JsxSpreadAttribute,
+    depth = 0,
+  ): void => {
+    if (depth > 4) return;
+    for (const property of literal.properties) {
+      if (ts.isSpreadAssignment(property)) {
+        const nested = objectLiteralOf(property.expression);
+        if (nested) scanSpreadLiteral(nested, spread, depth + 1);
+        continue;
+      }
+      const name = ts.isPropertyAssignment(property) || ts.isMethodDeclaration(property) || ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property)
+        ? property.name
+        : undefined;
+      const text = name === undefined ? undefined : staticPropertyName(ts, name);
+      if (text !== undefined && text.toLowerCase() === attribute.toLowerCase()) {
+        error(
+          'RAW_ATTRIBUTE',
+          property,
+          `a spread on this element statically carries ${JSON.stringify(text)}, the test ID attribute, and macro mode refuses it in any case spelling ('${attribute.toUpperCase()}' included) because the HTML parser lowercases attribute names; remove the key from the spread object, or forward it through omitTestIdAttribute(props)`,
+        );
+      }
+    }
+  };
+
   const handleOpeningElement = (
     opening: import('typescript').JsxOpeningElement | import('typescript').JsxSelfClosingElement,
   ): void => {
     for (const property of opening.attributes.properties) {
-      if (ts.isJsxAttribute(property) && property.name.getText(sourceFile) === attribute) {
-        error(
-          'RAW_ATTRIBUTE',
-          property,
-          `an explicit ${attribute} in JSX is not allowed in macro mode; use the reserved stamp instead: {...${TEST_ID_MACRO_NAME}("<path>")} as the last spread on this element`,
-        );
+      if (ts.isJsxAttribute(property)) {
+        const text = ts.isIdentifier(property.name) ? property.name.text : staticPropertyName(ts, property.name);
+        if (text !== undefined && text.toLowerCase() === attribute.toLowerCase()) {
+          error(
+            'RAW_ATTRIBUTE',
+            property,
+            `an explicit ${JSON.stringify(text)} in JSX is not allowed in macro mode (the name is compared the way the HTML parser compares it, so '${attribute.toUpperCase()}' counts too); use the reserved stamp instead: {...${TEST_ID_MACRO_NAME}("<path>")} as the last spread on this element`,
+          );
+        }
       }
     }
     const stampSpreads: import('typescript').JsxSpreadAttribute[] = [];
@@ -319,6 +434,14 @@ export function analyzeStamps(
     }
     if (stampSpreads.length > 1) {
       error('MACRO_MULTIPLE', opening, `at most one ${TEST_ID_MACRO_NAME} stamp is allowed per element, found ${stampSpreads.length}`);
+    }
+    // An ordinary spread may stay opaque (forwarding through props is
+    // legitimate), but a key the analysis CAN read must not be the attribute:
+    // in production the stamp is gone, so such a key ships to the DOM.
+    for (const property of opening.attributes.properties) {
+      if (!ts.isJsxSpreadAttribute(property) || stampSpreads.includes(property)) continue;
+      const literal = objectLiteralOf(property.expression);
+      if (literal) scanSpreadLiteral(literal, property);
     }
     for (const spread of stampSpreads.slice(0, 1)) {
       const expression = unwrapParens(ts, spread.expression) as import('typescript').CallExpression;
@@ -364,6 +487,24 @@ export function analyzeStamps(
   walk(sourceFile);
 
   return { stamps, diagnostics, nodes };
+}
+
+/**
+ * Collapses records that describe the SAME declaration site. A file that two
+ * referenced tsconfigs both include is analyzed twice (each subproject has its
+ * own resolution context), but it declares its stamps once — reporting it as a
+ * duplicate path with two identical locations would be a false positive.
+ */
+export function dedupeStamps(stamps: readonly StampRecord[]): StampRecord[] {
+  const seen = new Set<string>();
+  const unique: StampRecord[] = [];
+  for (const stamp of stamps) {
+    const key = `${stamp.path}|${stamp.location}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(stamp);
+  }
+  return unique;
 }
 
 /**
