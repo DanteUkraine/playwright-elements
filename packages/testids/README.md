@@ -344,216 +344,162 @@ export default defineConfig({
 });
 ```
 
-The plugin transforms the AST before JSX lowering: supported `testIdProps`
-spreads, `testIdValue` bindings, `defineTestId`/`defineTestIdScope`
-declarations, stamp-only bindings built from a registry (generated or
-hand-written `sid`/`factory`), and their now-unused imports are removed;
-`onClick`, `key`, `ref`, ARIA and other spreads keep their order. A raw
-`data-testid` (or the configured `attribute`), a spread object literal whose key
-is computed at runtime (it could be the policed attribute), the attribute written
-in the HTML entry, a test ID used in business logic, an expression with an
-unproven side effect, or a value that still reaches a chunk without being
-application data (`RETAINED_TEST_ID`) **fails the build** with `file:line:col`
-diagnostics. Property forwarding (`{...props}`) stays legal, and the artifact
-scan is collision-aware: a CSS class that spells the same string as a test ID
-value is not residue, while the attribute name is refused unconditionally. Published source maps never return the removed text
-(`sourcesContent` is nulled, `names` cleared *and* every segment's name index
-rewritten, so the map stays decodable) — external and inline maps alike. Flag priority matches the
-runtime emitter: `PE_TESTIDS=on` keeps attributes even in a production build
-(E2E lane), `PE_TESTIDS=off` strips even in dev, otherwise stripping applies
-to `vite build` only. The DOM-only mode above remains available for other
+The plugin transforms the AST before JSX lowering (`enforce: 'pre'`) and
+removes, in build mode: supported `testIdProps` JSX spreads, `testIdValue`
+attribute bindings, `defineTestId`/`defineTestIdScope` declarations, the
+bindings removed stamps alone read, and the imports left unused by that.
+`onClick`, `key`, `ref`, ARIA, other spreads and their order are preserved. The
+helpers are recognized **by symbol** through the package's imports - a local
+same-name function or a shadowed local `ids` proves nothing. Flag priority
+matches the runtime emitter: `PE_TESTIDS=on` keeps attributes even in a
+production build (E2E lane), `PE_TESTIDS=off` strips even in dev, otherwise
+stripping applies to `vite build` only. The DOM-only mode (default, no
+plugin — see *Production stripping* below) remains available for other
 bundlers; a webpack/Babel adapter is a future addition.
 
-A stamp argument is deleted with the stamp, so it must be provably deletable:
-literals, reads of bindings and of data fields, plain data, and calls to the
-package's own pure builders (`defineTestId`, `sid`, `factory`, `ns`,
-generated-registry projections) whose arguments are deletable in turn - the
-arguments of every call in the chain, not only the outermost one. Reading a field
-is not an effect: `ids.card.shell(entry.id)` and
-``ids.crypto.sparkPoint(`${symbol}-${point.openTime}`)`` are legal, and the
-adapter resolves the property so that it refuses only what really runs code - a
-`get id()` accessor, a call to your code, `await`, `new`, an assignment, `++` or
-`delete`. The proof follows the *value*, because a type describes the shape of a
-result and not how it is produced: a getter is caught when the object is a local
-literal (`const row: { id: string } = { get id() { ... } }`), when a local
-function returns it (`getRow(): { id: string }`), when it is installed after the
-fact (`Object.defineProperty(row, 'id', { get })`, `Object.assign`, `delete
-row.id`, a property write - a `const` keeps its binding, not its contents), when
-it reaches a child through props, and off an instance of a local class whose
-constructor returns anything but `this` or installs an accessor on it - directly
-(`Object.defineProperty(this, 'id', { get })`), through an alias of `this`,
-through a helper the constructor passes `this` to (`install(this)`, local OR
-imported, or a namespace member `helpers.install(this)`), or through a
-function the constructor actually invokes at
-construction (an IIFE or a called local arrow; a merely declared closure runs
-later; a plain non-arrow function has its own receiver - `undefined` in a
-module - so its `this` is not the instance, while an arrow captures it; direct
-or mutual recursion terminates the walk instead of overflowing it) - while
-a plain `readonly` field still reads as data. A child is whatever its JSX tag resolves
-to, so `function View(…)` and `const View = (…) => …` share their call sites, and
-the value a prop carries is followed by name through an explicit attribute, a
-forwarded props object (`<View {...props} />`) and a literal spread
-(`<View {...{ row }} />`) alike. A conversion is refused the same way: an
-implicit `toString` of a non-primitive inside a template, `obj + ''`, a
-substitution of an `any`/`unknown` value (neither proves a primitive), a key
-expression computed inside a literal, and every operator that converts an
-operand - unary `+`, `-`, `~` and arithmetic, relational, equality and bitwise
-operators - which is why `retryId(+value)` with a `valueOf()` is refused. Those are rejected with `SIDE_EFFECT`
-pointing at the exact sub-expression. Hoisting does not buy safety here - the
-`const` would go with the stamp - so pass a plain value, or keep the read in code
-that survives (`{label}`, a prop, state). A
-declaration reached through an alias, namespace import or re-export chain is
-still matched, and a read of it outside a stamp fails with
-`TESTID_IN_BUSINESS_CODE` at the usage line. When the last imported name of a
-module goes, the import keeps evaluating it (`import './x';`) unless the module
-is this package, a generated registry, or a package that declares
-`"sideEffects": false`. The module counts as effect-free only when it can do
-nothing but declare: a namespace (an IIFE whose exported consts are assigned on
-import), a computed class member name, a decorator, an enum member initialiser, a
-static block, an update expression or `delete` inside one (`static { state.value++
-}` writes at definition), a default or a computed key inside a binding pattern
-(`const { title = (document.title = 'x') } = config` runs on import) and a
-top-level `if` all keep the import alive.
+### The narrow stamp contract
 
-The analysed set is the Vite module graph, not the tsconfig file list: files
-reached through `import.meta.glob(...)` or a template/concatenated `import()`
-with a static directory prefix are analysed and stripped like statically
-imported ones, and the build only refuses what it cannot read at all — a query
-import such as `?raw`/`?url`, whose source ships verbatim.
+A stamp is `{...testIdProps(id)}` (plus the optional attribute name, which must
+equal the configured `attribute`) or `attr={testIdValue(id)}`. The ID must be
+one of:
 
-Two consequences worth knowing before a release:
+- a primitive literal (`testIdProps('app-hero')`);
+- a `defineTestId`/`defineTestIdScope` declaration, imported under any name;
+- a member of the generated registry (`ids.card.shell`, `keys.items.row`) or of
+  a hand-written registry proven to be plain builder data (see below);
+- a factory call whose origin is one of the above: `retryId(key)`,
+  `ids.app.retry(key)`, `defineTestId('a.b', { type: 'factory' })(key)`.
 
-- A binding that only removed stamps read is removed with them - a local `const`
-  computed from the generated registry (`const key = keys.items.row('BTC', 42)`)
-  as well as a read from a hand-written registry
-  (`const titleId = ids.hero.title`). The registry module and the package entry
-  then leave the bundle instead of shipping alongside a stripped DOM. A value
-  your own code reads is not a test ID anymore: the build stops with
-  `TESTID_IN_BUSINESS_CODE` at the usage line. Removal is driven by the stamps,
-  never by the absence of references: a declaration nothing reads is left where
-  it is, so an unrelated export cannot disappear from a build that contains no
-  stamps at all. A binding whose only readers were the deleted stamps and whose
-  initializer writes (`const key = row(label += ' After')`) is refused with
-  `SIDE_EFFECT` rather than trusted to the bundler's tree-shaking.
-- A hand-written registry is recognised by positive evidence - at least one leaf
-  built by a package builder (`sid`, `factory`, `bareFactory`, `unsafeId`, `ns`,
-  `defineTestId`), or a `*.testids.ts` module - and never by its shape. A
-  module-level config object of plain data (`WHITELIST_DOMAINS`, `feedUrls`,
-  `defaults`) is your data, not a registry, and reading it in the UI is not
-  `TESTID_IN_BUSINESS_CODE`. If you keep IDs in a plain object, name the module
-  `*.testids.ts` to opt in.
-- In a Vite **library build** the entry module's exported declarations are the
-  package itself: `export const version`, `export default defaults`, a later
-  `const title = ...; export { title }` and a re-export from another module
-  (`export { title } from './config'`) and anything they read are kept, because a
-  library has no consumer code to keep them alive. Stamps inside the same entry
-  are still stripped. The post-transform net reads positions, not names: a
-  clause that re-exports from a module binds from that module, so removing the
-  matching local import is not a dangling read.
-- A raw attribute can also arrive through a spread: an inline literal
-  (`{...{'data-testid': x}}`), a computed but statically known key
-  (`{...{['data-testid']: x}}`), a nested spread, a const-bound local object, an
-  object a local helper returns (`{...attrs()}`), and a value chosen at the call
-  site by a conditional or a `&&`/`||`/`??` chain (`{...(ready ? attrs() : {})}`)
-  are all resolved and refused (`RAW_ATTRIBUTE`). Every member kind is read, so a
-  computed accessor (`{ get [key]() {} }`) is a key the build cannot exclude, not
-  a member to skip. A key only counts as known when a `const` fixes it, and a
-  numeric key is known: `{ 0: 'Ready' }` is the name `"0"`, while `let key =
-  'data-safe'` that is reassigned before the element is a computed key. A local
-  `let`/`var` object is refused as a whole - its initialiser is not what the
-  element renders. A write into an object a spread reads after its declaration is
-  refused too (`RAW_ATTRIBUTE` naming the write): through a local function's
-  parameter at its real position, including a rest parameter (`decorate(...items)`
-  with `items[1][key] = v` hits only the SECOND argument of
-  `decorate(attrs, other)` - the static element index selects the argument, while
-  a runtime index keeps every argument from the rest position on suspect), a
-  rest write forwarded through a nested call maps to the actual argument index,
-  a static tuple spread at the call site (`decorate(...args)` with
-  `args = [other, attrs] as const`) maps the element index onto the tuple's
-  element, and namespace members (`helpers.decorate(...)`), re-export chains and
-  import cycles resolve the same as named imports (cycle summaries settle to a
-  fixpoint), and
-  through a setter for the written key whose body can add the attribute - every
-  spelling of the write runs the setter (`attrs.title = v`, `attrs['title'] = v`,
-  `Reflect.set(attrs, 'title', v)`), and the setter's effect may pass through a
-  helper it calls with `this` (local or imported). An object the build cannot read (a
-  parameter, an import, a call into another module) stays legal here; the
-  artifact scan is what covers it.
-- Attribute names and object keys are compared the way the DOM compares them, so
-  `DATA-TESTID` in JSX or `'DATA-TESTID'` in a spread key is the policed
-  attribute, in any position or spelling.
+A **key inside a factory call** must be a primitive literal or an
+already-initialized local binding / parameter of a primitive type
+(`string | number | boolean` or a literal union) - so
+`const key = row.id; <button {...testIdProps(ids.app.retry(key))}>` is the
+supported form: the key computation stays in the code and runs in **both**
+modes, in the same branch and order, and only the stamp is removed in
+production. Everything else inside the stamp - a property read
+(`ids.app.retry(row.id)`), a call (`ids.app.retry(normalize(row.id))`), a
+template, a conditional, an operator, a mutation, `new`, `await` - is refused
+with `SIDE_EFFECT` and coordinates; compute the value into a `const` before the
+element instead. TS wrappers that do not affect runtime (`as`, `satisfies`,
+parens, `!`) are transparent.
+
+Key *validity* for a specific factory (non-empty string, codec segment types and
+limits, whitespace) is your responsibility when it is not statically proven:
+the factory still validates at runtime in the E2E lane where the stamp stays,
+while production removes the stamp and with it that check - so validate
+explicitly in app code before the stamp (`const key = raw.trim() === '' ?
+'fallback' : raw`). The public factories keep their current runtime behavior.
+For composite keys (`keyCodec`) the wire format is unchanged; compute the key
+outside the JSX (`const key = \`${symbol}-\${point.openTime}\``) and pass the
+binding. If an import of `keys.*` would keep the whole registry in the
+production bundle, note that a stamp-only registry import leaves the graph
+entirely - the codec travels only inside stamps.
+
+### JSX spreads and forwarding
+
+The spread rule is explicit. A spread the build can read statically is checked
+key by key: an inline object literal (or a `const`-bound one) with a
+statically known key equal to the policed attribute - in any case - is
+`RAW_ATTRIBUTE`, and so is a runtime-computed key (`let` keys count as computed),
+a `let`/`var` spread object (its initializer is not what renders), and a direct
+same-file write into a spread object after its declaration with a key that is
+not statically known to be safe. Anything opaque - `{...props}`, a helper
+result, a member access, a conditional - is **allowed through**: forwarding is
+legitimate, and the emitted artifacts are scanned for the attribute name
+instead (`RETAINED_ATTRIBUTE`), which is the net that catches a spread that
+really carries it at runtime. For deliberate forwarding, project the props you
+need (`const { id, label, ...rest } = props; <button {...rest}>`) or pass a
+helper that was verified separately (spread order, getters, `ref`, handlers,
+ARIA). Do not rely on mutation-through-rest tricks: they are not analysed
+anymore and predictably fail the artifact scan.
+
+### What fails the build
+
+All diagnostics carry `file:line:col`:
+
+- `RAW_ATTRIBUTE` - a raw policed attribute in JSX or HTML, or a statically
+  readable spread key that names it (see above);
+- `UNSAFE_STAMP` - wrong argument count, a stamp attribute that does not match
+  the configured `attribute`, a `testIdValue` bound to another attribute, or a
+  stamp that omits the attribute name while a custom `attribute` is configured;
+- `SIDE_EFFECT` - a stamp argument the build cannot prove effect-free (see the
+  narrow contract), or a registry-carrying binding whose only readers were
+  deleted stamps but whose initializer cannot be deleted (split the computation
+  from the ID: `const key = …; const id = ids.app.retry(key)`);
+- `TESTID_IN_BUSINESS_CODE` - a test ID read outside a stamp (address it with
+  the diagnostic coordinates; the attribute is gone in production, so never use
+  it as application state);
+- `DANGLING_REFERENCE` - a removed name still read in the rewritten module
+  (post-transform net);
+- `RETAINED_ATTRIBUTE` - the attribute name reaches an emitted chunk, the HTML
+  entry, a `public/` HTML/SVG file, or an inline module script that writes HTML;
+- `RETAINED_TEST_ID` - a test ID value the analysis planned to remove still
+  appears (as a quoted literal) in an emitted chunk;
+- `UNANALYZED_MODULE` - the bundle carries an application module the analysis
+  could not read, normally a verbatim query import (`?raw`, `?url`, `?inline`,
+  `?worker`) - even when the same file is also imported normally: the raw copy
+  ships unstripped. Import the module normally, or drop the query.
+
+### Registries, module evaluation, artifacts
+
+- A hand-written registry is recognized by positive evidence: an object/array
+  literal whose members are statically named plain data or package-builder
+  calls, with at least one builder leaf. A module-level config object of plain
+  data (`WHITELIST_DOMAINS`, `feedUrls`, `defaults`) is your data, not a
+  registry. A generated registry is recognized by its ownership header.
+- When the last imported name of a module goes, the import keeps evaluating it
+  (`import './x';`) unless the module is this package, a generated registry, a
+  package declaring `"sideEffects": false`, or a verified test module (only
+  imports/exports of removable modules and `const` builder/plain-data
+  declarations). Full removal is limited to those verified test modules.
+- A binding that only removed stamps read is removed with them when its value
+  is a test ID and its initializer is deletable (`const key =
+  keys.items.row('BTC', 42)`, `const titleId = ids.hero.title`); the registry
+  module then leaves the bundle. A binding whose initializer cannot be deleted
+  (`const key = row.id`, `const v = compute()`) is **kept**, so its computation -
+  a getter read, a call, an exception - runs in both modes. Removal is driven by
+  the stamps, never by the absence of references, and a Vite **library build**
+  keeps the entry's whole export table (`export const`, later `export {}`,
+  `export {} from`, re-exports).
+- The analysed set is the Vite module graph, not the tsconfig file list: the
+  walk starts at the real entries (rollup input, library entry, the module
+  scripts of every HTML input) and follows static imports, `import.meta.glob`
+  and template/concatenated `import()` with a static directory prefix. A file
+  Vite never loads (a co-located test) is not analysed.
 - The HTML entry is read as HTML: an attribute name counts only in the name
-  position, so `title="data-testid is reserved"` is a value and a text node that
-  mentions `data-testid` is text, while the content of the raw-text elements
-  (`textarea`, `title`, `style`, `script`, `xmp`, `iframe`, `noembed`,
-  `noframes`, `plaintext`) is never markup (a sample inside one of them is
-  legal; `<plaintext>` has no end tag, so everything after it is text).
-  `<noscript>` is NOT raw text here: with scripting disabled the browser parses
-  its content as markup, so its attributes become real DOM and are scanned. A
-  `DATA-TESTID` written in `index.html` still fails with `index.html:line:col` -
-  and the final HTML asset is scanned in memory in `generateBundle` (`order:
-  'post'`, after every `transformIndexHtml` hook ran — so a post-order injection
-  is caught even with `build.write: false`). A plugin whose own `generateBundle`
-  runs after ours and rewrites `bundle['index.html'].source` is still caught by
-  the `closeBundle` re-scan where all hooks share one bundle object (rollup, Vite
-  5.4.21; with several rollup outputs EVERY output's bundle is re-scanned, not
-  only the last one), and `writeBundle` scans every emitted file on disk on both
-  engines as the backstop. Boundary: on rolldown-vite (Vite 8) with `build.write: false` a
-  later `generateBundle` hook mutates its own bundle copy, which reaches the
-  returned `output` but is invisible to earlier plugins - programmatic consumers
-  scan the returned `output` for the attribute themselves (see `docs/test_ids.md`).
-  The same `closeBundle` pass re-sanitizes every captured bundle's source maps
-  (`chunk.map.sourcesContent`, the serialized `.map` asset, inline
-  `sourceMappingURL` payloads): on rollup (Vite 5.4.21) a late post-`generateBundle`
-  hook cannot put removed source text back into the returned output either (also
-  with `build.write: false`, in every one of several outputs); on rolldown-vite
-  (Vite 8) the returned output stays outside the API, while the files written to
-  disk are cleaned in `writeBundle` on both engines.
-  The same
-  holds for HTML and SVG files under `public/` (symlinked directories included),
-  which Vite copies to the output after `generateBundle` and which are scanned
-  as sources (`public/…:line:col`); `build.copyPublicDir: false` disables the
-  scan because nothing is copied. In a multi-page build the analysis starts at
-  the module scripts of every HTML input, so `<SCRIPT SRC=/src/x.tsx>` (any case,
-  quoted or not) is covered, a page-relative `src="./main.tsx"` in
-  `admin/index.html` resolves to `admin/main.tsx` while `/src/x.tsx` resolves
-  against the Vite root, and a file no page imports is never analysed. The scan
-  reads the file as HTML: a `<script>` inside a comment never loads, the content
-  of the raw-text elements is text (a `<script src=...>` inside a `<textarea>` is
-  a sample, not an entry), attribute
-  values are parsed as values (a `data-note` value that mentions `src=...` is not
-  a `src`; `data-src` is not a `src` either), and a query on the `src`
-  (`/extra/main.tsx?v=1`) is not part of the file path. Attribute values are
-  decoded as the browser decodes them (`/extra/side&#46;ts` loads
-  `/extra/side.ts`), and every `src` and inline-module import resolves the way
-  Vite resolves it: `resolve.alias` applies and a plain query is cache busting,
-  while Vite's special queries (`?raw`, `?inline`, `?url`, `?worker`) keep the
-  file OUT of the analysed graph on purpose - it ships verbatim and fails as
-  `UNANALYZED_MODULE`. An inline module script
-  (`<script type="module">import "/extra/side.ts"</script>`) is bundled by Vite
-  as a module of the page, so its static imports join the graph too: a module
-  Vite bundles outside `tsconfig.include` is still analysed instead of failing
-  as `UNANALYZED_MODULE`; but an inline module that writes a literal HTML tag
-  carrying the attribute (`innerHTML += '<p data-testid="…">'`) is refused with
-  `RETAINED_ATTRIBUTE` at `index.html:line:col` (every string literal of an
-  emitted chunk is read as HTML for the same reason), while a plain text mention
-  of the name is not an attribute use.
-- One statement is decided once. Two declarators in one `const` can leave through
-  different passes (a `defineTestId` declaration and a stamp-only key): either
-  every declarator goes and the statement goes with them, or the survivors keep a
-  valid list.
-- The last line of defence is the artifact itself: the plugin knows every ID the
-  declarations and builder calls can emit and refuses to write a chunk that still
-  contains one, naming the declaration and the file (`RETAINED_TEST_ID`). The
-  policed attribute name is refused the same way (`RETAINED_ATTRIBUTE`), which is
-  what catches a spread built at runtime - a value the analysis cannot read. A
-  literal collision with your own data is the one case it cannot tell apart - set
-  `verify: 'off'` there (default is `'artifacts'`).
-- A stamp that omits the attribute name is rejected with `UNSAFE_STAMP` when
-  `attribute` is configured to something other than `data-testid`: the runtime
-  default would emit an attribute the strict build does not police. Pass the
-  configured name explicitly.
-
+  position (a `title="data-testid is reserved"` value, a comment or a text node
+  is not an attribute), names are ASCII case-insensitive and entity-decoded,
+  and the content of the raw-text elements (`textarea`, `title`, `style`,
+  `script`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`) is text.
+  `<noscript>` **is** scanned (with scripting disabled its content is DOM). SVG
+  and MathML switch the parser mode (`<svg><title data-testid=…>` is real).
+  `index.html:line:col` is reported by `transformIndexHtml`; the final HTML
+  asset is scanned in memory in `generateBundle` (`order: 'post'`, after every
+  `transformIndexHtml` hook, so a post-order injection is caught even with
+  `build.write: false`), `closeBundle` re-scans every captured bundle (all
+  rollup outputs; on rollup/Vite 5.4.21 also the returned `output`), and
+  `writeBundle` scans every emitted file on disk on both engines. Boundary: on
+  rolldown-vite (Vite 8) with `build.write: false` a later `generateBundle` hook
+  mutates its own bundle copy, which reaches the returned `output` but is
+  invisible to earlier plugins - programmatic consumers scan the returned
+  `output` for the attribute themselves (see `docs/test_ids.md`). HTML/SVG
+  under `public/` (symlinks included) are scanned as sources
+  (`public/…:line:col`; skipped when `build.copyPublicDir: false`). A plain
+  query on a script `src` (`?v=1`) is cache busting; Vite's special queries keep
+  the file out of the analysed graph on purpose and fail as `UNANALYZED_MODULE`.
+  An inline module script joins the graph with its static imports, and an
+  inline module (or any emitted chunk string literal) that writes a literal tag
+  carrying the attribute is refused as `RETAINED_ATTRIBUTE`.
+- Source maps never return removed text: `sourcesContent` is nulled, `names`
+  is cleared and every mapping segment's name index is rewritten so the map
+  stays decodable - external `.map` assets and inline `sourceMappingURL`
+  payloads alike, in `generateBundle`, `writeBundle` (on disk) and
+  `closeBundle`.
+- The artifact scan is collision-aware: a CSS class that spells the same string
+  as a test ID value (`className="app-root"` beside `app.root`) is not residue,
+  while the attribute name is refused unconditionally. `verify: 'off'` opts out
+  of the value scan for a literal collision with your own data you cannot
+  rename (default is `'artifacts'`).
 ## The model in one minute
 
 ```text

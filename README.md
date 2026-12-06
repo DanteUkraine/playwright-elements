@@ -92,9 +92,9 @@ const ids = {
 assertNoPrefixCollisions(ids);
 
 // Use in React/Vue/Angular components.
-// Property reads are computed before the element: strict stripping deletes a
-// stamp with its argument and rejects what it cannot prove free of side effects
-// (`SIDE_EFFECT`); a property read is not a binding read.
+// Compute dynamic keys into a const before the element: the strict build
+// accepts a literal or a primitive-typed local binding as a factory key and
+// removes only the stamp, so the computation runs in both modes.
 const usernameId = ids.login.username;
 
 function MyComponent() {

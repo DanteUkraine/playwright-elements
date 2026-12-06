@@ -246,68 +246,66 @@ const locationId = defineTestId('weather.locationName');
   in page objects.
 - Strict production: add `testIdsPlugin({ strip: 'strict' })` from
   `@playwright-elements/testids/vite` to your Vite config to remove the test-ID
-  code itself (declarations, stamps, unused imports) from the bundle — not just
-  the DOM attribute — while `PE_TESTIDS=on` still keeps attributes for a
-  production E2E lane. The analysed set is the Vite module graph: modules reached
-  through `import.meta.glob` or a template import with a static prefix are
-  covered too; only what cannot be read is refused (`UNANALYZED_MODULE`) — in
-  practice a query import such as `?raw`, whose source ships verbatim. Unsafe leftovers (raw `data-testid`, test IDs in business
-  logic, side-effect expressions) fail the strict build with coordinates. A
-  stamp argument is removed with the stamp, so it must be a literal, a read
-  (including a data field such as `entry.id`, and the arguments of every call in
-  a builder chain), a plain value, or a call to the package's own pure builders;
-  a real `get id()` accessor, a value whose implicit `toString` may run code
-  (a template substitution of a non-primitive, an `any`/`unknown` substitution,
-  `obj + ''`), a key expression computed inside a literal, an assignment, or a
-  call to your own code is rejected. The proof follows the value, not its type: a
-  getter is caught in a local literal, in what a local function returns, in an
-  object the program rewrites after building it (`Object.defineProperty`,
-  `Object.assign`, `delete`, a property write), in what a parent passes to a
-  child as a prop, and off an instance of a local class whose constructor
-  returns anything but `this` or installs an accessor on it - directly
-  (`Object.defineProperty(this, 'id', { get })`), through an alias of `this`, or
-  through a helper the constructor passes `this` to (`install(this)`, local OR
-  imported, or a namespace member `helpers.install(this)`), or through a
-  function the constructor actually INVOKES at
-  construction (an IIFE or a called local arrow - a merely declared closure
-  runs later and is not descended into; a plain non-arrow function has its
-  own receiver, `undefined` in a module, so its `this` is not the instance,
-  while an arrow captures it - and direct or mutual recursion terminates the
-  walk instead of overflowing it);
-  a plain `readonly` field still reads as data. The child may be a `function`
-  or a `const` arrow, and the
-  value is followed by name through an explicit attribute, a forwarded props
-  object (`<View {...props} />`) and a literal spread (`<View {...{ row }} />`).
-  Operators that convert count as conversions too: a unary `+`, `-`, `~` or an
-  arithmetic, relational, equality or bitwise operator runs the operand's own
-  `valueOf()`. Hoisting such a read into a `const` does not help - the `const`
-  would go with the stamp - so pass a plain value or keep the read in code that
-  survives. A spread object literal whose key is computed at runtime is refused
-  (it could be the policed attribute), so is an object a local helper returns,
-  one behind a conditional or a `&&`/`||`/`??` chain, a member with a computed
-  accessor (`{ get [key]() {} }`), and a local `let`/`var` object whose initialiser
-  is not what the element renders; a numeric key is a known name. A write into an
-  object a spread reads after its declaration is refused too (`RAW_ATTRIBUTE`
-  naming the write) - through a local function's parameter at its real position,
-  including a rest parameter (`decorate(...items)` with `items[1][key] = v` hits
-  only the SECOND argument of `decorate(attrs, other)` - the static element
-  index selects the argument - while a runtime index keeps every argument from
-  the rest position on suspect), and through a setter for the
-  written key whose body can add the attribute: every spelling of the write runs
-  the setter (`attrs.title = v`, `attrs['title'] = v`, `Reflect.set(attrs,
-  'title', v)`), the setter may be installed by a keyed mutator with either
-  descriptor spelling (`set: fn` or the shorthand method `set(v) { … }`), and its
-  effect may pass through a local helper it calls with `this`
-  (`writeMarker(this)`) - local OR imported, the import is resolved to the
-  helper's own module; the same cross-module resolution applies to a helper the
-  object is passed to directly (`decorate(attrs, key)` with the mutator in a
-  neighbouring file). Namespace
-  members (`helpers.decorate(...)`), re-export chains and import cycles resolve
-  the same way (cycle summaries settle to a fixpoint), a rest write forwarded
-  through a nested call (`inner(first, second)`) maps to the actual argument
-  index, and a static tuple spread at the call site (`decorate(...args)` with
-  `args = [other, attrs] as const`) maps the element index onto the tuple's
-  element. Property forwarding (`{...props}`) stays legal. The HTML entry is read as HTML - names
+  code itself (stamps, `defineTestId` declarations, the bindings they alone
+  read, the imports left unused) from the bundle - not just the DOM attribute -
+  while `PE_TESTIDS=on` still keeps attributes for a production E2E lane. The
+  helpers are recognized **by symbol** through the package's imports: a local
+  same-name helper or a shadowed local `ids` proves nothing. The analysed set is
+  the Vite module graph: modules reached through `import.meta.glob` or a
+  template import with a static prefix are covered too; only what cannot be
+  read is refused (`UNANALYZED_MODULE`) - in practice a special query import
+  such as `?raw` / `?url` / `?inline` / `?worker`, whose source ships verbatim
+  (also when the same file is imported normally alongside).
+- **The narrow stamp contract.** A stamp is `{...testIdProps(id)}` (plus an
+  optional attribute name equal to the configured `attribute`) or
+  `attr={testIdValue(id)}`. The ID must be a primitive literal, a
+  `defineTestId` / `defineTestIdScope` declaration, a member of the generated
+  registry (`ids.card.shell`, `keys.items.row`) or of a hand-written registry
+  proven to be plain builder data, or a factory call over one of those
+  (`retryId(key)`, `ids.app.retry(key)`). A **key inside a factory call** must
+  be a primitive literal or an already-initialized local binding / parameter of
+  a primitive type (`string | number | boolean` or a literal union), so
+  `const key = row.id; <button {...testIdProps(ids.app.retry(key))}>` is the
+  supported form: the key computation stays in the code and runs in BOTH modes,
+  in the same branch and order, and only the stamp is removed in production. A
+  property read (`ids.app.retry(row.id)`), a call
+  (`ids.app.retry(normalize(row.id))`), a template, a conditional, an
+  operator, a mutation, `new` or `await` inside the stamp fails with
+  `SIDE_EFFECT` and `file:line:col`; compute the key into a `const` before the
+  element instead. TS wrappers (`as`, `satisfies`, parens, `!`) are
+  transparent. Key *validity* for a specific factory (non-empty string, codec
+  segment types and limits, whitespace) is your responsibility when it is not
+  statically proven: the factory validates at runtime in the E2E lane where the
+  stamp stays, while production removes the stamp and with it that check - so
+  validate explicitly in app code before the stamp when the type alone does not
+  prove it (a `string` still admits `''`, and a `dataset` read typed `string`
+  can be empty at runtime). Composite `keyCodec` keys keep their wire format;
+  compute them outside the JSX. A stamp-only registry import leaves the graph
+  entirely, so the codec travels only inside stamps.
+- **JSX spreads and forwarding.** A spread the build can read statically is
+  checked key by key: an inline object literal (or a `const`-bound one) with a
+  statically known key equal to the policed attribute - in any case - is
+  `RAW_ATTRIBUTE`, and so are a runtime-computed key, a `let`/`var` spread
+  object, and a direct same-file write into a spread object after its
+  declaration with a key that is not statically known to be safe. Anything
+  opaque (`{...props}`, a helper result, a member access, a conditional) is
+  allowed through: forwarding is legitimate, and the emitted artifacts are
+  scanned for the attribute name instead (`RETAINED_ATTRIBUTE`), which is the
+  net that catches a spread that really carries it at runtime. For deliberate
+  forwarding, project the props you need (`const { id, ...rest } = props;
+  <button {...rest}>`) or pass a helper verified separately (spread order,
+  getters, `ref`, handlers, ARIA). Do not rely on mutation-through-rest
+  tricks: they are not analysed anymore and predictably fail the artifact scan.
+- **Registries and module evaluation.** A hand-written registry is recognised
+  by positive evidence: an object/array literal of statically named plain data
+  or package-builder calls with at least one builder leaf; a module-level
+  config object of plain data is application data, not a registry. A generated
+  registry is recognised by its ownership header. When the last imported name
+  of a module goes, the import keeps evaluating it (`import './x';`) unless the
+  module is this package, a generated registry, a package declaring
+  `"sideEffects": false`, or a verified test module (only imports/exports of
+  removable modules and `const` builder/plain-data declarations).
+- **HTML and artifacts.** The HTML entry is read as HTML - names
   are case-insensitive and counted only in the name position, so
   `title="data-testid is reserved"` is a value; the content of the raw-text
   elements (`textarea`, `title`, `style`, `script`, `xmp`, `iframe`,
@@ -412,27 +410,26 @@ const locationId = defineTestId('weather.locationName');
   identifier you own (`data-card-id`) and read that, never
   `getAttribute('data-testid')`: the stamped read works in the E2E lane and
   compares `null` in production.
-- The same removal applies to the registry, not only to the stamp: a hand-written
-  `sid`/`factory` registry a stamp alone reads leaves the bundle exactly like a
-  generated one, and a read that survives is `TESTID_IN_BUSINESS_CODE`. A
-  registry is recognised by positive evidence (a builder leaf, or a
-  `*.testids.ts` module), never by shape: a module-level config object of plain
-  data is application data. Removal follows the stamps, so a declaration nothing
-  reads is kept — and in a Vite library build the entry module's exports
+- The same removal applies to the registry, not only to the stamp: a binding
+  whose only readers were deleted stamps is removed with them when its value is
+  a test ID and its initializer is deletable (`const key =
+  keys.items.row('BTC', 42)`), and the registry module then leaves the bundle. A
+  binding whose initializer cannot be deleted (`const key = row.id`,
+  `const v = compute()`) is KEPT on purpose, so its computation - a getter
+  read, a call, an exception - runs in both modes; a stamp-only binding that
+  carries a test ID but cannot be deleted (a write inside the factory call) is
+  refused with `SIDE_EFFECT` - split the computation from the ID. A read of a
+  test ID that survives outside a stamp is `TESTID_IN_BUSINESS_CODE`. Removal
+  follows the stamps, never the absence of references, so a declaration nothing
+  reads is kept - and in a Vite library build the entry module's exports
   (`version`, `defaults`, a later `export { title }`, a re-export from another
-  module) are the public surface and are never removed. A module that only
-  re-exports keeps evaluating unless it provably can only declare: a namespace, a
-  computed class member name, a decorator, an enum initialiser, a static block (an
-  update expression or `delete` inside one writes at definition), a default or a
-  computed key inside a binding pattern, or a top-level `if` keeps its import. The
-  emitted chunks are then checked against every ID the analysis knows, so a value
-  that still reaches the artifact fails the build with `RETAINED_TEST_ID` (naming
-  the declaration and the chunk) instead of shipping quietly. The same scan
-  refuses a chunk that still carries the policed attribute name
-  (`RETAINED_ATTRIBUTE`) — the net for a spread built at runtime, which no static
-  rule can read; a computed key, a nested spread and a const-bound object are
-  resolved statically and fail earlier with `RAW_ATTRIBUTE`. `verify: 'off'`
-  disables that last scan for a literal that legitimately matches your own data.
+  module) are the public surface and are never removed. The emitted chunks are
+  then checked against every ID the analysis planned to remove, so a value that
+  still reaches the artifact fails the build with `RETAINED_TEST_ID` instead of
+  shipping quietly, and a chunk that still carries the policed attribute name
+  fails with `RETAINED_ATTRIBUTE` - the net for an opaque spread that really
+  forwards it at runtime. `verify: 'off'` disables the value scan for a literal
+  that legitimately matches your own data.
 - CI gate (GitHub Actions):
 
 ```yaml
@@ -936,10 +933,10 @@ assertNoPrefixCollisions(ids);
 import { testIdProps } from 'playwright-elements';
 import { ids } from './testIds';
 
-// Property reads and factory calls are computed before the element: a stamp
-// argument is deleted with the stamp, so strict stripping accepts only what it
-// can prove free of side effects (`SIDE_EFFECT` otherwise). A property read is
-// not a binding read, even on an object literal declared in the same file.
+// Compute dynamic keys into a const before the element: the strict build
+// accepts a literal or a primitive-typed local binding as a factory key and
+// removes only the stamp, so the computation runs in both modes; anything
+// else inside the stamp fails with `SIDE_EFFECT`.
 const logoId = ids.nav.logo;
 const menuButtonId = ids.nav.menuButton;
 

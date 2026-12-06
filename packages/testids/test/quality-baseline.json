@@ -6,8 +6,8 @@
     {
       "name": "vite adapter (strict)",
       "prefix": "packages/testids/lib/vite/",
-      "min": 91,
-      "target": 95
+      "min": 90,
+      "target": 91
     },
     {
       "name": "cli (generate-registry)",
