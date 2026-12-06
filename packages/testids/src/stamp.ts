@@ -96,16 +96,29 @@ export function isStampPath(path: unknown): path is string {
 
 /**
  * Validates a runtime instance key. Returns `undefined` when valid, otherwise a
- * human-readable reason. A key must be a non-empty, non-whitespace-only string.
+ * human-readable reason. A key must be a non-empty, non-whitespace-only string
+ * and must not contain U+0000, which has no CSS spelling (`\00` decodes to
+ * U+FFFD), so no selector could ever address the value the stamp wrote.
  */
 export function validateStampKey(key: unknown): string | undefined {
   if (typeof key !== 'string') {
-    return `must be a string, got ${key === null ? 'null' : Array.isArray(key) ? 'array' : typeof key}`;
+    return key === undefined
+      ? 'must be a string, got undefined: a dynamic stamp needs a key — call the one-argument static form for a static stamp'
+      : `must be a string, got ${key === null ? 'null' : Array.isArray(key) ? 'array' : typeof key}`;
   }
   if (key === '') return 'must not be an empty string';
   if (key.trim() === '') return 'must not be whitespace-only';
+  if (key.includes('\u0000')) return 'must not contain U+0000 (no CSS selector can address it)';
   return undefined;
 }
+
+/**
+ * The optional key argument as a tuple: absent (`[]`) for a static stamp,
+ * exactly one string (`[key]`) for a dynamic one. A tuple rather than
+ * `key?: string` on purpose — `encodeStampValue('a.b', undefined)` must not
+ * silently degrade to the static value; the caller has to omit the argument.
+ */
+export type StampKeyArgument = [] | [key: string];
 
 /**
  * Encodes one stamp into its `data-testid` value. This is the single codec:
@@ -113,14 +126,16 @@ export function validateStampKey(key: unknown): string | undefined {
  * selectors all call it, so every lane produces the same bytes.
  *
  * @throws Error with a clear message on an invalid path or key — including an
- * empty string or a wrong-typed key that reached the runtime.
+ * empty string, U+0000, or a `undefined` key passed explicitly (a dynamic
+ * stamp never degrades to the static value).
  */
-export function encodeStampValue(path: string, key?: string): string {
+export function encodeStampValue(path: string, ...keyArgument: StampKeyArgument): string {
   const pathError = validateStampPath(path);
   if (pathError) {
     throw new Error(`[playwright-elements/testids] invalid test ID path ${JSON.stringify(path)}: ${pathError}`);
   }
-  if (key === undefined) return `${STAMP_VALUE_PREFIX}${path}`;
+  if (keyArgument.length === 0) return `${STAMP_VALUE_PREFIX}${path}`;
+  const key = keyArgument[0];
   const keyError = validateStampKey(key);
   if (keyError) {
     throw new Error(
@@ -167,10 +182,11 @@ export function parseStampValue(value: string): ParsedStamp | undefined {
  * of another kind) out of `TestId<'watchlist.row'>`; the factory signature
  * `(key: string)` rejects numeric keys at compile time.
  *
- * @throws Error on an invalid path or key (also at runtime, e.g. empty string).
+ * @throws Error on an invalid path or key (also at runtime, e.g. empty string
+ * or a dynamic factory called with `undefined`).
  */
-export function stampId<P extends string>(path: P, key?: string): TestId<P> {
-  return encodeStampValue(path, key) as TestId<P>;
+export function stampId<P extends string>(path: P, ...keyArgument: StampKeyArgument): TestId<P> {
+  return encodeStampValue(path, ...keyArgument) as TestId<P>;
 }
 
 /**
@@ -180,8 +196,8 @@ export function stampId<P extends string>(path: P, key?: string): TestId<P> {
  *
  * @throws Error on an invalid path or key that actually reached the runtime.
  */
-export function stampProps(path: string, key?: string): Record<string, string> {
-  return { [DEFAULT_TEST_ID_ATTRIBUTE]: encodeStampValue(path, key) };
+export function stampProps(path: string, ...keyArgument: StampKeyArgument): Record<string, string> {
+  return { [DEFAULT_TEST_ID_ATTRIBUTE]: encodeStampValue(path, ...keyArgument) };
 }
 
 /** CSS selector matching exactly the static stamp of `path` (one precise ID). */
@@ -239,14 +255,37 @@ export function findDuplicateStamps(root?: ParentNode): StampDuplicate[] {
     root ?? (typeof document !== 'undefined' ? (document as ParentNode) : undefined);
   if (!scope) {
     throw new Error(
-      '[playwright-elements/testids] findDuplicateStamps runs in a DOM context by default; outside the browser pass a root explicitly',
+      '[playwright-elements/testids] findDuplicateStamps runs in a DOM context by default; outside the browser pass a root explicitly, or use findDuplicateStampValues',
     );
   }
   const attr = DEFAULT_TEST_ID_ATTRIBUTE;
-  const groups = new Map<string, { parsed: ParsedStamp; count: number }>();
+  const values: string[] = [];
   for (const element of Array.from(scope.querySelectorAll(`[${attr}]`))) {
     const value = element.getAttribute(attr);
-    if (!value) continue;
+    if (value) values.push(value);
+  }
+  return findDuplicateStampValues(values);
+}
+
+/**
+ * The DOM-free half of `findDuplicateStamps`: takes the stamp values themselves
+ * and reports the ones that appear more than once. This is the form a Playwright
+ * test can use, because a `page.evaluate`/`page.$$eval` callback is serialized
+ * and runs in the browser, where an imported helper is not defined:
+ *
+ * ```ts
+ * const values = await page.$$eval('[data-testid]', (els) =>
+ *   els.map((el) => el.getAttribute('data-testid') ?? ''));
+ * expect(findDuplicateStampValues(values)).toEqual([]);
+ * ```
+ *
+ * Values that are not stamp values (legacy IDs, foreign attributes) are
+ * ignored, exactly like `findDuplicateStamps` ignores them.
+ */
+export function findDuplicateStampValues(values: readonly string[]): StampDuplicate[] {
+  const groups = new Map<string, { parsed: ParsedStamp; count: number }>();
+  for (const value of values) {
+    if (typeof value !== 'string' || value === '') continue;
     const parsed = parseStampValue(value);
     if (!parsed) continue;
     const group = groups.get(value) ?? { parsed, count: 0 };
@@ -261,8 +300,11 @@ export function findDuplicateStamps(root?: ParentNode): StampDuplicate[] {
 
 /**
  * E2E guard: throws when the rendered DOM contains a duplicated stamp, naming
- * each duplicated value (path and key). Call it from a Playwright test after
- * navigation, e.g. `await page.evaluate(() => assertNoDuplicateStamps())`.
+ * each duplicated value (path and key). It reads the DOM, so it must run INSIDE
+ * the page — in application code, an injected script, or a bundle the page
+ * loads. A Playwright test cannot import it into `page.evaluate` (the callback
+ * is serialized into the browser and the import is not there); read the values
+ * with `page.$$eval` and assert on `findDuplicateStampValues` instead.
  *
  * @throws Error listing every duplicated value with its render count.
  */

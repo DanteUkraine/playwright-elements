@@ -23,6 +23,7 @@ import {
   stampExactSelector,
   stampFamilySelector,
   findDuplicateStamps,
+  findDuplicateStampValues,
   assertNoDuplicateStamps,
 } from '../src/stamp';
 import type { TestId } from '../src/builder';
@@ -239,5 +240,61 @@ test.describe('DOM duplicate check', () => {
 
   test('outside the browser a root must be passed explicitly', () => {
     expect(() => findDuplicateStamps()).toThrow(/pass a root explicitly/);
+  });
+});
+
+test.describe('a passed key never degrades to the static stamp', () => {
+  test('an explicit undefined throws in every entry point instead of emitting pe1.<path>', () => {
+    // The bug this pins: `ids.watchlist.row(undefined)` returned the static
+    // value, so a dynamic stamp silently rendered `pe1.watchlist.row` and the
+    // registry factory disagreed with neither the DOM nor `exact(undefined)`.
+    expect(() => stampId('watchlist.row', undefined as unknown as string)).toThrow(/must be a string, got undefined/);
+    expect(() => encodeStampValue('watchlist.row', undefined as unknown as string)).toThrow(/dynamic stamp needs a key/);
+    expect(() => stampProps('watchlist.row', undefined as unknown as string)).toThrow(/dynamic stamp needs a key/);
+    expect(() => stampExactSelector('watchlist.row', undefined as unknown as string)).toThrow(/dynamic stamp needs a key/);
+  });
+
+  test('the static form keeps working and stays distinct from a keyed one', () => {
+    expect(stampId('watchlist.row')).toBe('pe1.watchlist.row');
+    expect(stampId('watchlist.row', 'AAPL')).toBe('pe1.watchlist.row@4:AAPL');
+  });
+
+  test('U+0000 is refused: no selector can address the value it would write', () => {
+    expect(() => stampId('watchlist.row', 'a\u0000b')).toThrow(/U\+0000/);
+    expect(() => encodeStampValue('watchlist.row', '\u0000')).toThrow(/U\+0000/);
+    expect(() => stampExactSelector('watchlist.row', 'a\u0000b')).toThrow(/U\+0000/);
+    // Everything else the codec supports still round-trips.
+    expect(parseStampValue(stampId('watchlist.row', 'a\u0001b'))).toEqual({ path: 'watchlist.row', key: 'a\u0001b' });
+  });
+});
+
+test.describe('findDuplicateStampValues: the DOM-free form Playwright can use', () => {
+  test('reports repeated stamp values and ignores foreign values', () => {
+    const duplicates = findDuplicateStampValues([
+      'pe1.watchlist.row@4:AAPL',
+      'pe1.watchlist.row@4:AAPL',
+      'pe1.watchlist.root',
+      'legacy-id',
+      '',
+    ]);
+    expect(duplicates).toEqual([
+      { value: 'pe1.watchlist.row@4:AAPL', path: 'watchlist.row', key: 'AAPL', count: 2 },
+    ]);
+  });
+
+  test('agrees with the DOM scan on the same page', async () => {
+    const browser: Browser = await chromium.launch();
+    const page = await browser.newPage();
+    await page.setContent(
+      '<ul><li data-testid="pe1.watchlist.row@4:AAPL"></li><li data-testid="pe1.watchlist.row@4:AAPL"></li></ul>',
+    );
+    // The shape the docs recommend: a serializable callback reads the values,
+    // the assertion runs in Node with the imported helper.
+    const values = await page.$$eval('[data-testid]', (elements) => elements.map((element) => element.getAttribute('data-testid') ?? ''));
+    expect(values).toHaveLength(2);
+    expect(findDuplicateStampValues(values)).toEqual([
+      { value: 'pe1.watchlist.row@4:AAPL', path: 'watchlist.row', key: 'AAPL', count: 2 },
+    ]);
+    await browser.close();
   });
 });
