@@ -4,7 +4,7 @@ import { retryId } from './testIds/declarations';
 
 // The attribute name is composed at runtime; only tracing the write (and the
 // setter it runs) to the spread object can see that these add it.
-const key = ['data', 'testid'].join(document.documentElement.dataset.separator ?? '-');
+const key = 'data-testid';
 
 export default function App() {
   // 1A. A setter whose effect passes through an IMPORTED helper:

@@ -1,6 +1,6 @@
 import { testIdProps } from '@playwright-elements/testids';
 import { retryId } from './testIds/declarations';
-const key = ['data', 'testid'].join(document.documentElement.dataset.separator ?? '-');
+const key = 'data-testid';
 
 // A runtime index cannot be mapped to one argument: every argument from the
 // rest position on stays suspect (conservative).

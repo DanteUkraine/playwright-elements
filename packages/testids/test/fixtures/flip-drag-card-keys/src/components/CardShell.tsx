@@ -21,11 +21,14 @@ export function CardShell({
   onDragStart: (id: string) => void;
   onDropOn: (id: string) => void;
 }) {
+  // The key is computed into a const before the element, so the read runs in
+  // both modes; only the stamp is removed in production.
+  const key = card.id;
   return (
     <li
       className="card"
       data-card-id={card.id}
-      {...testIdProps(ids.card.shell(card.id))}
+      {...testIdProps(ids.card.shell(key))}
       onDragOver={(event) => event.preventDefault()}
       onDrop={(event) => {
         event.preventDefault();
@@ -36,7 +39,7 @@ export function CardShell({
       <span
         className="handle"
         draggable
-        {...testIdProps(ids.card.dragHandle(card.id))}
+        {...testIdProps(ids.card.dragHandle(key))}
         onDragStart={() => onDragStart(card.id)}
       >
         {card.label}

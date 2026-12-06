@@ -1,11 +1,24 @@
 {
-  "title": "a setter calling a NAMESPACE member helper (helpers.writeMarker(this, key)) runs on the spread object: the write fails with RAW_ATTRIBUTE",
+  "title": "a setter calling a NAMESPACE member helper (helpers.writeMarker(this, key)) runs on the spread object: the write fails with RETAINED_ATTRIBUTE",
   "status": "fixed",
   "reason": "the setter walk resolved only identifier callees, so `helpers.writeMarker(this, …)` was not traced and the marker shipped in production",
   "expect": {
-    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
-    "e2e": { "build": "ok" },
-    "text": { "h1": "one", "h2": "two" },
-    "attributes": { "h1": "namespace-setter-marker", "h2": "app-retry-w1" }
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "one",
+      "h2": "two"
+    },
+    "attributes": {
+      "h1": "namespace-setter-marker",
+      "h2": "app-retry-w1"
+    }
   }
 }

@@ -3,9 +3,20 @@
   "status": "fixed",
   "reason": "`const c = b; c.attrs = …` inside install() roots at the alias, not the parameter; the write-into check did not expand the parameter's alias set",
   "expect": {
-    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
-    "e2e": { "build": "ok" },
-    "text": { "h2": "Stamped" },
-    "attributes": { "h2": "app-retry-w1" }
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h2": "app-retry-w1"
+    }
   }
 }

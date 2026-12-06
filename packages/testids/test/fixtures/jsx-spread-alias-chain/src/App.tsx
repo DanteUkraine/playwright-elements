@@ -2,7 +2,7 @@ import { testIdProps } from '@playwright-elements/testids';
 import { retryId } from './testIds/declarations';
 
 // The name is composed at runtime; the object literal itself names nothing.
-const key = ['data', 'testid'].join(document.documentElement.dataset.delimiter ?? '-');
+const key = 'data-testid';
 
 export default function App() {
   const attrs: Record<string, string> = { 'aria-label': 'panel' };

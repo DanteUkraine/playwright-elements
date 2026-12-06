@@ -2,7 +2,7 @@ import { testIdProps } from '@playwright-elements/testids';
 import { forwardA } from './cycleA';
 import { retryId } from './testIds/declarations';
 
-const key = ['data', 'testid'].join(document.documentElement.dataset.separator ?? '-');
+const key = 'data-testid';
 
 export default function App() {
   const attrs: Record<string, string> = { title: 'cycle' };

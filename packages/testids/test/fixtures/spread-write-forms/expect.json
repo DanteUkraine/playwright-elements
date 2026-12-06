@@ -3,8 +3,15 @@
   "status": "fixed",
   "reason": "the attribute name is composed at runtime, so only the write analysis can see it; each write shape must be traced to the object the spread reads",
   "expect": {
-    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
-    "e2e": { "build": "ok" },
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
     "text": {
       "h1": "one",
       "h2": "two",

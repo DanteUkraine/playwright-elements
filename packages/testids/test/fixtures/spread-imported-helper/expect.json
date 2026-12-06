@@ -3,9 +3,21 @@
   "status": "fixed",
   "reason": "the helper's body lives in another module, so the per-file parameter analysis never saw the write; production shipped the marker attribute",
   "expect": {
-    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
-    "e2e": { "build": "ok" },
-    "text": { "h1": "one", "h2": "two", "h3": "three", "h4": "four" },
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "one",
+      "h2": "two",
+      "h3": "three",
+      "h4": "four"
+    },
     "attributes": {
       "h1": "imported-setter-marker",
       "h2": "imported-mutation-marker",

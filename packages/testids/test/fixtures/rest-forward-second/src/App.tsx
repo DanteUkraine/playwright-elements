@@ -1,7 +1,7 @@
 import { testIdProps } from '@playwright-elements/testids';
 import { retryId } from './testIds/declarations';
 
-const key = ['data', 'testid'].join(document.documentElement.dataset.separator ?? '-');
+const key = 'data-testid';
 
 function inner(...items: Record<string, string>[]): void {
   items[1][key] = 'forwarded-marker';

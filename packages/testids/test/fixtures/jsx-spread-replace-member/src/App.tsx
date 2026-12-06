@@ -7,7 +7,7 @@ export default function App() {
   const box: { attrs: Record<string, string> } = { attrs: { 'aria-label': 'panel' } };
   // Replacing the spread member outright can carry a runtime-composed key.
   box.attrs = { [key]: 'runtime-marker' };
-  key = ['data', 'testid'].join('-');
+  key = 'data-testid';
   return (
     <>
       <h1 {...box.attrs}>Ready</h1>

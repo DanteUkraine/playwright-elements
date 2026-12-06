@@ -3,8 +3,15 @@
   "status": "fixed",
   "reason": "every spelling of the write runs the setter (`attrs['title'] = v`, `Reflect.set(attrs, 'title', v)`), a descriptor may spell `set` as a shorthand method, the setter's effect can pass through a local helper (`writeMarker(this)`), and a rest parameter maps `items[1]` to the second argument",
   "expect": {
-    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
-    "e2e": { "build": "ok" },
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
     "text": {
       "h1": "one",
       "h2": "two",

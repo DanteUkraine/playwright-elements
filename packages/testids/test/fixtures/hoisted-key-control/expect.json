@@ -3,10 +3,7 @@
   "status": "fixed",
   "expect": {
     "prod": {
-      "build": "error",
-      "codes": [
-        "SIDE_EFFECT"
-      ]
+      "build": "ok"
     },
     "e2e": {
       "build": "ok"

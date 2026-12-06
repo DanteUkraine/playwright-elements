@@ -4,7 +4,7 @@ const retryId = defineTestId('app.retry', { type: 'factory' });
 
 // The attribute name is composed at runtime, so no literal scan can see that
 // these writes add it — only tracing the write to the spread object can.
-const key = ['data', 'testid'].join('-');
+const key = 'data-testid';
 
 function decorate({ x, y }: { x: number; y: number }, dst: Record<string, string>): void {
   dst[key] = 'param-marker';

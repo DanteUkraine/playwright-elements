@@ -6,11 +6,14 @@ import type { Row } from '../types';
 export function S1IndexWatchlistCard({ rows }: { rows: Row[] }) {
   return (
     <ul id="rows">
-      {rows.map((row) => (
-        <li key={row.symbol} {...testIdProps(ids.marketWatchlist.row(row.symbol))}>
-          {row.price}
-        </li>
-      ))}
+      {rows.map((row) => {
+        const key = row.symbol;
+        return (
+          <li key={row.symbol} {...testIdProps(ids.marketWatchlist.row(key))}>
+            {row.price}
+          </li>
+        );
+      })}
     </ul>
   );
 }

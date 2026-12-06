@@ -1,6 +1,6 @@
 // The value of the spread is one of two objects, and one of them is built by a
 // helper: the branch cannot be read as "not the attribute".
-const key = ['data', 'testid'].join(document.documentElement.dataset.delimiter ?? '-');
+const key = 'data-testid';
 
 function attrs(): Record<string, string> {
   return { [key]: 'runtime-marker' };

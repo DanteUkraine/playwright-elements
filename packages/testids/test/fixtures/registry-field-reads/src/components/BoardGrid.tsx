@@ -6,11 +6,16 @@ import type { Entry } from '../types';
 export function BoardGrid({ entries }: { entries: Entry[] }) {
   return (
     <ul id="board">
-      {entries.map((entry) => (
-        <li key={entry.id}>
-          <h2 {...testIdProps(ids.card.shell(entry.id))}>{entry.title}</h2>
-        </li>
-      ))}
+      {entries.map((entry) => {
+        // The key is computed into a const before the element, so the read runs
+        // in both modes; only the stamp is removed in production.
+        const key = entry.id;
+        return (
+          <li key={entry.id}>
+            <h2 {...testIdProps(ids.card.shell(key))}>{entry.title}</h2>
+          </li>
+        );
+      })}
     </ul>
   );
 }

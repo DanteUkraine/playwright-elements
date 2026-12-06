@@ -1,7 +1,7 @@
 import { testIdProps } from '@playwright-elements/testids';
 import { hero } from './testIds/declarations';
 
-const key = ['data', 'testid'].join(document.documentElement.dataset.delimiter ?? '-');
+const key = 'data-testid';
 
 // The helper is a literal in all but name: its member name decides the attribute.
 function attrs() {

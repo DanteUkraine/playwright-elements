@@ -3,9 +3,20 @@
   "status": "fixed",
   "reason": "a write whose chain equals the spread chain replaces the object the element spreads; a key-only filter called it safe and production served a runtime data-testid",
   "expect": {
-    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
-    "e2e": { "build": "ok" },
-    "text": { "h2": "Stamped" },
-    "attributes": { "h2": "app-retry-w1" }
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h2": "app-retry-w1"
+    }
   }
 }

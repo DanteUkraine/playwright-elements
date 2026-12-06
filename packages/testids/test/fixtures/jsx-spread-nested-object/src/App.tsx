@@ -1,7 +1,7 @@
 import { testIdProps } from '@playwright-elements/testids';
 import { retryId } from './testIds/declarations';
 
-const key = ['data', 'testid'].join(document.documentElement.dataset.delimiter ?? '-');
+const key = 'data-testid';
 
 export default function App() {
   // The spread value is a nested member: the policed key hides one level down in

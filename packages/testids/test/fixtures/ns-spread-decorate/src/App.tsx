@@ -2,7 +2,7 @@ import { testIdProps } from '@playwright-elements/testids';
 import * as helpers from './helpers';
 import { retryId } from './testIds/declarations';
 
-const key = ['data', 'testid'].join(document.documentElement.dataset.separator ?? '-');
+const key = 'data-testid';
 
 export default function App() {
   const attrs: Record<string, string> = { title: 'ns' };

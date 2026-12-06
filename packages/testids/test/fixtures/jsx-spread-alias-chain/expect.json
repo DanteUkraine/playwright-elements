@@ -6,7 +6,7 @@
     "prod": {
       "build": "error",
       "codes": [
-        "RAW_ATTRIBUTE"
+        "RETAINED_ATTRIBUTE"
       ]
     },
     "e2e": {

@@ -3,9 +3,20 @@
   "status": "fixed",
   "reason": "the constructor walk descended into the called function's body again on every recursive call and died with Maximum call stack size exceeded",
   "expect": {
-    "prod": { "build": "ok" },
-    "e2e": { "build": "ok" },
-    "text": { "h1": "Ready" },
-    "attributes": { "h1": "app-retry-w1" }
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
   }
 }
