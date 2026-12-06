@@ -370,7 +370,9 @@ one of:
 - a factory call whose origin is one of the above: `retryId(key)`,
   `ids.app.retry(key)`, `defineTestId('a.b', { type: 'factory' })(key)`.
 
-A **key inside a factory call** must be a primitive literal or an
+A registry read must be a fully static member path: `ids.app.root` is fine,
+`ids.app[pick()]` (a computed segment, a call, an opaque alias) is refused with
+`SIDE_EFFECT`. A **key inside a factory call** must be a primitive literal or an
 already-initialized local binding / parameter of a primitive type
 (`string | number | boolean` or a literal union) - so
 `const key = row.id; <button {...testIdProps(ids.app.retry(key))}>` is the
@@ -383,17 +385,28 @@ with `SIDE_EFFECT` and coordinates; compute the value into a `const` before the
 element instead. TS wrappers that do not affect runtime (`as`, `satisfies`,
 parens, `!`) are transparent.
 
-Key *validity* for a specific factory (non-empty string, codec segment types and
-limits, whitespace) is your responsibility when it is not statically proven:
-the factory still validates at runtime in the E2E lane where the stamp stays,
-while production removes the stamp and with it that check - so validate
-explicitly in app code before the stamp (`const key = raw.trim() === '' ?
-'fallback' : raw`). The public factories keep their current runtime behavior.
-For composite keys (`keyCodec`) the wire format is unchanged; compute the key
-outside the JSX (`const key = \`${symbol}-\${point.openTime}\``) and pass the
-binding. If an import of `keys.*` would keep the whole registry in the
-production bundle, note that a stamp-only registry import leaves the graph
-entirely - the codec travels only inside stamps.
+Key *validity* is enforced wherever it can be proven, so both lanes behave the
+same. A statically invalid literal key - `retryId('')`, `retryId('   ')`, a
+codec call with the wrong arity or a wrongly typed segment - is refused with
+`SIDE_EFFECT` before the stamp is removed. A `const`-bound literal key needs no
+further proof. Any other dynamic key must be provably initialized before the
+stamp reads it (a binding the enclosing call runs before its declaration is
+refused), and a `string`-typed key - a `string` still admits `''` and
+whitespace - needs a **recognizable guard**: an `if` before the stamp whose test
+checks emptiness whitespace-aware (`!key.trim()`, `key.trim() === ''`,
+`key.trim().length === 0`) and whose branch throws or returns. The guard is
+app code: it survives and runs in BOTH modes, so an invalid key throws in
+production too instead of rendering. The public factories keep their current
+runtime behavior and the wire format of valid IDs is unchanged. For composite
+keys (`keyCodec`) compute the key outside the JSX
+(`const key = \`${symbol}-\${point.openTime}\``) and pass the binding; a
+stamp-only registry import leaves the graph entirely, so the codec travels
+only inside stamps.
+
+A `defineTestId` / `defineTestIdScope` declaration is validated with the CLI
+grammar before it is removed: an option that runs code at module evaluation
+(`defineTestId('app.root', { note: note() })`) is refused with `SIDE_EFFECT` and
+the declaration is KEPT, so its side effect runs in both modes.
 
 ### JSX spreads and forwarding
 
@@ -404,14 +417,19 @@ statically known key equal to the policed attribute - in any case - is
 a `let`/`var` spread object (its initializer is not what renders), and a direct
 same-file write into a spread object after its declaration with a key that is
 not statically known to be safe. Anything opaque - `{...props}`, a helper
-result, a member access, a conditional - is **allowed through**: forwarding is
-legitimate, and the emitted artifacts are scanned for the attribute name
-instead (`RETAINED_ATTRIBUTE`), which is the net that catches a spread that
-really carries it at runtime. For deliberate forwarding, project the props you
-need (`const { id, label, ...rest } = props; <button {...rest}>`) or pass a
-helper that was verified separately (spread order, getters, `ref`, handlers,
-ARIA). Do not rely on mutation-through-rest tricks: they are not analysed
-anymore and predictably fail the artifact scan.
+result, a member access, a conditional - is **allowed on a component**:
+forwarding is legitimate, and the emitted artifacts are scanned for the
+attribute name instead (`RETAINED_ATTRIBUTE`). On a **DOM element** (a
+lowercase JSX tag) the boundary is explicit, because an opaque spread there can
+carry the policed attribute under a runtime-computed key that no artifact scan
+can see: only a statically readable object literal (checked key by key) or a
+rest binding from a destructuring (`const { id, ...rest } = props;
+<button {...rest}>` - its own later writes are still checked) is allowed;
+anything else on a DOM element is refused with `UNSAFE_SPREAD` and coordinates.
+Forward through a component instead, and verify your helper separately (spread
+order, getters, `ref`, handlers, ARIA). Do not rely on mutation-through-rest
+tricks: they are not analysed and predictably fail as `RAW_ATTRIBUTE` or
+`UNSAFE_SPREAD`.
 
 ### What fails the build
 
@@ -422,6 +440,10 @@ All diagnostics carry `file:line:col`:
 - `UNSAFE_STAMP` - wrong argument count, a stamp attribute that does not match
   the configured `attribute`, a `testIdValue` bound to another attribute, or a
   stamp that omits the attribute name while a custom `attribute` is configured;
+- `UNSAFE_SPREAD` - an opaque spread directly on a DOM element (not a literal,
+  not a rest binding): it can carry the policed attribute under a
+  runtime-computed key; enumerate or project the props, or forward through a
+  component;
 - `SIDE_EFFECT` - a stamp argument the build cannot prove effect-free (see the
   narrow contract), or a registry-carrying binding whose only readers were
   deleted stamps but whose initializer cannot be deleted (split the computation
@@ -436,9 +458,13 @@ All diagnostics carry `file:line:col`:
 - `RETAINED_TEST_ID` - a test ID value the analysis planned to remove still
   appears (as a quoted literal) in an emitted chunk;
 - `UNANALYZED_MODULE` - the bundle carries an application module the analysis
-  could not read, normally a verbatim query import (`?raw`, `?url`, `?inline`,
-  `?worker`) - even when the same file is also imported normally: the raw copy
-  ships unstripped. Import the module normally, or drop the query.
+  could not read. A verbatim query import (`?raw`, `?url`, `?inline`, `?worker`)
+  of a module carrying test-metadata markers (a `defineTestId` declaration, a
+  stamp helper call, the generated registry, or the quoted attribute name)
+  fails - the raw copy would ship unstripped, even when the same file is also
+  imported normally. A `?raw` import of a SAFE module (no markers) keeps Vite's
+  semantics and passes; a plain cache-busting query (`?v=1`) is an ordinary
+  import.
 
 ### Registries, module evaluation, artifacts
 
@@ -468,8 +494,11 @@ All diagnostics carry `file:line:col`:
   Vite never loads (a co-located test) is not analysed.
 - The HTML entry is read as HTML: an attribute name counts only in the name
   position (a `title="data-testid is reserved"` value, a comment or a text node
-  is not an attribute), names are ASCII case-insensitive and entity-decoded,
-  and the content of the raw-text elements (`textarea`, `title`, `style`,
+  is not an attribute), names are ASCII case-insensitive and NOT entity-decoded
+  (browsers keep `data-test&#105;d` literal - only attribute VALUES are decoded,
+  so `src="/extra/side&period;ts"` loads `/extra/side.ts`), a plain relative
+  `src` (`src="extra/side.ts"`) resolves from the HTML page the way Vite resolves
+  it, and the content of the raw-text elements (`textarea`, `title`, `style`,
   `script`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`) is text.
   `<noscript>` **is** scanned (with scripting disabled its content is DOM). SVG
   and MathML switch the parser mode (`<svg><title data-testid=…>` is real).
@@ -489,12 +518,14 @@ All diagnostics carry `file:line:col`:
   the file out of the analysed graph on purpose and fail as `UNANALYZED_MODULE`.
   An inline module script joins the graph with its static imports, and an
   inline module (or any emitted chunk string literal) that writes a literal tag
-  carrying the attribute is refused as `RETAINED_ATTRIBUTE`.
+  carrying the attribute to an HTML SINK (`innerHTML`/`outerHTML`,
+  `insertAdjacentHTML`, `document.write`) is refused as `RETAINED_ATTRIBUTE`; a
+  TEXT sink (`textContent`) renders the same string as text, so it passes.
 - Source maps never return removed text: `sourcesContent` is nulled, `names`
   is cleared and every mapping segment's name index is rewritten so the map
-  stays decodable - external `.map` assets and inline `sourceMappingURL`
-  payloads alike, in `generateBundle`, `writeBundle` (on disk) and
-  `closeBundle`.
+  stays decodable - external `.map` assets (string OR binary `Uint8Array`
+  sources) and inline `sourceMappingURL` payloads alike, in `generateBundle`,
+  `writeBundle` (on disk) and `closeBundle`.
 - The artifact scan is collision-aware: a CSS class that spells the same string
   as a test ID value (`className="app-root"` beside `app.root`) is not residue,
   while the attribute name is refused unconditionally. `verify: 'off'` opts out

@@ -257,7 +257,9 @@ export default defineConfig({
   `defineTestId`/`defineTestIdScope` declaration (imported under any name); a
   member of the generated registry (`ids.card.shell`, `keys.items.row`) or of a
   hand-written registry proven to be plain builder data; a factory call over
-  one of those (`retryId(key)`, `ids.app.retry(key)`).
+  one of those (`retryId(key)`, `ids.app.retry(key)`). A registry read must be
+  a fully STATIC member path: `ids.app.root` is fine, `ids.app[pick()]` (a
+  computed segment, a call, an opaque alias) fails with `SIDE_EFFECT`.
   - A KEY inside a factory call must be a primitive literal or an
     already-initialized local binding / parameter of a primitive type
     (`string | number | boolean` or a literal union). The supported shape is
@@ -269,28 +271,49 @@ export default defineConfig({
     operator, a mutation, `new`, `await` — fails with `SIDE_EFFECT` and
     `file:line:col`. Advice: compute the key into a `const` before the element.
     TS wrappers (`as`, `satisfies`, parens, `!`) are transparent.
-  - Key VALIDITY for a specific factory (non-empty string, codec segment types
-    and limits, whitespace) is the app's responsibility when not statically
-    proven: the factory validates at runtime in the E2E lane where the stamp
-    stays; production removes the stamp and with it that check. Validate
-    explicitly before the stamp when the type alone does not prove it — a
-    `string` still admits `''` (`const key: string = document.documentElement
-    .dataset.key ?? ''` passes TS and Vite but throws at runtime in the E2E
-    lane). Composite `keyCodec` keys keep the wire format; compute them outside
-    the JSX. Public factories keep their runtime behavior.
+  - Key VALIDITY is enforced wherever it can be proven, so both lanes behave
+    the same. A statically invalid literal key — `retryId('')`,
+    `retryId('   ')`, a codec call with wrong arity or a wrongly typed segment —
+    fails with `SIDE_EFFECT` before the stamp is removed. A `const`-bound
+    literal key needs no further proof. Any other dynamic key must be provably
+    initialized before the stamp reads it (a binding the enclosing call runs
+    before its declaration fails — TDZ; positive control: declare before the
+    call). A `string`-typed key — a `string` still admits `''`
+    (`const key: string = document.documentElement.dataset.key ?? ''` passes TS
+    and Vite but throws at runtime in the E2E lane) — needs a RECOGNIZABLE
+    GUARD: an `if` before the stamp whose test checks emptiness
+    whitespace-aware (`!key.trim()`, `key.trim() === ''`,
+    `key.trim().length === 0`) and whose branch throws or returns. The guard
+    is app code: it survives and runs in BOTH modes, so an invalid key throws
+    in production too. Composite `keyCodec` keys keep the wire format; compute
+    them outside the JSX. Public factories keep their runtime behavior.
+  - A `defineTestId` / `defineTestIdScope` declaration is validated with the
+    CLI grammar BEFORE it is removed: an option that runs code at module
+    evaluation (`defineTestId('app.root', { note: note() })`) fails with
+    `SIDE_EFFECT` and the declaration is KEPT, so its side effect runs in both
+    modes (the CLI `generate` rejects it as `DECLARATION_GRAMMAR`; the strict
+    build refuses independently of `generate`).
 - **JSX spreads and forwarding.** A statically readable spread is checked key
   by key: an inline object literal (or a `const`-bound one) with a statically
   known key equal to the policed attribute — in any case — is `RAW_ATTRIBUTE`;
   so are a runtime-computed key (`let` keys count as computed), a `let`/`var`
   spread object, and a direct same-file write into a spread object after its
   declaration with a key not statically known to be safe. An OPAQUE spread
-  (`{...props}`, a helper result, a member access, a conditional) is ALLOWED:
-  forwarding is legitimate, and the emitted artifacts are scanned for the
-  attribute name instead (`RETAINED_ATTRIBUTE`), which is the net. For
-  deliberate forwarding, project the props (`const { id, ...rest } = props;
-  <button {...rest}>`) or pass a helper verified separately (spread order,
-  getters, `ref`, handlers, ARIA). Do not rely on mutation-through-rest
-  tricks: they are not analysed and predictably fail the artifact scan.
+  (`{...props}`, a helper result, a member access, a conditional) is ALLOWED ON
+  A COMPONENT: forwarding is legitimate, and the emitted artifacts are scanned
+  for the attribute name instead (`RETAINED_ATTRIBUTE`), which is the net. On a
+  DOM ELEMENT (a lowercase JSX tag) the boundary is explicit — an opaque spread
+  there can carry the policed attribute under a runtime-computed key that no
+  artifact scan can see (`['data','testid'].join(...)` passed through a
+  component): only a statically readable object literal (checked key by key)
+  or a REST binding from a destructuring (`const { id, ...rest } = props;
+  <button {...rest}>`, whose own later writes are still checked) is allowed;
+  anything else on a DOM element fails with `UNSAFE_SPREAD` and `file:line:col`.
+  For deliberate forwarding through a component, project the props or pass a
+  helper verified separately (spread order, getters, `ref`, handlers, ARIA;
+  control fixture `dom-spread-forward-control`). Do not rely on
+  mutation-through-rest tricks: they are not analysed and predictably fail as
+  `RAW_ATTRIBUTE` or `UNSAFE_SPREAD`.
   Attribute names and keys are compared as the DOM compares them
   (`DATA-TESTID` counts).
 - **Registries and module evaluation.** A hand-written registry needs positive
@@ -320,13 +343,18 @@ export default defineConfig({
   against the page, root-relative against the Vite root) and follows static
   imports, `import.meta.glob(...)` and template/concatenated `import()` with a
   static directory prefix. A file Vite never loads is not analysed. A special
-  query import (`?raw`, `?url`, `?inline`, `?worker`) — even alongside a normal
-  import of the same file — fails as `UNANALYZED_MODULE` because the raw copy
-  ships verbatim; a plain `?v=1` on a script `src` is cache busting. There is
+  query import (`?raw`, `?url`, `?inline`, `?worker`) of a module carrying
+  test-metadata markers (a `defineTestId`/`defineTestIdScope` call, a stamp
+  helper call, the generated registry, or the quoted attribute name) — even
+  alongside a normal import of the same file — fails as `UNANALYZED_MODULE`
+  because the raw copy ships verbatim; a `?raw` import of a SAFE module (no
+  markers) keeps Vite's semantics and passes (`raw-safe-module`); a plain
+  `?v=1` on a script `src` is cache busting. There is
   no `allow` list in 1.1.0: import the module normally, or drop the query.
 - **FAILS the strict build (with `file:line:col`) on:** a raw attribute in JSX
   or HTML or a statically readable spread key naming it (`RAW_ATTRIBUTE`);
-  wrong stamp argument count or attribute mismatch (`UNSAFE_STAMP`);
+  wrong stamp argument count or attribute mismatch (`UNSAFE_STAMP`); an opaque
+  spread directly on a DOM element (`UNSAFE_SPREAD`);
   side-effecting stamp argument or an un-deletable stamp-only ID binding
   (`SIDE_EFFECT`); a test ID read outside a stamp (`TESTID_IN_BUSINESS_CODE`);
   a removed name still read (`DANGLING_REFERENCE`); the attribute name or a
@@ -337,8 +365,10 @@ export default defineConfig({
   unconditionally.
 - **HTML and artifacts.** The HTML entry is read as HTML: names are
   case-insensitive and count only in the name position (`title="data-testid is
-  reserved"` is a value; a comment or a text node is not an attribute), values
-  are entity-decoded, and the raw-text elements (`textarea`, `title`, `style`,
+  reserved"` is a value; a comment or a text node is not an attribute); names
+  are NOT entity-decoded (browsers keep `data-test&#105;d` literal), VALUES are
+  (`/extra/side&period;ts` loads `/extra/side.ts`), and a plain relative script
+  `src` (`src="extra/side.ts"`) resolves from the HTML page; the raw-text elements (`textarea`, `title`, `style`,
   `script`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`) are text
   while `<noscript>` IS scanned (scripting disabled parses it as DOM); SVG and
   MathML switch the parser mode. Failures report `index.html:line:col`; HTML
@@ -355,6 +385,10 @@ export default defineConfig({
 
   ```ts
   const hasTestIdAttr = (html: string): boolean => {
+    // Raw-text elements hold text, never markup: a tag spelled inside
+    // <textarea>/<title>/<style>/<script>/<xmp>/<iframe>/<noembed>/<noframes>/<noscript>
+    // is not an attribute use; <plaintext> has no close tag, the rest is text.
+    const rawText = /^(textarea|title|style|script|xmp|iframe|noembed|noframes|noscript)$/i;
     for (let i = html.indexOf('<'); i !== -1; i = html.indexOf('<', i + 1)) {
       if (html.startsWith('<!--', i)) { const e = html.indexOf('-->', i + 4); if (e === -1) return false; i = e + 2; continue; }
       if (!/[a-zA-Z]/.test(html[i + 1] ?? '')) continue;
@@ -365,9 +399,14 @@ export default defineConfig({
         else if (ch === '"' || ch === "'") quote = ch;
         else if (ch === '>') break;
       }
-      const inner = html.slice(i + 1, end).replace(/^[a-zA-Z][^\s/>]*/, '');
+      const tag = html.slice(i + 1, end);
+      const name = /^[a-zA-Z][^\s/>]*/.exec(tag)?.[0] ?? '';
+      const inner = tag.slice(name.length);
       for (const attr of inner.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*))?/g))
         if (attr[1].toLowerCase() === 'data-testid') return true;
+      const lower = name.toLowerCase();
+      if (lower === 'plaintext') return false;
+      if (rawText.test(name)) { const c = html.toLowerCase().indexOf(`</${lower}`, end + 1); if (c === -1) return false; i = c - 1; continue; }
       i = end;
     }
     return false;
@@ -384,11 +423,16 @@ export default defineConfig({
 
   Source maps never return removed text: `sourcesContent` nulled, `names`
   cleared, mapping name indexes rewritten so the map stays decodable — external
-  `.map` assets and inline `sourceMappingURL` payloads alike (decoded, cleaned,
-  re-encoded), in `generateBundle`, `writeBundle` (on disk) and `closeBundle`.
+  `.map` assets (string OR binary `Uint8Array` sources, e.g. a late hook writing
+  `new TextEncoder().encode(JSON.stringify(map))`) and inline
+  `sourceMappingURL` payloads alike (decoded, cleaned, re-encoded), in
+  `generateBundle`, `writeBundle` (on disk) and `closeBundle`.
   An inline module script joins the graph with its static imports; a chunk
-  string literal that writes a tag carrying the attribute is refused
-  (`RETAINED_ATTRIBUTE`). Artifact contract: production HTML/JS/CSS/lazy chunks
+  string literal that writes a tag carrying the attribute to an HTML SINK
+  (`innerHTML`/`outerHTML`, `insertAdjacentHTML`, `document.write`) is refused
+  (`RETAINED_ATTRIBUTE`) — a TEXT sink (`textContent`) renders the string as
+  text and passes (`html-inline-module-textcontent-string` vs
+  `html-inline-module-html-string`). Artifact contract: production HTML/JS/CSS/lazy chunks
   contain no test DOM attributes, values, prefixes, registry keys, scope
   metadata, or generated module content. Prove it with unique control IDs in a
   bundle scan — a green typecheck or a grep for one string is not proof.
@@ -431,10 +475,11 @@ export default defineConfig({
 | `UNOWNED_OUTPUT` / `UNSAFE_OUTPUT` / `PATH_OUTSIDE_ROOT` | unsafe output path | choose a fresh path inside the project |
 | `OUTPUT_LOCKED` (exit 3) | another run holds the lock | check the lock owner before removing a stale lock |
 | `TYPESCRIPT_MISSING` (exit 2) | compiler API unavailable | `npm i -D typescript` |
-| `RAW_ATTRIBUTE` / `UNSAFE_STAMP` / `SIDE_EFFECT` / `TESTID_IN_BUSINESS_CODE` / `DANGLING_REFERENCE` | strict build violations | use the supported stamp form, hoist the key into a `const`, keep IDs out of business logic |
+| `RAW_ATTRIBUTE` / `UNSAFE_STAMP` / `SIDE_EFFECT` / `TESTID_IN_BUSINESS_CODE` / `DANGLING_REFERENCE` | strict build violations | use the supported stamp form, hoist the key into a `const`, add a recognizable guard for dynamic string keys, keep IDs out of business logic |
+| `UNSAFE_SPREAD` | an opaque spread directly on a DOM element (not a literal, not a rest binding) can carry the attribute under a runtime-computed key | enumerate the props (`{...{ id: props.id }}`), project them (`const { id, ...rest } = props; {...rest}`), or forward through a component |
 | `RETAINED_ATTRIBUTE` | the policed attribute name reaches an emitted chunk, the HTML entry, a `public/` file, or an inline script writing HTML | replace the raw attribute / statically readable spread key; an opaque spread that really carries it at runtime must be projected or forwarded via a verified helper |
 | `RETAINED_TEST_ID` | a test ID the analysis planned to remove still appears (quoted) in an emitted chunk | find the module that kept it, or set `verify: 'off'` if the literal is your own data |
-| `UNANALYZED_MODULE` | the bundle carries an application module the analysis could not read (a query import such as `?raw`/`?url`, or an import injected by another build step) | import the module normally, or drop the query |
+| `UNANALYZED_MODULE` | the bundle carries an application module the analysis could not read — a query import (`?raw`/`?url`/…) of a module with test-metadata markers, or an import injected by another build step | import the module normally, or drop the query; a `?raw` of a marker-free module is fine |
 | `DECLARATION_PATH` / `DECLARATION_GRAMMAR` / `DECLARATION_TYPE` / `UNKNOWN_OPTION` / `DUPLICATE_OPTION` | declaration grammar violation | use literal options only |
 
 ## 7. CI integration (recommended)
