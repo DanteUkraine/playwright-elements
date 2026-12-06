@@ -36,6 +36,8 @@ export const TOOLCHAIN_SPEC = [
   'react@19.3.1',
   'react-dom@19.3.1',
   'typescript@6.0.3',
+  '@types/react@19.3.3',
+  '@types/react-dom@19.3.0',
 ];
 
 const cacheKey = (): string =>
@@ -184,6 +186,8 @@ export const materializePackageLink = (dir: string): void => {
   mkdirSync(link, { recursive: true });
   cpSync(join(pkg, 'package.json'), join(link, 'package.json'));
   cpSync(join(pkg, 'lib'), join(link, 'lib'), { recursive: true, dereference: true });
+  // The ambient macro types ship at the package root (types-only export).
+  if (existsSync(join(pkg, 'macro.d.ts'))) cpSync(join(pkg, 'macro.d.ts'), join(link, 'macro.d.ts'));
 };
 
 /**
