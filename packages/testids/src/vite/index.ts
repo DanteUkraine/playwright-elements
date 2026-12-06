@@ -54,7 +54,10 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import process from 'node:process';
 import { makeHelperResolver, unwrapped } from '../cli/resolve';
 import { DECLARATION_MODULES, GENERATOR_HEADER } from '../cli/model';
+import { resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
+import { encodeStampValue, STAMP_VALUE_PREFIX } from '../stamp';
+import { isMacroModuleId, parseJsxModule, transformMacroModule } from './macro';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
 import { findHtmlAttribute, scanHtmlScripts } from './html';
@@ -73,6 +76,15 @@ export interface TestIdsPluginOptions {
    * build mode and fails on anything it cannot be proven safe to remove.
    */
   readonly strip?: 'strict';
+  /**
+   * `macro: true` enables macro mode: the reserved `testIdProps` JSX stamp is
+   * the single source of test ID declaration. The plugin rewrites each stamp
+   * in dev/E2E builds to the shared runtime (one `data-testid` attribute) and
+   * removes it at the AST level before JSX lowering in production builds.
+   * Invalid stamp forms fail the build with `file:line:col` in both lanes.
+   * The plugin applies in serve AND build when macro mode is on.
+   */
+  readonly macro?: boolean;
   /** Test ID attribute to police (default `data-testid`). */
   readonly attribute?: string;
   /**
@@ -166,7 +178,20 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     throw new Error(`[playwright-elements/testids] invalid test ID attribute: ${attribute}`);
   }
   const strict = options.strip === 'strict';
+  const macro = options.macro === true;
   const verifyArtifacts = (options.verify ?? 'artifacts') === 'artifacts';
+  /** Macro-mode state: build lane, one project program for the type checker, analyzed files, known stamp values. */
+  let macroCommand: 'build' | 'serve' = 'build';
+  let macroProgram: import('typescript').Program | undefined;
+  const macroAnalyzed = new Set<string>();
+  const macroTokens = new Set<string>();
+  /** Production lane in macro mode: PE_TESTIDS=off strips even in dev, =on keeps even in build; else build strips. */
+  const macroStrip = (): boolean => {
+    const pe = process.env.PE_TESTIDS;
+    if (pe === 'off') return true;
+    if (pe === 'on') return false;
+    return macroCommand === 'build';
+  };
 
   let root = process.cwd();
   /** The TS module cached by the last analysis; `buildEnd` reuses it for the structural marker scan. */
@@ -2391,10 +2416,111 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     return hits;
   };
 
+
+  /** Rebuilds the macro-mode project program (dev edits change file text between requests). */
+  const rebuildMacroProgram = (): void => {
+    if (!tsModule) return;
+    try {
+      const project = resolveProject(tsModule, root, undefined, undefined);
+      if (project.files.length) {
+        macroProgram = tsModule.createProgram({ rootNames: [...project.files], options: project.options as never });
+      }
+    } catch {
+      macroProgram = undefined;
+    }
+  };
+
+  /** transform() body for macro mode: validate + inject (dev/E2E) or strip (production). */
+  const macroTransform = (ctx: HookContext, code: string, id: string): TransformResult | null => {
+    if (!tsModule || !isMacroModuleId(id)) return null;
+    const file = pathKey(id.split('?')[0]);
+    let sourceFile = macroProgram?.getSourceFile(file) ?? macroProgram?.getSourceFile(file.replace(/\//g, '\\'));
+    let checker = macroProgram?.getTypeChecker();
+    if (sourceFile && sourceFile.text !== code) {
+      rebuildMacroProgram();
+      sourceFile = macroProgram?.getSourceFile(file) ?? macroProgram?.getSourceFile(file.replace(/\//g, '\\'));
+      checker = macroProgram?.getTypeChecker();
+    }
+    if (!sourceFile || sourceFile.text !== code) {
+      // Not in the project program (or the program is unavailable): parse the
+      // current text; a keyed stamp then fails MACRO_ANALYSIS — an unverified
+      // key is never accepted silently.
+      sourceFile = parseJsxModule(tsModule, file, code);
+      checker = undefined;
+    }
+    const strip = macroStrip();
+    const result = transformMacroModule(tsModule, code, file, attribute, strip, sourceFile, checker);
+    macroAnalyzed.add(file);
+    if (result.errors.length) {
+      ctx.error(
+        '[playwright-elements/testids] macro build failed:\n' +
+          result.errors
+            .map((d) => `  ${d.location} [${d.code}] ${d.message}${d.related ? ` (see ${d.related})` : ''}`)
+            .join('\n'),
+      );
+    }
+    for (const stamp of result.stamps) {
+      macroTokens.add(stamp.dynamic ? `${STAMP_VALUE_PREFIX}${stamp.path}@` : encodeStampValue(stamp.path));
+    }
+    if (result.code === null) return null;
+    return { code: result.code, map: null };
+  };
+
+  /** Scans one bundle in a stripping (production) macro build and sanitizes its maps. */
+  const macroBundlePass = (ctx: HookContext | undefined, bundle: Record<string, unknown>): void => {
+    const strip = macroStrip();
+    const hits: string[] = [];
+    for (const item of Object.values(bundle)) {
+      const chunk = item as { fileName?: string; code?: unknown; source?: unknown; map?: MapLike | null };
+      if (!chunk || typeof chunk !== 'object') continue;
+      if (strip && chunk.map) applyMapSanitizing(chunk.map);
+      if (typeof chunk.fileName === 'string' && /\.map$/i.test(chunk.fileName) && strip) {
+        if (typeof chunk.source === 'string') {
+          try {
+            const map = JSON.parse(chunk.source) as MapLike;
+            if (applyMapSanitizing(map)) chunk.source = JSON.stringify(map);
+          } catch { /* not a JSON map */ }
+        } else if (chunk.source instanceof Uint8Array) {
+          try {
+            const map = JSON.parse(new TextDecoder().decode(chunk.source)) as MapLike;
+            if (applyMapSanitizing(map)) chunk.source = new TextEncoder().encode(JSON.stringify(map));
+          } catch { /* not a JSON map */ }
+        }
+      }
+      if (typeof chunk.code === 'string' && chunk.code.includes('sourceMappingURL=data:') && strip) {
+        chunk.code = sanitizeInlineMaps(chunk.code);
+      }
+      if (!strip || !verifyArtifacts) continue;
+      const texts = [typeof chunk.code === 'string' ? chunk.code : undefined, typeof chunk.source === 'string' ? chunk.source : undefined];
+      const name = typeof chunk.fileName === 'string' ? chunk.fileName : '(asset)';
+      for (const text of texts) {
+        if (!text) continue;
+        for (const token of macroTokens) {
+          if (text.includes(token)) hits.push(`  RETAINED_TEST_ID: "${token}" survives in ${name}`);
+        }
+        if (/\btestIdProps\s*\(/.test(text)) {
+          hits.push(`  UNSTRIPPED_MACRO: a testIdProps(...) call survives in ${name}; the module was not transformed (unanalyzed import or query copy)`);
+        }
+      }
+    }
+    if (hits.length && ctx) {
+      ctx.error(
+        `[playwright-elements/testids] macro production build failed:\n${[...new Set(hits)].join('\n')}\n  ` +
+          'A stamp reached the artifact although the analysis planned to remove it. Import the module normally (no ?raw/?url query) so the macro transform sees it.',
+      );
+    }
+  };
+
   return {
     name: 'playwright-elements-testids',
     enforce: 'pre',
     apply(_config, env) {
+      if (macro) {
+        // Macro mode serves in dev AND build: dev/E2E inject the attribute,
+        // production strips it (PE_TESTIDS overrides, see macroStrip).
+        macroCommand = env.command;
+        return true;
+      }
       if (!strict) return false;
       const pe = process.env.PE_TESTIDS;
       if (pe === 'off') return true;
@@ -2414,6 +2540,17 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
      * is the one place the source is available with coordinates.
      */
     transformIndexHtml(html: string) {
+      if (macro) {
+        if (!macroStrip() || !verifyArtifacts) return html;
+        const macroFound = findHtmlAttribute(html, attribute);
+        if (!macroFound) return html;
+        const before = html.slice(0, macroFound.index);
+        const line = before.split('\n').length;
+        const column = before.lastIndexOf('\n') === -1 ? macroFound.index + 1 : macroFound.index - before.lastIndexOf('\n');
+        throw new Error(
+          `[playwright-elements/testids] macro production build failed:\n  index.html:${line}:${column} RAW_ATTRIBUTE: "${macroFound.spelling}" is written in the HTML entry; in macro mode set test IDs from the testIdProps JSX stamp, which the build strips, or remove the attribute`,
+        );
+      }
       if (!strict || !verifyArtifacts) return html;
       const found = findHtmlAttribute(html, attribute);
       if (!found) return html;
@@ -2428,6 +2565,13 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     },
     async buildStart() {
       lastBundles.clear();
+      if (macro) {
+        macroAnalyzed.clear();
+        macroTokens.clear();
+        tsModule = await loadTypescript();
+        rebuildMacroProgram();
+        return;
+      }
       await analyzeAll(root);
       if (strict && verifyArtifacts) scanPublicHtml();
     },
@@ -2436,7 +2580,8 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
      * between requests while `buildStart` already ran, and returning the startup
      * plan handed Vite the old text; the on-disk content decides instead.
      */
-    async transform(_code, id) {
+    async transform(code, id) {
+      if (macro) return macroTransform(this, code, id);
       const file = pathKey(id.split('?')[0]);
       if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file)) return null;
       if (file.includes('node_modules')) return null;
@@ -2455,6 +2600,25 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
      * was analysed: the raw copy ships unstripped.
      */
     buildEnd() {
+      if (macro) {
+        if (typeof this.getModuleIds !== 'function') return;
+        const orphans: string[] = [];
+        for (const id of this.getModuleIds()) {
+          if (!isMacroModuleId(id)) continue;
+          const file = pathKey(id.split('?')[0]);
+          const rel = relative(root, file);
+          if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
+          if (!existsSync(file) || macroAnalyzed.has(file)) continue;
+          orphans.push(rel.split('\\').join('/'));
+        }
+        if (orphans.length) {
+          this.error(
+            `[playwright-elements/testids] UNANALYZED_MODULE: macro build bundled TSX modules the analysis could not read: ${orphans.sort().join(', ')}. ` +
+              'Import the module normally (a ?raw/?url/?inline query copy ships verbatim and cannot be transformed).',
+          );
+        }
+        return;
+      }
       if (!strict || typeof this.getModuleIds !== 'function') return;
       const orphans = new Set<string>();
       for (const id of this.getModuleIds()) {
@@ -2509,6 +2673,10 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       order: 'post' as const,
       handler(_options: unknown, bundle: Record<string, unknown>) {
         lastBundles.add(bundle);
+        if (macro) {
+          macroBundlePass(this, bundle);
+          return;
+        }
         // Never leak removed source text or identifier names through source maps.
         for (const item of Object.values(bundle)) {
           const chunk = item as { map?: MapLike | null };
@@ -2527,6 +2695,50 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       },
     },
     writeBundle(this: HookContext, options, bundle) {
+      if (macro) {
+        if (macroStrip() && verifyArtifacts) {
+          const dir = options.dir ?? join(root, 'dist');
+          const hits: string[] = [];
+          for (const item of Object.values(bundle)) {
+            const chunk = item as { fileName?: string };
+            if (!chunk.fileName || /\.map$/i.test(chunk.fileName)) continue;
+            const written = join(dir, chunk.fileName);
+            if (!existsSync(written)) continue;
+            const text = readFileSync(written, 'utf8');
+            for (const token of macroTokens) {
+              if (text.includes(token)) hits.push(`  RETAINED_TEST_ID: "${token}" reaches the emitted ${chunk.fileName}`);
+            }
+            if (/\btestIdProps\s*\(/.test(text)) hits.push(`  UNSTRIPPED_MACRO: a testIdProps(...) call reaches the emitted ${chunk.fileName}`);
+          }
+          if (hits.length) {
+            this.error(`[playwright-elements/testids] macro production build failed:\n${[...new Set(hits)].join('\n')}`);
+          }
+        }
+        // Map sanitizing on disk, same as the strict lane.
+        const dir = options.dir ?? join(root, 'dist');
+        for (const item of Object.values(bundle)) {
+          const chunk = item as { fileName?: string; map?: unknown };
+          if (!chunk.fileName) continue;
+          const written = join(dir, chunk.fileName);
+          if (!existsSync(written)) continue;
+          if (/\.(?:[cm]?js|css)$/.test(chunk.fileName)) {
+            const code = readFileSync(written, 'utf8');
+            if (macroStrip() && code.includes('sourceMappingURL=data:')) {
+              const sanitized = sanitizeInlineMaps(code);
+              if (sanitized !== code) writeFileSync(written, sanitized);
+              continue;
+            }
+          }
+          if (!chunk.map || !macroStrip()) continue;
+          const mapFile = written + '.map';
+          if (!existsSync(mapFile)) continue;
+          try {
+            const map = JSON.parse(readFileSync(mapFile, 'utf8')) as MapLike;
+            if (applyMapSanitizing(map)) writeFileSync(mapFile, JSON.stringify(map));
+          } catch { /* not a JSON map */ }
+        }
+        return;
+      }
       // rolldown-vite may re-attach sourcesContent after generateBundle, so
       // sanitize what actually landed on disk as the reliable last step - in a
       // separate `.map` file and inside an inline `sourceMappingURL` alike.
@@ -2609,6 +2821,10 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
      * `writeBundle`, bypassing the bundle object, is outside it.
      */
     closeBundle() {
+      if (macro) {
+        for (const bundle of lastBundles) macroBundlePass(this, bundle);
+        return;
+      }
       // Maps: a `generateBundle` hook that runs after ours (`order: 'post'`)
       // can put removed source text back into `chunk.map.sourcesContent` or into
       // the serialized `.map` asset after our own sanitizing pass. closeBundle
