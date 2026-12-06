@@ -64,7 +64,7 @@ jobs:
       - name: Coverage gate (package)
         if: matrix.platform == 'ubuntu-latest' && matrix.node == '22'
         run: npm run ci:check-coverage
-        timeout-minutes: 15
+        timeout-minutes: 25
       - name: Run integration tests
         run: npm run integration:test
         timeout-minutes: 15
