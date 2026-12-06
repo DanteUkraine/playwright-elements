@@ -131,3 +131,50 @@ test.describe('dedupeStamps: one declaration site, however often it is analyzed'
     expect(duplicated.map((diagnostic) => diagnostic.code)).toEqual(['DUPLICATE_PATH']);
   });
 });
+
+test.describe('the analyzer paths the gate measures in-process', () => {
+  // These shapes are also built end to end in macro-vite.spec.ts; keeping them
+  // in-process here is what puts lib/cli/stamps.js under the CLI ratchet, and it
+  // pins the exact diagnostic code for each rejected form.
+  test('every rejected stamp position and argument form', () => {
+    // Two stamps also mean the first one is not the last spread: both diagnostics fire.
+    expect(codes(`export const A = () => <div {...testIdProps('a.one')} {...testIdProps('a.two')}>x</div>;`)).toContain('MACRO_MULTIPLE');
+    expect(codes(`const p = testIdProps;\nexport const A = () => <div {...p('a.b')}>x</div>;`)).toEqual(['MACRO_ALIAS']);
+    expect(codes(`export function A(testIdProps: unknown) { return <div {...testIdProps('a.b')}>x</div>; }`)).toContain('MACRO_SHADOWED');
+    expect(codes(`const p = testIdProps('a.b');\nexport const A = () => <div {...p}>x</div>;`)).toEqual(['MACRO_CALL_POSITION']);
+    expect(codes(`const Foo = (p: object) => null;\nexport const A = () => <Foo {...testIdProps('a.b')} />;`)).toEqual(['MACRO_NON_DOM']);
+    expect(codes(`export const A = (p: object) => <div {...testIdProps('a.b')} {...p}>x</div>;`)).toContain('MACRO_NOT_LAST');
+    expect(codes(`export const A = () => <div {...testIdProps()}>x</div>;`)).toEqual(['MACRO_NO_ARGUMENTS']);
+    expect(codes(`export const A = () => <div {...testIdProps('a.b', 'k', 'x')}>x</div>;`)).toEqual(['MACRO_TOO_MANY_ARGUMENTS']);
+    expect(codes(`const p = 'a.b';\nexport const A = () => <div {...testIdProps(p)}>x</div>;`)).toEqual(['MACRO_PATH_NOT_LITERAL']);
+    expect(codes(`export const A = () => <div {...testIdProps('A.B')}>x</div>;`)).toEqual(['MACRO_INVALID_PATH']);
+    expect(codes(`export function A({ row }: { row: { id: string } }) { return <div {...testIdProps('a.b', row.id)}>x</div>; }`)).toEqual(['MACRO_KEY_FORM']);
+  });
+
+  test('a keyed stamp without a checker is MACRO_ANALYSIS, never a silent pass', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pe-analyzer-nochecker-'));
+    const file = join(dir, 'App.tsx');
+    try {
+      writeFileSync(file, `export function A({ id }: { id: string }) { return <div {...testIdProps('a.b', id)}>x</div>; }`);
+      const sourceFile = ts.createSourceFile(file, `export function A({ id }: { id: string }) { return <div {...testIdProps('a.b', id)}>x</div>; }`, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+      const result = analyzeStamps(ts, sourceFile, undefined, file, 'data-testid');
+      expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(['MACRO_ANALYSIS']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('spread keys the analysis can read: computed, numeric, accessor, nested, as-const', () => {
+    expect(codes(`export const A = () => <main {...{ ['data-testid']: 'old' }} {...testIdProps("a.root")}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
+    expect(codes(`export const A = () => <main {...{ 1: 'x', 'data-testid': 'old' }} {...testIdProps("a.root")}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
+    expect(codes(`export const A = () => <main {...{ get 'data-testid'() { return 'old'; } }} {...testIdProps("a.root")}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
+    expect(codes(`const inner = { 'data-testid': 'old' };\nexport const A = () => <main {...{ ...inner }} {...testIdProps("a.root")}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
+    expect(codes(`const props = { 'data-testid': 'old' } as const;\nexport const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
+  });
+
+  test('spread keys the analysis cannot read stay legal (the artifact scan is their net)', () => {
+    expect(codes(`export const A = (attrs: object) => <main {...{ title: 'safe', ...attrs }} {...testIdProps("a.root")}>x</main>;`)).toEqual([]);
+    expect(codes(`let props = { 'data-testid': 'old' };\nexport const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual([]);
+    expect(codes(`export const A = ({ props }: { props: object }) => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual([]);
+  });
+});

@@ -485,3 +485,45 @@ test.describe('generate --macro: referenced tsconfigs judge the same declaration
     expect(duplicates[0].related).toContain('src/a.tsx');
   });
 });
+
+test.describe('generate --macro: statically readable spread keys', () => {
+  let fx: Fixture;
+
+  test.beforeEach(() => {
+    fx = makeFixture(withApp());
+  });
+
+  test.afterEach(() => fx.cleanup());
+
+  test('a spread key the analysis can read is RAW_ATTRIBUTE; an opaque spread passes', () => {
+    const expectDiagnostic = (file: string, code: string) => {
+      const result = fx.runJson('generate', '--macro');
+      expect(result.status).toBe(2);
+      const diagnostic = result.diagnostics.find((d) => d.code === code);
+      expect(diagnostic, `expected ${code} in ${JSON.stringify(result.diagnostics)}`).toBeDefined();
+      expect(diagnostic!.location).toContain(file);
+      expect(diagnostic!.location).toMatch(/:\d+:\d+$/);
+      return diagnostic!;
+    };
+
+    fx.write(
+      'src/Spread.tsx',
+      `export const Spread = () => <main {...{ ['data-testid']: 'old' }} {...testIdProps('spread.root')}>x</main>;`,
+    );
+    expect(expectDiagnostic('src/Spread.tsx', 'RAW_ATTRIBUTE').code).toBeDefined();
+
+    fx.write(
+      'src/Spread.tsx',
+      `const inner = { 'data-testid': 'old' };\nexport const Spread = () => <main {...{ title: 'safe', ...inner }} {...testIdProps('spread.root')}>x</main>;`,
+    );
+    expect(expectDiagnostic('src/Spread.tsx', 'RAW_ATTRIBUTE').code).toBeDefined();
+
+    fx.write('src/Spread.tsx', `export const Spread = () => <b DATA-TESTID="old">x</b>;`);
+    expect(expectDiagnostic('src/Spread.tsx', 'RAW_ATTRIBUTE').code).toBeDefined();
+
+    // An ordinary spread stays legal: forwarding is the product's call, and the
+    // production artifact scan is the net for whatever it carries.
+    fx.write('src/Spread.tsx', `export const Spread = (p: object) => <main {...p} {...testIdProps('spread.root')}>x</main>;`);
+    expect(fx.run('generate', '--macro').status).toBe(0);
+  });
+});
