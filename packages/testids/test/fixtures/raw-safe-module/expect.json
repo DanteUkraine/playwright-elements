@@ -10,7 +10,7 @@
     },
     "text": {
       "h1": "Ready",
-      "pre": "export default 'runtime-safe';\n"
+      "pre": "export default 'runtime-safe';"
     },
     "attributes": {
       "h1": "app-hero"
