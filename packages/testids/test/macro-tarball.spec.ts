@@ -33,7 +33,14 @@ test('the packed release candidate works end to end in a clean consumer', async 
     // 1. pack the RC
     const tgz = join(work, 'pack');
     mkdirSync(tgz, { recursive: true });
-    const pack = spawnSync('npm', ['pack', '--pack-destination', tgz], { cwd: PKG_ROOT, encoding: 'utf8', timeout: 120_000 });
+    const pack = spawnSync('npm', ['pack', '--pack-destination', tgz], {
+      cwd: PKG_ROOT,
+      encoding: 'utf8',
+      timeout: 120_000,
+      // Windows ships npm as npm.cmd; a shell-less spawn cannot resolve it.
+      shell: process.platform === 'win32',
+      windowsHide: true,
+    });
     expect(pack.status, `npm pack failed:\n${pack.stderr}${pack.stdout}`).toBe(0);
     const tarball = join(tgz, readdirSync(tgz).find((f) => f.endsWith('.tgz'))!);
     expect(tarball).toContain('1.1.0-rc2');
@@ -49,6 +56,9 @@ test('the packed release candidate works end to end in a clean consumer', async 
       cwd: consumer,
       encoding: 'utf8',
       timeout: 300_000,
+      // Windows ships npm as npm.cmd; a shell-less spawn cannot resolve it.
+      shell: process.platform === 'win32',
+      windowsHide: true,
     });
     expect(install.status, `npm install <tarball> failed:\n${install.stderr}${install.stdout}`).toBe(0);
     const installed = join(consumer, 'node_modules/@playwright-elements/testids');

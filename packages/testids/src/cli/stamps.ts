@@ -175,7 +175,7 @@ export function analyzeStamps(
 
   const position = (node: Node): string => {
     const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
-    return `${fileName}:${line + 1}:${character + 1}`;
+    return `${fileName.replace(/\\/g, '/')}:${line + 1}:${character + 1}`;
   };
   const error = (code: string, node: Node, message: string, related?: string): void => {
     diagnostics.push({ code, location: position(node), message, related });
