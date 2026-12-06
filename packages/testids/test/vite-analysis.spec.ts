@@ -1,7 +1,7 @@
 /**
  * The analysis primitives the adapter composes.
  *
- * The prover's rules live in `vite-purity.spec.ts` and the post-transform net in
+ * The prover's rules live in `vite-prove.spec.ts` and the post-transform net in
  * `vite-dangling.spec.ts`; what is left here is the symbol canonicalization that
  * makes declaration matching follow aliases and re-exports, and the dev-time
  * transform, which has to reflect the file on disk rather than the plan built at

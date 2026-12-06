@@ -101,7 +101,7 @@ test('a solution-style tsconfig contributes the options of its references', asyn
 import { testIdProps } from '@playwright-elements/testids';
 export const Hero = () => <h1 {...testIdProps(ids.hero)}>Ready</h1>;
 `,
-    'src/ids.ts': "export const ids = { hero: 'app-hero' } as const;\n",
+    'src/ids.ts': "import { sid } from '@playwright-elements/testids';\nexport const ids = { hero: sid('app-hero') } as const;\n",
   });
   await expect(analyse(dir, ['src/App.tsx', 'src/ids.ts'])).resolves.toBeUndefined();
 });

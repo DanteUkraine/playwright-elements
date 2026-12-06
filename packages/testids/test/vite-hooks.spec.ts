@@ -67,10 +67,28 @@ test.describe('buildEnd: UNANALYZED_MODULE', () => {
     expect(message).toContain('Import the module normally');
   });
 
-  test('reports a query id by its file, not by the query string', () => {
+  test('reports a verbatim query id by its file AND its query, even when the plain file was analysed', async () => {
     const root = project({ 'src/widgets/Card.tsx': 'export {};\n' });
-    const message = runBuildEnd(root, [`${join(root, 'src/widgets/Card.tsx')}?raw`]);
-    expect(message).toContain('src/widgets/Card.tsx.');
+    // Analyse first: the plain module is then in the analysed set, and only the
+    // verbatim ?raw copy may be reported - the raw copy ships unstripped.
+    const plugin = testIdsPlugin({ strip: 'strict' });
+    plugin.configResolved({ root });
+    await plugin.buildStart();
+    const reported: string[] = [];
+    const context = {
+      getModuleIds: () => [join(root, 'src/widgets/Card.tsx'), `${join(root, 'src/widgets/Card.tsx')}?raw`],
+      error(message: string) {
+        reported.push(message);
+        throw new Error(message);
+      },
+    };
+    try {
+      plugin.buildEnd.call(context);
+    } catch {
+      // `error` throws, exactly like the bundler does.
+    }
+    expect(reported[0]).toContain('src/widgets/Card.tsx (imported with ?raw)');
+    expect(reported[0]).not.toContain('?raw`), src/widgets/Card.tsx.'); // the plain id is not listed
   });
 
   test('a dependency outside the Vite root is not this plugin business', () => {
