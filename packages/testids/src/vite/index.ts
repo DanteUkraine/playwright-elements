@@ -3,31 +3,52 @@
  *
  * `testIdsPlugin({ strip: 'strict' })` removes test-ID code from production
  * bundles at the AST level, BEFORE JSX lowering (`enforce: 'pre'`):
- * supported `testIdProps` JSX spreads, `testIdValue` bindings, `defineTestId`
- * / `defineTestIdScope` declarations, and the imports left unused by that.
- * Everything else (onClick, key, ref, ARIA, other spreads, their order) is
- * preserved.
+ * supported `testIdProps` JSX spreads, `testIdValue` attribute bindings,
+ * `defineTestId`/`defineTestIdScope` declarations, the bindings removed stamps
+ * alone read, and the imports left unused by that. Everything else (onClick,
+ * key, ref, ARIA, other spreads, their order) is preserved.
  *
- * Strict contract:
- * - A raw `data-testid` (or configured) attribute, a stamp with a mismatched
- *   attribute, a test ID used in business logic, or an expression with an
- *   unproven side effect FAILS the build with file:line:col diagnostics.
+ * The strict contract is deliberately narrow - only shapes that can be proven
+ * reliably are transformed; everything else fails the build with a
+ * `file:line:col` diagnostic instead of being guessed at:
+ *
+ * - A stamp is `{...testIdProps(id)}` / `{...testIdProps(id, attr)}` (attr must
+ *   equal the configured attribute) or `attr={testIdValue(id)}`. The helpers
+ *   are recognized BY SYMBOL through the package's imports: a local same-name
+ *   helper proves nothing. The ID must be a literal, a `defineTestId`
+ *   declaration, a member of the generated registry (recognized by symbol) or
+ *   of a proven hand-written registry, or a factory call whose origin is one of
+ *   those. A key inside a factory call must be a primitive literal or a local
+ *   binding/parameter of a primitive type - anything else (property reads,
+ *   calls, templates, conditionals, operators, writes) is `SIDE_EFFECT`: the
+ *   stamp is removed in production only, so an effect inside it would run in
+ *   the E2E lane alone. Compute the key into a `const` before the element
+ *   instead; that computation then runs in BOTH modes.
+ * - A raw `data-testid` (or configured) attribute in JSX, an attribute key
+ *   inside a statically readable JSX spread, a runtime-computed key, a
+ *   reassignable spread object, or a post-declaration write with an unknown
+ *   key into a spread object is `RAW_ATTRIBUTE`. An opaque spread the analysis
+ *   cannot read (`{...props}`, a helper result) is allowed through - property
+ *   forwarding is legitimate - and the emitted artifacts are scanned for the
+ *   attribute name instead (`RETAINED_ATTRIBUTE`).
+ * - A test ID used in business logic is `TESTID_IN_BUSINESS_CODE`.
  * - Flag priority matches the runtime emitter: PE_TESTIDS=on keeps the
  *   attributes even in a production build (E2E lane); PE_TESTIDS=off strips
  *   even in dev; otherwise stripping applies to `vite build` only.
- * - Source maps never return removed text: sourcesContent is sanitized in
- *   generateBundle.
+ * - Production artifacts carry no test attributes, no test ID values, and no
+ *   removed text through source maps: the HTML entries, `public/` HTML/SVG,
+ *   every emitted chunk (in-memory and on disk) are scanned, and maps are
+ *   sanitized. A module the analysis could not read (`?raw`/`?url`/... query
+ *   imports, injected imports) fails as `UNANALYZED_MODULE`.
  *
- * The whole project is analyzed once (checker-grade symbol resolution, so
- * aliases, namespace imports and re-export chains are recognized, and a
- * shadowed local helper is not). The plugin is typed structurally so this
- * package stays zero-dependency; it is assignable to Vite's `Plugin` type in
- * the consumer project.
+ * The whole project is analyzed once with the TS checker (aliases, namespace
+ * imports and re-export chains resolve; a shadowed local does not). The plugin
+ * is typed structurally so this package stays zero-dependency; it is assignable
+ * to Vite's `Plugin` type in the consumer project.
  *
  * @packageDocumentation
  */
 
-import { Buffer } from 'node:buffer';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import process from 'node:process';
@@ -36,10 +57,14 @@ import { GENERATOR_HEADER } from '../cli/model';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
+import { findHtmlAttribute, scanHtmlScripts } from './html';
+import { applyMapSanitizing, sanitizeInlineMaps, type MapLike } from './maps';
 import { pathKey } from './paths';
-import { testIdPathToValue } from '../builder';
-import { callArgIndexes, createMutationTracker, KEYED_MUTATOR_CALLS, makeCalleeResolver, makeCallArgsResolver, makePurityProver, MUTATOR_CALLS, readSymbol, returnedExpressions, type MutationFilter } from './purity';
+import { makeCarriesTestId, makeGeneratedRegistryRoot, makeHandwrittenRegistryChecker, makeStampProver, plainDataValue, staticKeyExpression, staticKeyName } from './prove';
 import { makeCanonical } from './symbols';
+import { testIdPathToValue } from '../builder';
+
+export { sanitizeInlineMaps } from './maps';
 
 /** Options for {@link testIdsPlugin}. */
 export interface TestIdsPluginOptions {
@@ -135,270 +160,6 @@ interface FileResult {
  * });
  * ```
  */
-interface MapLike {
-  sourcesContent?: (string | null)[];
-  names?: string[];
-  mappings?: string;
-}
-
-const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-
-/** Decodes one Base64-VLQ segment into its signed fields. */
-const decodeVlq = (segment: string): number[] => {
-  const values: number[] = [];
-  let index = 0;
-  while (index < segment.length) {
-    let result = 0;
-    let shift = 0;
-    let digit: number;
-    do {
-      digit = BASE64.indexOf(segment[index++] ?? '');
-      if (digit < 0) throw new Error('invalid VLQ digit');
-      result += (digit & 31) << shift;
-      shift += 5;
-    } while (digit & 32);
-    values.push(result & 1 ? -(result >>> 1) : result >>> 1);
-  }
-  return values;
-};
-
-/** Encodes signed fields back into one Base64-VLQ segment. */
-const encodeVlq = (values: readonly number[]): string => {
-  let out = '';
-  for (const value of values) {
-    let vlq = value < 0 ? (-value << 1) | 1 : value << 1;
-    do {
-      let digit = vlq & 31;
-      vlq >>>= 5;
-      if (vlq > 0) digit |= 32;
-      out += BASE64[digit];
-    } while (vlq > 0);
-  }
-  return out;
-};
-
-/**
- * Drops the name index from every segment of `mappings`. The fields before it are
- * deltas of source, line and column, and the name index only affects the next
- * name index - which no longer exists - so the rest of the map stays decodable.
- * Returns undefined when the mappings cannot be parsed.
- */
-const stripNameIndices = (mappings: string): string | undefined => {
-  try {
-    return mappings
-      .split(';')
-      .map((line) =>
-        line
-          .split(',')
-          .filter((segment) => segment.length > 0)
-          .map((segment) => {
-            const fields = decodeVlq(segment);
-            return encodeVlq(fields.length >= 5 ? fields.slice(0, 4) : fields);
-          })
-          .join(','),
-      )
-      .join(';');
-  } catch {
-    return undefined;
-  }
-};
-
-/** Nulls removed source text and identifier names. Returns true when it changed anything. */
-const applyMapSanitizing = (map: MapLike): boolean => {
-  let changed = false;
-  if (Array.isArray(map.sourcesContent) && map.sourcesContent.some((content) => content !== null)) {
-    map.sourcesContent = map.sourcesContent.map(() => null);
-    changed = true;
-  }
-  if (Array.isArray(map.names) && map.names.length > 0) {
-    // Segment indices point into this table: emptying `names` alone leaves a map
-    // that decoders reject (`names: []` next to 5-field segments). Rewrite the
-    // mappings first, and fall back to an empty map rather than an invalid one.
-    if (typeof map.mappings === 'string') {
-      map.mappings = stripNameIndices(map.mappings) ?? '';
-    }
-    map.names = [];
-    changed = true;
-  }
-  return changed;
-};
-
-/**
- * Rewrites every inline `sourceMappingURL` payload in `code`. An inline map
- * hides the removed source text in base64, where no artifact scan can see it,
- * and it is embedded in the script itself - so it has to be decoded, cleaned
- * and re-encoded.
- */
-export const sanitizeInlineMaps = (code: string): string =>
-  code.replace(
-    /sourceMappingURL=data:application\/json;(charset=utf-8;)?base64,([A-Za-z0-9+/=]+)/g,
-    (whole, charset: string | undefined, payload: string) => {
-      let map: MapLike;
-      try {
-        map = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as MapLike;
-      } catch {
-        return whole;
-      }
-      if (!applyMapSanitizing(map)) return whole;
-      const encoded = Buffer.from(JSON.stringify(map), 'utf8').toString('base64');
-      return `sourceMappingURL=data:application/json;${charset ?? ''}base64,${encoded}`;
-    },
-  );
-
-/**
- * Decodes the character references a browser decodes in an attribute name or
- * value: numeric (`&#46;`, `&#x2E;`) and the common named ones. A `src` written
- * as `/extra/side&#46;ts` loads `/extra/side.ts`, so the entry scan has to read
- * the decoded value, and an attribute name spelled `data-test&#105;d` is still
- * the policed attribute once decoded.
- */
-const HTML_NAMED_ENTITIES: Record<string, string> = {
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-  nbsp: '\u00a0',
-};
-
-const decodeHtmlEntities = (text: string): string =>
-  text.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, (whole, ref: string) => {
-    if (ref[0] === '#') {
-      const code = ref[1] === 'x' || ref[1] === 'X' ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
-    }
-    return HTML_NAMED_ENTITIES[ref.toLowerCase()] ?? whole;
-  });
-
-/**
- * The attribute written in HTML, with the offset of its name.
- *
- * HTML attribute names are ASCII case-insensitive, and a comment or element text
- * can spell the name without carrying an attribute. A substring search gets both
- * wrong: it misses `DATA-TESTID` in the entry (Chromium still reports
- * `data-testid`) and it refuses `<!-- For test IDs, data-testid is assigned by
- * JSX. -->`, a comment with no attribute in it. The scan walks tags, skips
- * comments, declarations and text, and compares names case-insensitively. It
- * follows the parser's namespaces too: inside `<svg>`/`<math>` no element is
- * raw text, and a raw-text element ends only at its own full end-tag name.
- */
-const findHtmlAttribute = (html: string, name: string): { index: number; spelling: string } | undefined => {
-  const wanted = name.toLowerCase();
-  /**
-   * Elements whose content the HTML parser reads as text: markup inside them is a
-   * sample, not a tree. `<textarea><div data-testid="x"></textarea>` renders a
-   * string, so refusing it refused valid HTML.
-   */
-  // `<noscript>` is NOT raw text here: with scripting disabled the browser
-  // parses its content as markup and the attributes become real DOM, so a
-  // strict build scans it.
-  const rawText = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
-  /** Roots of foreign content, and the SVG elements where HTML parsing resumes. */
-  const foreignRoots = new Set(['svg', 'math']);
-  const integrationPoints = new Set(['foreignobject', 'desc', 'title']);
-  const isSpace = (char: string): boolean => char === ' ' || char === '\t' || char === '\n' || char === '\r' || char === '\f';
-  /**
-   * Open elements that changed the parsing mode: `{ name, foreign }`. The top
-   * frame decides whether raw-text rules apply - an integration point inside
-   * SVG (`<svg><title>…`) parses its content with HTML rules again.
-   */
-  const modeStack: { name: string; foreign: boolean }[] = [];
-  const inForeign = (): boolean => modeStack.length > 0 && modeStack[modeStack.length - 1].foreign;
-  let cursor = 0;
-  while (cursor < html.length) {
-    const open = html.indexOf('<', cursor);
-    if (open === -1) return undefined;
-    if (html.startsWith('<!--', open)) {
-      const end = html.indexOf('-->', open + 4);
-      if (end === -1) return undefined;
-      cursor = end + 3;
-      continue;
-    }
-    if (html.startsWith('</', open)) {
-      // A closing tag ends the innermost open mode element with the same name.
-      let index = open + 2;
-      const nameStart = index;
-      while (index < html.length && !isSpace(html[index]) && html[index] !== '/' && html[index] !== '>') index++;
-      const closing = html.slice(nameStart, index).toLowerCase();
-      const end = html.indexOf('>', index);
-      if (end === -1) return undefined;
-      cursor = end + 1;
-      if (modeStack.length && modeStack[modeStack.length - 1].name === closing) modeStack.pop();
-      continue;
-    }
-    if (html.startsWith('<!', open) || html.startsWith('<?', open)) {
-      const end = html.indexOf('>', open);
-      if (end === -1) return undefined;
-      cursor = end + 1;
-      continue;
-    }
-    // The tag name, then attributes: a name is only a name in the name position,
-    // and a quoted value is skipped whole - `title="data-testid is reserved"`
-    // spells the attribute without writing one.
-    let index = open + 1;
-    const nameStart = index;
-    while (index < html.length && !isSpace(html[index]) && html[index] !== '/' && html[index] !== '>') index++;
-    const tagName = html.slice(nameStart, index).toLowerCase();
-    let selfClosing = false;
-    while (index < html.length) {
-      while (index < html.length && isSpace(html[index])) index++;
-      if (html[index] === '>') {
-        selfClosing = html[index - 1] === '/';
-        index++;
-        break;
-      }
-      if (html[index] === '/') {
-        index++;
-        continue;
-      }
-      const attributeStart = index;
-      while (index < html.length && !isSpace(html[index]) && html[index] !== '=' && html[index] !== '/' && html[index] !== '>') {
-        index++;
-      }
-      const spelling = html.slice(attributeStart, index);
-      // The browser decodes character references before comparing names.
-      if (spelling && decodeHtmlEntities(spelling).toLowerCase() === wanted) return { index: attributeStart, spelling };
-      while (index < html.length && isSpace(html[index])) index++;
-      if (html[index] !== '=') continue;
-      index++;
-      while (index < html.length && isSpace(html[index])) index++;
-      const quote = html[index];
-      if (quote === '"' || quote === "'") {
-        index++;
-        while (index < html.length && html[index] !== quote) index++;
-        index++;
-      } else {
-        while (index < html.length && !isSpace(html[index]) && html[index] !== '>') index++;
-      }
-    }
-    cursor = index;
-    // The mode this tag appeared in decides its own rules: an SVG `<title>` is
-    // not the HTML raw-text element, but its content parses with HTML rules.
-    const wasForeign = inForeign();
-    if (!selfClosing) {
-      if (!wasForeign && foreignRoots.has(tagName)) modeStack.push({ name: tagName, foreign: true });
-      else if (wasForeign && integrationPoints.has(tagName)) modeStack.push({ name: tagName, foreign: false });
-    }
-    if (rawText.has(tagName) && !wasForeign) {
-      // `<plaintext>` never closes: the rest of the document is text, exactly
-      // like the browser's parser treats it.
-      if (tagName === 'plaintext') return undefined;
-      // The text ends at the matching end tag only: `</textarea` must be followed
-      // by whitespace, `/` or `>` - `</textarea-example>` is a different element
-      // and leaves the text mode open, exactly like the browser's parser. The
-      // search runs on the ORIGINAL text with a case-insensitive pattern:
-      // lowercasing the whole document shifts offsets (U+0130 İ lowercases to
-      // two code units) and misaligned every position after it.
-      const closeRe = new RegExp(`</${tagName}(?=$|[\\s/>])`, 'gi');
-      closeRe.lastIndex = cursor;
-      const close = closeRe.exec(html);
-      if (!close) return undefined;
-      cursor = close.index;
-    }
-  }
-  return undefined;
-};
-
 export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePlugin => {
   const attribute = options.attribute ?? 'data-testid';
   if (!ATTRIBUTE_RE.test(attribute)) {
@@ -412,12 +173,6 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   let resolvedConfig: ViteConfigLike | undefined;
   let analyzedFiles = new Set<string>();
   let analyzedText = new Map<string, string>();
-  /**
-   * The bundle object our `generateBundle` saw. Every plugin's `generateBundle`
-   * hook — ours and a later `order: 'post'` one — receives the SAME mutable
-   * object, so `closeBundle` (which always runs, also with `build.write:
-   * false`) re-scans the final in-memory state and a late edit cannot slip past.
-   */
   /**
    * Every bundle object a `generateBundle` hook handed over, one PER rollup
    * output: with several `rollupOptions.output` entries the hook runs once per
@@ -518,146 +273,6 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     return [];
   };
 
-  /**
-   * The `src` of every module script in an HTML file: `<script type="module"
-   * src=...>` with the tag and attribute names in any case and the value quoted
-   * or not (`<SCRIPT SRC=/src/main.tsx>` is legal HTML). External URLs are
-   * skipped; absolute paths resolve against the Vite root.
-   *
-   * The scan reads HTML as HTML: a comment is not markup (a commented-out
-   * `<script>` never loads), and the tag's attributes are parsed as name/value
-   * pairs, so text inside a quoted value — `data-note='src="/src/unused.tsx"'`
-   * — is a value, not a `src` attribute, and `data-src` names a file no page
-   * bundles.
-   */
-  /**
-   * Elements whose content the HTML parser reads as TEXT: markup inside them is
-   * a sample, not a tree. `<textarea><script type="module" src="…"></script></textarea>`
-   * renders a string — the script never loads, so its file is not an entry.
-   * `<noscript>` is deliberately NOT here: with scripting disabled the browser
-   * parses its content as markup (the attribute scan agrees).
-   */
-  const HTML_RAW_TEXT = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
-
-  /** The `>` that closes the tag starting at `open`, honoring quoted values (`title="a>b"`). */
-  const tagEnd = (text: string, open: number): number => {
-    let quote = '';
-    for (let index = open + 1; index < text.length; index++) {
-      const char = text[index];
-      if (quote) {
-        if (char === quote) quote = '';
-        continue;
-      }
-      if (char === '"' || char === "'") {
-        quote = char;
-        continue;
-      }
-      if (char === '>') return index;
-    }
-    return text.length;
-  };
-
-  /** The lowercased tag name of the tag starting at `open`. */
-  const tagNameAt = (text: string, open: number): string => {
-    let index = open + 1;
-    const start = index;
-    while (index < text.length && !/[\s/>]/.test(text[index])) index++;
-    return text.slice(start, index).toLowerCase();
-  };
-
-  /** The attributes of the tag spanning [open, end]: name -> value (first wins), names lowercased. */
-  const tagAttrs = (text: string, open: number, end: number): Map<string, string> => {
-    const attrs = new Map<string, string>();
-    const inner = text.slice(open + 1, end).replace(/^[a-zA-Z][^\s/>]*/, '');
-    for (const match of inner.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
-      const name = decodeHtmlEntities(match[1]).toLowerCase();
-      if (!attrs.has(name)) attrs.set(name, decodeHtmlEntities(match[2] ?? match[3] ?? match[4] ?? ''));
-    }
-    return attrs;
-  };
-
-  /**
-   * The span of a raw-text element's content: `bodyEnd` is where the matching
-   * `</name` (terminated by space, `/` or `>`) starts, `next` is just past that
-   * close tag. `<plaintext>` never closes.
-   */
-  const rawTextSpan = (text: string, name: string, from: number): { bodyEnd: number; next: number } => {
-    if (name === 'plaintext') return { bodyEnd: text.length, next: text.length };
-    const re = new RegExp(`</${name}(?=[\\s/>]|$)`, 'gi');
-    re.lastIndex = from;
-    const match = re.exec(text);
-    if (!match) return { bodyEnd: text.length, next: text.length };
-    const end = tagEnd(text, match.index);
-    return { bodyEnd: match.index, next: end >= text.length ? text.length : end + 1 };
-  };
-
-  interface HtmlScripts {
-    /** The `src` of every module script in real markup. */
-    readonly srcs: string[];
-    /**
-     * The bodies of inline module scripts (`<script type="module">…</script>`):
-     * Vite bundles them as modules, so their imports join the graph. `start` is
-     * the body's offset in the HTML text, for diagnostics with coordinates.
-     */
-    readonly inlineModules: readonly { body: string; start: number }[];
-  }
-
-  /**
-   * The module scripts of an HTML file, read as HTML: a comment is not markup
-   * (a commented-out `<script>` never loads), the content of the raw-text
-   * elements is text (a `<script>` inside `<textarea>` is a sample, not a tag),
-   * and the tag's attributes are parsed as name/value pairs, so text inside a
-   * quoted value — `data-note='src="/src/unused.tsx"'` — is a value, not a
-   * `src`. Tag and attribute names are any case and the value may be unquoted
-   * (`<SCRIPT SRC=/src/main.tsx>` is legal HTML); external URLs are skipped.
-   */
-  const scanHtmlScripts = (text: string): HtmlScripts => {
-    const srcs: string[] = [];
-    const inlineModules: { body: string; start: number }[] = [];
-    let cursor = 0;
-    while (cursor < text.length) {
-      const open = text.indexOf('<', cursor);
-      if (open === -1) break;
-      if (text.startsWith('<!--', open)) {
-        const end = text.indexOf('-->', open + 4);
-        cursor = end === -1 ? text.length : end + 3;
-        continue;
-      }
-      if (text.startsWith('</', open) || text.startsWith('<!', open) || text.startsWith('<?', open)) {
-        cursor = tagEnd(text, open) + 1;
-        continue;
-      }
-      if (!/[a-zA-Z]/.test(text[open + 1] ?? '')) {
-        cursor = open + 1;
-        continue;
-      }
-      const name = tagNameAt(text, open);
-      const end = tagEnd(text, open);
-      const selfClosing = text[end - 1] === '/';
-      if (name === 'script' && !selfClosing) {
-        const attrs = tagAttrs(text, open, end);
-        const typeValue = (attrs.get('type') ?? '').toLowerCase();
-        // Only module scripts are bundled; a classic `text/javascript` script
-        // is not part of the module graph.
-        const isModule = !typeValue || typeValue === 'module';
-        const span = rawTextSpan(text, 'script', end + 1);
-        if (isModule) {
-          const src = attrs.get('src') ?? '';
-          if (src && !/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(src)) srcs.push(src);
-          else if (!src) inlineModules.push({ body: text.slice(end + 1, span.bodyEnd), start: end + 1 });
-        }
-        cursor = span.next;
-        continue;
-      }
-      if (HTML_RAW_TEXT.has(name) && !selfClosing) {
-        cursor = rawTextSpan(text, name, end + 1).next;
-        continue;
-      }
-      cursor = end + 1;
-    }
-    return { srcs, inlineModules };
-  };
-
   interface CollectedEntries {
     readonly entries: string[];
     /** Every HTML input read, so its inline module scripts' imports can join the walk. */
@@ -734,8 +349,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   /**
    * Syntactic import closure from the entries.
    *
-   * This is the fix for the graph boundary: whatever Vite will build is what
-   * gets analysed - including a module that tsconfig `include` never mentions -
+   * This is the graph boundary: whatever Vite will build is what gets
+   * analysed - including a module that tsconfig `include` never mentions -
    * and a file Vite never loads (a co-located test) is not analysed at all.
    * Resolution uses the project's own compiler options, so path aliases work.
    */
@@ -995,354 +610,22 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       }
     };
 
-    /**
-     * True when an identifier ultimately resolves (alias hops + local const
-     * chains, depth-capped) to a declaration inside a generated registry module
-     * (recognized by the generator ownership header) — e.g. `ids` imported from
-     * `registry.generated.ts`, or `const w = ids.weather`.
-     */
-    const rootIsGeneratedRegistry = (id: import('typescript').Identifier, depth = 0): boolean => {
-      if (depth > 8) return false;
-      let symbol = checker.getSymbolAtLocation(id);
-      const seen = new Set<unknown>();
-      for (let hop = 0; hop < 8 && symbol && !seen.has(symbol); hop++) {
-        seen.add(symbol);
-        for (const decl of symbol.declarations ?? []) {
-          const file = decl.getSourceFile();
-          if (ts.isVariableDeclaration(decl) && file.text.startsWith(GENERATOR_HEADER)) return true;
-          if (ts.isVariableDeclaration(decl) && decl.initializer) {
-            const init = unwrapped(ts, decl.initializer);
-            if (ts.isIdentifier(init)) return rootIsGeneratedRegistry(init, depth + 1);
-            if (ts.isPropertyAccessExpression(init) && !init.questionDotToken) {
-              let root: import('typescript').Expression = init;
-              while (ts.isPropertyAccessExpression(root) && !root.questionDotToken) root = root.expression;
-              if (ts.isIdentifier(root)) return rootIsGeneratedRegistry(root as import('typescript').Identifier, depth + 1);
-            }
-            if (ts.isCallExpression(init)) {
-              let callee: import('typescript').Expression = unwrapped(ts, init.expression);
-              while (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) callee = callee.expression;
-              if (ts.isIdentifier(callee)) return rootIsGeneratedRegistry(callee as import('typescript').Identifier, depth + 1);
-            }
-          }
-        }
-        if (symbol.flags & ts.SymbolFlags.Alias) {
-          try {
-            symbol = checker.getAliasedSymbol(symbol);
-          } catch {
-            return false;
-          }
-        } else break;
-      }
-      return false;
-    };
-    /** Same check for an arbitrary expression: `ids.weather.hero('w1')`, `keys.a.b(...)`. */
-    const isGeneratedRegistryRoot = (expression: import('typescript').Expression): boolean => {
-      const node = unwrapped(ts, expression);
-      if (ts.isIdentifier(node)) return rootIsGeneratedRegistry(node);
-      if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) return isGeneratedRegistryRoot(node.expression);
-      if (ts.isCallExpression(node) && !node.questionDotToken) return isGeneratedRegistryRoot(node.expression);
-      return false;
-    };
-    const proveStampArgument = makePurityProver({
+    const proveCtx = {
       ts,
       checker,
-      unwrapped: (expression) => unwrapped(ts, expression),
+      generatorHeader: GENERATOR_HEADER,
+      unwrapped: (expression: import('typescript').Expression) => unwrapped(ts, expression),
       resolveHelper,
       canonical,
-      isGeneratedRegistryRoot,
-      // Declared below: the thunk keeps the reference lazy instead of hitting TDZ.
-      isRegistryChain: (expression) => chainRootsAtHandwrittenRegistry(expression),
-      propValues: (identifier, memberName) => propValues(identifier, memberName),
-    });
-
-    /**
-     * What the program passes for a prop.
-     *
-     * `retryId(row.id)` in a child reads whatever the parent passed as `row`, so a
-     * getter on an object built in the parent reaches the child's stamp through
-     * props: the effect ran in the E2E lane and vanished from production. The
-     * analysis knows the call sites - a component is rendered by JSX somewhere in
-     * the graph - so the attribute named like the parameter (or a spread that may
-     * carry it) is the value the read really sees.
-     */
-    const propCache = new Map<import('typescript').Symbol, Map<string, import('typescript').Expression[]>>();
-    /** Components whose props are being resolved right now, so a cycle terminates. */
-    const propInFlight = new Map<import('typescript').Symbol, Set<string>>();
-
-    /**
-     * The symbol a component is declared under.
-     *
-     * A JSX tag resolves to a function declaration or to the variable that holds
-     * the component, so `const View = (…) => …` and `function View(…) {…}` share
-     * their call sites. Reading only the function's own name saw neither form of
-     * the arrow, so a getter passed to such a child was never followed.
-     */
-    const componentSymbol = (
-      parameter: import('typescript').ParameterDeclaration,
-    ): import('typescript').Symbol | undefined => {
-      const owner = parameter.parent;
-      const name = (owner as { name?: import('typescript').Node }).name;
-      if (name && ts.isIdentifier(name)) return canonical(checker.getSymbolAtLocation(name));
-      const holder = owner.parent;
-      if (
-        (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner)) &&
-        ts.isVariableDeclaration(holder) &&
-        ts.isIdentifier(holder.name)
-      ) {
-        return canonical(checker.getSymbolAtLocation(holder.name));
-      }
-      return undefined;
+      isGeneratedRegistryRoot: undefined as unknown as (expression: import('typescript').Expression) => boolean,
+      chainRootsAtHandwrittenRegistry: undefined as unknown as (expression: import('typescript').Expression) => boolean,
     };
-
-    const propValues = (
-      identifier: import('typescript').Identifier,
-      memberName: string | undefined,
-    ): import('typescript').Expression[] => {
-      const symbol = readSymbol(ts, checker, canonical, identifier);
-      const declaration = symbol?.valueDeclaration;
-      if (!declaration) return [];
-      let parameter: import('typescript').ParameterDeclaration | undefined;
-      let propName: string | undefined;
-      if (ts.isParameter(declaration)) {
-        parameter = declaration;
-        // A plain `props` parameter reads `props.row`: the member names the prop.
-        propName = ts.isIdentifier(declaration.name) ? memberName ?? declaration.name.text : undefined;
-      } else if (ts.isBindingElement(declaration)) {
-        // `function Child({ row })` names the prop at the binding; `{...rest}`
-        // carries every other prop, so the member being read names it.
-        const local = ts.isIdentifier(declaration.name) ? declaration.name.text : undefined;
-        const named = declaration.propertyName;
-        propName = declaration.dotDotDotToken
-          ? memberName
-          : named && (ts.isIdentifier(named) || ts.isStringLiteralLike(named))
-            ? named.text
-            : local;
-        const owner = declaration.parent.parent;
-        if (ts.isParameter(owner)) parameter = owner;
-      }
-      if (!parameter || !propName) return [];
-      const ownerSymbol = componentSymbol(parameter);
-      if (!ownerSymbol) return [];
-      // Every property read in the project asks this question, so the call-site
-      // scan is answered once per component and prop name.
-      let byProp = propCache.get(ownerSymbol);
-      if (!byProp) propCache.set(ownerSymbol, (byProp = new Map()));
-      const cached = byProp.get(propName);
-      if (cached) return cached;
-      const inFlight = propInFlight.get(ownerSymbol) ?? new Set<string>();
-      propInFlight.set(ownerSymbol, inFlight);
-      if (inFlight.has(propName)) return [];
-      inFlight.add(propName);
-      const values: import('typescript').Expression[] = [];
-
-      /**
-       * A spread on the call site.
-       *
-       * `<View {...{ row }} />` passes the value of `row`, not the props object it
-       * sits in, and `<View {...props} />` passes whatever the intermediate
-       * component received under that name: both are followed by name instead of
-       * being read as one opaque object. A literal that may hide the name behind
-       * another spread or a computed key stays opaque, which keeps the read a
-       * plain data read.
-       */
-      const pushSpread = (expression: import('typescript').Expression, depth = 0): void => {
-        if (depth > 4) {
-          values.push(expression);
-          return;
-        }
-        const value = unwrapped(ts, expression);
-        if (ts.isIdentifier(value)) {
-          const target = canonical(checker.getSymbolAtLocation(value))?.valueDeclaration;
-          if (target && (ts.isParameter(target) || ts.isBindingElement(target))) {
-            // Another component forwards its props: ask it for the same name.
-            const forwarded = propValues(value, propName);
-            values.push(...(forwarded.length ? forwarded : [value]));
-            return;
-          }
-          values.push(value);
-          return;
-        }
-        if (ts.isObjectLiteralExpression(value)) {
-          let opaque = false;
-          for (const property of value.properties) {
-            if (ts.isSpreadAssignment(property)) {
-              opaque = true;
-              continue;
-            }
-            if (ts.isShorthandPropertyAssignment(property)) {
-              if (property.name.text === propName) {
-                values.push(property.name);
-                return;
-              }
-              continue;
-            }
-            if (!ts.isPropertyAssignment(property)) {
-              opaque = true;
-              continue;
-            }
-            const key =
-              ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name) ? property.name.text : undefined;
-            if (key === undefined) {
-              opaque = true;
-              continue;
-            }
-            if (key === propName) {
-              values.push(property.initializer);
-              return;
-            }
-          }
-          if (opaque) values.push(value);
-          return;
-        }
-        values.push(value);
-      };
-
-      try {
-        for (const [, source] of sources) {
-          const visit = (node: import('typescript').Node): void => {
-            if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-              const tag = node.tagName;
-              if (ts.isIdentifier(tag) && canonical(checker.getSymbolAtLocation(tag)) === ownerSymbol) {
-                for (const attribute of node.attributes.properties) {
-                  if (ts.isJsxSpreadAttribute(attribute)) {
-                    pushSpread(attribute.expression);
-                    continue;
-                  }
-                  if (!ts.isJsxAttribute(attribute) || attribute.name.getText(source) !== propName) continue;
-                  const initializer = attribute.initializer;
-                  if (initializer && ts.isJsxExpression(initializer) && initializer.expression) {
-                    values.push(initializer.expression);
-                  }
-                }
-              }
-            }
-            ts.forEachChild(node, visit);
-          };
-          visit(source);
-        }
-      } finally {
-        inFlight.delete(propName);
-      }
-      byProp.set(propName, values);
-      return values;
-    };
-
-    /**
-     * A registry leaf: plain data, or a pure value builder whose own arguments
-     * are registry leaves. `isPlainData` inside the purity prover stops at calls
-     * on purpose - a stamp argument that calls things must be hoisted - so the
-     * registry shape needs its own, narrower test.
-     */
-    const isRegistryLeaf = (expression: import('typescript').Expression, depth = 0): boolean => {
-      if (depth > 8) return false;
-      const node = unwrapped(ts, expression);
-      if (
-        ts.isStringLiteralLike(node) ||
-        ts.isNumericLiteral(node) ||
-        ts.isNoSubstitutionTemplateLiteral(node) ||
-        node.kind === ts.SyntaxKind.TrueKeyword ||
-        node.kind === ts.SyntaxKind.FalseKeyword ||
-        node.kind === ts.SyntaxKind.NullKeyword
-      ) {
-        return true;
-      }
-      if (ts.isTemplateExpression(node)) return node.templateSpans.every((span) => isRegistryLeaf(span.expression, depth + 1));
-      if (ts.isCallExpression(node)) {
-        if (node.questionDotToken) return false;
-        const helper = resolveHelper(node.expression);
-        if (helper !== 'sid' && helper !== 'factory' && helper !== 'bareFactory' && helper !== 'unsafeId' && helper !== 'ns') {
-          return false;
-        }
-        return node.arguments.every((argument) => !ts.isSpreadElement(argument) && isRegistryLeaf(argument, depth + 1));
-      }
-      if (ts.isObjectLiteralExpression(node)) {
-        return node.properties.every(
-          (property) => ts.isPropertyAssignment(property) && isRegistryLeaf(property.initializer, depth + 1),
-        );
-      }
-      if (ts.isArrayLiteralExpression(node)) {
-        return node.elements.every((element) => !ts.isSpreadElement(element) && isRegistryLeaf(element, depth + 1));
-      }
-      return false;
-    };
-
-    /**
-     * A hand-written registry module: `export const ids = { a: sid('...'), b:
-     * factory('...') }`. Its leaves are plain data or pure builders, so the
-     * binding carries test ID values and nothing else. A component-local const is
-     * not a registry, and one leaf that calls user code disqualifies the object.
-     */
-    /** The CLI's own convention: a `*.testids.ts` module is a registry by opt-in. */
-    const isTestIdsModule = (file: string): boolean => /\.testids\.[cm]?[jt]sx?$/.test(file.split('\\').join('/'));
-
-    /**
-     * True when the object/array carries at least one leaf built by a package
-     * builder. Shape alone is not evidence: any module-level config object of
-     * plain strings (`WHITELIST_DOMAINS`, `feedUrls`, `defaults`) has exactly the
-     * registry shape, and treating it as one turned ordinary application data
-     * into TESTID_IN_BUSINESS_CODE.
-     */
-    const hasBuilderLeaf = (expression: import('typescript').Expression, depth = 0): boolean => {
-      if (depth > 8) return false;
-      const node = unwrapped(ts, expression);
-      if (ts.isCallExpression(node) && !node.questionDotToken) {
-        const helper = resolveHelper(node.expression);
-        return (
-          helper === 'sid' ||
-          helper === 'factory' ||
-          helper === 'bareFactory' ||
-          helper === 'unsafeId' ||
-          helper === 'ns' ||
-          helper === 'defineTestId' ||
-          helper === 'defineTestIdScope'
-        );
-      }
-      if (ts.isObjectLiteralExpression(node)) {
-        return node.properties.some(
-          (property) => ts.isPropertyAssignment(property) && hasBuilderLeaf(property.initializer, depth + 1),
-        );
-      }
-      if (ts.isArrayLiteralExpression(node)) {
-        return node.elements.some((element) => !ts.isSpreadElement(element) && hasBuilderLeaf(element, depth + 1));
-      }
-      return false;
-    };
-
-    const handwrittenRegistrySymbols = new Map<import('typescript').Symbol, boolean>();
-    const isHandwrittenRegistry = (symbol: import('typescript').Symbol | undefined): boolean => {
-      if (!symbol) return false;
-      const memo = handwrittenRegistrySymbols.get(symbol);
-      if (memo !== undefined) return memo;
-      handwrittenRegistrySymbols.set(symbol, false); // recursion guard
-      const declaration = symbol.valueDeclaration;
-      let verdict = false;
-      if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
-        const initializer = unwrapped(ts, declaration.initializer);
-        // Positive evidence only: a builder leaf, or the `*.testids.ts` opt-in.
-        // An app config object of plain strings is data, not a registry.
-        verdict =
-          ts.isSourceFile(declaration.parent.parent.parent) &&
-          (ts.isObjectLiteralExpression(initializer) || ts.isArrayLiteralExpression(initializer)) &&
-          isRegistryLeaf(initializer) &&
-          (hasBuilderLeaf(initializer) || isTestIdsModule(declaration.getSourceFile().fileName));
-      }
-      handwrittenRegistrySymbols.set(symbol, verdict);
-      return verdict;
-    };
-
-    /** `ids.hero.title`, `ids.row('k1')` — a chain whose root is a hand-written registry. */
-    const chainRootsAtHandwrittenRegistry = (expression: import('typescript').Expression, depth = 0): boolean => {
-      if (depth > 8) return false;
-      const node = unwrapped(ts, expression);
-      if (ts.isIdentifier(node)) return isHandwrittenRegistry(canonical(checker.getSymbolAtLocation(node)));
-      if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
-        return chainRootsAtHandwrittenRegistry(node.expression, depth + 1);
-      }
-      if (ts.isCallExpression(node) && !node.questionDotToken) {
-        return chainRootsAtHandwrittenRegistry(node.expression, depth + 1);
-      }
-      return false;
-    };
+    const isGeneratedRegistryRoot = makeGeneratedRegistryRoot(proveCtx, GENERATOR_HEADER);
+    const chainRootsAtHandwrittenRegistry = makeHandwrittenRegistryChecker(proveCtx);
+    proveCtx.isGeneratedRegistryRoot = isGeneratedRegistryRoot;
+    proveCtx.chainRootsAtHandwrittenRegistry = chainRootsAtHandwrittenRegistry;
+    const { proveId } = makeStampProver(proveCtx);
+    const carriesTestIdExpr = makeCarriesTestId(proveCtx);
 
     const locOf = (file: string, pos: number): string => {
       const source = sources.get(file);
@@ -1482,8 +765,6 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return 'runtime';
     };
 
-    const effectFreeModules = new Map<string, boolean>();
-
     /** True when the resolved package manifest declares `"sideEffects": false`. */
     const packageDeclaresNoSideEffects = (resolvedFile: string): boolean => {
       let dir = dirname(resolvedFile);
@@ -1504,991 +785,96 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     };
 
     /**
-     * True when importing the module provably only reads: our own generated
-     * registry, or a package that declares `"sideEffects": false`. A local module
-     * is never assumed inert, so a removed import keeps `import '...'` instead of
-     * silently dropping a module whose evaluation the application depends on.
+     * True when the module a specifier resolves to can be dropped entirely when
+     * its last import goes. The rule is narrow and whitelist-based: a generated
+     * registry (ownership header), a package declaring `"sideEffects": false`,
+     * or a local module whose every top-level statement is an import/export of
+     * another removable module or a `const` of plain data / package-builder
+     * calls - with at least one builder leaf as positive evidence the module is
+     * a test module (a config object of plain data is application data). Any
+     * other statement (an expression, control flow, a class, a static block)
+     * keeps the module alive: the import then degrades to `import './x';` so
+     * the module's evaluation still runs.
      */
-    /**
-     * True when evaluating the module can only declare.
-     *
-     * Whitelist, not blacklist: only declarations, type-only statements and
-     * imports/re-exports whose own target is inert may appear. Anything that can
-     * run code at module evaluation - an expression statement, a top-level `if`,
-     * `for`, `try`, a static block - keeps the import alive, because a
-     * re-exporting barrel (`export { stamp } from './tick'`) evaluates its
-     * target, and dropping the barrel on the way out silently skipped the
-     * initialisation the application depends on.
-     */
-    const hasNoTopLevelEffect = (file: string, text: string, source: import('typescript').SourceFile | undefined, visiting = new Set<string>()): boolean => {
+    const removableCache = new Map<string, boolean>();
+    const isRemovableModule = (specifier: string, containingFile: string, visiting = new Set<string>()): boolean => {
+      if (SPECIAL_QUERY_RE.test(specifier)) return false; // ships verbatim; keep the import
+      const resolved = ts.resolveModuleName(specifier, containingFile, compilerOptions, ts.sys).resolvedModule?.resolvedFileName;
+      if (!resolved) return false;
+      const file = pathKey(resolved);
+      // A dependency (node_modules, or realpathed outside the Vite root through a
+      // workspace link) is removable only when its own manifest says so.
+      const relToRoot = relative(root, file);
+      if (file.includes('node_modules') || relToRoot.startsWith('..') || isAbsolute(relToRoot)) {
+        return packageDeclaresNoSideEffects(resolved);
+      }
+      const cached = removableCache.get(file);
+      if (cached !== undefined) return cached;
       if (visiting.has(file)) return false;
       visiting.add(file);
+      let result = false;
       try {
-        // When the module is part of the program, the checker resolves reads
-        // (locals, imports, re-exports, namespace members) to real declarations.
-        const parsed = source ?? ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-        const canResolve = source !== undefined;
-        /**
-         * Reads of built-in globals never run user code: their members are data
-         * or built-in functions, not accessors installed by the program.
-         */
-        const SAFE_GLOBAL_READS = new Set([
-          'Math', 'JSON', 'Object', 'Array', 'String', 'Number', 'Boolean', 'BigInt', 'Symbol', 'Date',
-          'RegExp', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'Promise', 'Map', 'Set', 'WeakMap',
-          'WeakSet', 'Reflect', 'Intl', 'console', 'process', 'undefined',
-        ]);
-        const propertyNameText = (name: import('typescript').PropertyName | undefined): string | undefined =>
-          name && !ts.isComputedPropertyName(name) &&
-          (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name))
-            ? name.text
-            : undefined;
-        /**
-         * The key a computed member name evaluates to when it is statically
-         * knowable: `[name]` with `const name = 'boot'` names `boot`. A computed
-         * name that cannot be resolved could be any key - including the one
-         * being read - and counts as that key.
-         */
-        const computedMemberKey = (expression: import('typescript').Expression): string | undefined => {
-          const value = unwrapped(ts, expression);
-          if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value) || ts.isNumericLiteral(value)) {
-            return value.text;
-          }
-          if (ts.isIdentifier(value) && canResolve) {
-            const declaration = canonical(checker.getSymbolAtLocation(value))?.valueDeclaration;
-            if (
-              declaration &&
-              ts.isVariableDeclaration(declaration) &&
-              declaration.initializer &&
-              (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
-            ) {
-              return computedMemberKey(declaration.initializer);
-            }
-          }
-          return undefined;
-        };
-        /** The name a member/property declares, computed names included when resolvable. */
-        const declaredName = (name: import('typescript').PropertyName | undefined): string | undefined => {
-          const direct = propertyNameText(name);
-          if (direct !== undefined) return direct;
-          if (name && ts.isComputedPropertyName(name)) return computedMemberKey(name.expression);
-          return undefined;
-        };
-        const isPrimitiveLiteral = (node: import('typescript').Expression): boolean =>
-          ts.isStringLiteralLike(node) || ts.isNumericLiteral(node) ||
-          node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword ||
-          node.kind === ts.SyntaxKind.NullKeyword;
-        /** True when reading `propName` off an object literal can run user code. */
-        const literalMemberRunsCode = (
-          literal: import('typescript').ObjectLiteralExpression,
-          propName: string,
-        ): boolean => {
-          for (const property of literal.properties) {
-            const name = declaredName(property.name);
-            // A computed key that cannot be resolved could be `propName` and
-            // could hold an accessor under it.
-            if (name === undefined) return true;
-            if (name !== propName) continue;
-            if (ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property)) return true;
-            // A spread can carry an accessor under any name.
-            if (ts.isSpreadAssignment(property)) return true;
-            if (property.name && ts.isComputedPropertyName(property.name)) return true;
-            return false;
-          }
-          return false;
-        };
-        /** True when reading `propName` off the value a declaration holds can run code. */
-        const declarationReadRunsCode = (declaration: import('typescript').Node, propName: string): boolean => {
-          if (ts.isClassDeclaration(declaration)) {
-            // A base class can hold the accessor on the class's own prototype chain.
-            if ((declaration.heritageClauses ?? []).length > 0) return true;
-            // Every member named `propName` counts, not only the first one: an
-            // instance field (`readonly boot = 0`) declared before
-            // `static get boot()` does not shadow the static accessor when the
-            // read is `Init.boot` - the class object holds the static one.
-            for (const member of declaration.members) {
-              const nameNode = (member as { name?: import('typescript').PropertyName }).name;
-              // A semicolon member declares nothing.
-              if (!nameNode) continue;
-              const name = declaredName(nameNode);
-              // A computed name that cannot be resolved could be `propName`
-              // (`static get [name]()` with `const name = 'boot'` reads as
-              // `Init.boot` and runs the accessor at module evaluation).
-              if (name === undefined) return true;
-              if (name !== propName) {
-                continue;
-              }
-              const isStatic =
-                ts.canHaveModifiers(member) &&
-                (ts.getModifiers(member) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword);
-              // An instance member read off the class itself is undefined and runs nothing.
-              if (!isStatic) continue;
-              if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) return true;
-              const initializer = (member as { initializer?: import('typescript').Expression }).initializer;
-              if (initializer && runsCode(initializer)) return true;
-            }
-            return false;
-          }
-          // A namespace object holds data and function properties; reading one runs
-          // nothing, and an enum member is a plain value.
-          if (ts.isModuleDeclaration(declaration) || ts.isEnumDeclaration(declaration)) return false;
-          if (ts.isVariableDeclaration(declaration) || ts.isPropertyAssignment(declaration)) {
-            const initializer = declaration.initializer ? unwrapped(ts, declaration.initializer) : undefined;
-            if (!initializer) return true;
-            if (ts.isObjectLiteralExpression(initializer)) return literalMemberRunsCode(initializer, propName);
-            // A primitive holds no accessor of its own.
-            if (isPrimitiveLiteral(initializer)) return false;
-            // Unknown shape (a call, an import, a class instance): it may be a
-            // Proxy or carry an accessor.
-            return true;
-          }
-          return true;
-        };
-        /** True when reading `propName` off `base` can run user code. */
-        const memberReadRunsCode = (base: import('typescript').Expression, propName: string): boolean => {
-          const node = unwrapped(ts, base);
-          if (ts.isObjectLiteralExpression(node)) return literalMemberRunsCode(node, propName);
-          // An array literal indexed by a static key reads a plain element.
-          if (ts.isArrayLiteralExpression(node)) return false;
-          if (!canResolve) return true;
-          if (ts.isIdentifier(node)) {
-            if (SAFE_GLOBAL_READS.has(node.text)) return false;
-            const symbol = canonical(checker.getSymbolAtLocation(node));
-            const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
-            return declaration ? declarationReadRunsCode(declaration, propName) : true;
-          }
-          // A member chain (`Mod.config.env`) or any other shape the checker
-          // cannot pin to one declaration stays conservative.
-          return true;
-        };
-        /** The statically known key of an element access: a literal. */
-        const staticReadKey = (expression: import('typescript').Expression | undefined): string | undefined => {
-          if (!expression) return undefined;
-          const value = unwrapped(ts, expression);
-          if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value) || ts.isNumericLiteral(value)) {
-            return value.text;
-          }
-          return undefined;
-        };
-        /**
-         * True when this property/element read can run user code: the read
-         * executes an accessor (`const boot = Init.boot` runs a static getter
-         * at module evaluation) or a Proxy trap, and the module was counted as
-         * declaration-only, so the import vanished together with the effect.
-         */
-        function readRunsCode(
-          node: import('typescript').PropertyAccessExpression | import('typescript').ElementAccessExpression,
-        ): boolean {
-          if (ts.isElementAccessExpression(node) && node.argumentExpression && runsCode(node.argumentExpression)) {
-            return true;
-          }
-          const propName = ts.isPropertyAccessExpression(node) ? node.name.text : staticReadKey(node.argumentExpression);
-          if (propName === undefined) return true;
-          return memberReadRunsCode(node.expression, propName);
-        }
-        const runsCode = (node: import('typescript').Node): boolean => {
-          // A property read can run an accessor; a call or a write is checked below.
-          if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return readRunsCode(node);
-          if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isAwaitExpression(node)) return true;
-          if (ts.isTaggedTemplateExpression(node) || ts.isYieldExpression(node)) return true;
-          // `static { state.value++ }` mutates at class definition; `delete x.y`
-          // does the same. Both were read as inert and the import vanished.
-          if (ts.isPostfixUnaryExpression(node) || ts.isDeleteExpression(node)) return true;
-          if (
-            ts.isPrefixUnaryExpression(node) &&
-            (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
-          ) {
-            return true;
-          }
-          if (
-            ts.isBinaryExpression(node) &&
-            node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-            node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-          ) {
-            return true;
-          }
-          let found = false;
-          ts.forEachChild(node, (child) => {
-            if (!found && runsCode(child)) found = true;
-          });
-          return found;
-        };
-        const modifiersOf = (node: import('typescript').Node): readonly import('typescript').ModifierLike[] =>
-          ts.canHaveModifiers(node) ? (ts.getModifiers(node) ?? []) : [];
-        const isAmbient = (node: import('typescript').Node): boolean =>
-          modifiersOf(node).some((modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword);
-        // A decorator is not a modifier in the modern API: `@seal class X` runs
-        // `seal` when the class is defined.
-        const isDecorated = (node: import('typescript').Node): boolean =>
-          ts.canHaveDecorators(node) && (ts.getDecorators(node)?.length ?? 0) > 0;
-        /**
-         * A class is definition-time code: the heritage expression is evaluated,
-         * a computed member name is computed for instance members too, static
-         * fields and blocks run, and a decorator runs when the class is defined.
-         * Only instance field values wait for construction.
-         */
-        const classIsInert = (node: import('typescript').ClassDeclaration): boolean => {
-          if (isDecorated(node)) return false;
-          for (const clause of node.heritageClauses ?? []) {
-            for (const type of clause.types) {
-              if (runsCode(type.expression)) return false;
-            }
-          }
-          return node.members.every((member) => {
-            if (ts.isSemicolonClassElement(member)) return true;
-            if (isDecorated(member)) return false;
-            // `class Init { [(document.title = 'x', 'key')]() {} }` initialises the
-            // page when the class is defined, not when an instance is built.
-            const name = (member as { name?: import('typescript').PropertyName }).name;
-            if (name && ts.isComputedPropertyName(name) && runsCode(name.expression)) return false;
-            if (ts.isClassStaticBlockDeclaration(member)) return !runsCode(member);
-            const isStatic = modifiersOf(member).some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword);
-            if (!isStatic) return true;
-            const initializer = (member as { initializer?: import('typescript').Expression }).initializer;
-            return !initializer || !runsCode(initializer);
-          });
-        };
-        /**
-         * A binding pattern is evaluated with the declaration: `const { title =
-         * (document.title = 'x') } = config` sets the title when the module loads,
-         * and `const { [key()]: v } = obj` runs `key` to read the property. The
-         * declaration's initialiser says nothing about either.
-         */
-        const patternRunsCode = (name: import('typescript').BindingName): boolean => {
-          if (ts.isIdentifier(name)) return false;
-          let found = false;
-          const walk = (node: import('typescript').Node): void => {
-            if (found) return;
-            if (ts.isBindingElement(node)) {
-              const property = node.propertyName;
-              if (property && ts.isComputedPropertyName(property) && runsCode(property.expression)) {
-                found = true;
-                return;
-              }
-              if (node.initializer && runsCode(node.initializer)) {
-                found = true;
-                return;
-              }
-            }
-            ts.forEachChild(node, walk);
-          };
-          walk(name);
-          return found;
-        };
-
-        /**
-         * The statements that run when the module (or a namespace body) evaluates.
-         * A namespace is an IIFE: its exported consts are assigned when it runs,
-         * so a `namespace Init { export const marker = document.title = 'x' }`
-         * initialises the page on import and is not a declaration only.
-         */
-        const statementsAreInert = (statements: readonly import('typescript').Node[]): boolean => {
-          for (const statement of statements) {
+        const text = readFileSync(file, 'utf8');
+        if (text.startsWith(GENERATOR_HEADER)) {
+          result = true;
+        } else {
+          const source = sources.get(file) ?? program.getSourceFile(file) ?? ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, /x$/.test(file) ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+          let hasBuilderLeaf = false;
+          let sawValueStatement = false;
+          let inert = true;
+          for (const statement of source.statements) {
             if (ts.isImportDeclaration(statement)) {
-              const clause = statement.importClause;
-              if (!clause) return false;
-              if (clause.isTypeOnly) continue;
-              const specifier = statement.moduleSpecifier;
-              if (!ts.isStringLiteralLike(specifier)) return false;
-              if (!isEffectFreeModule(specifier.text, file, visiting)) return false;
+              if (statement.importClause?.isTypeOnly) continue;
+              const spec = statement.moduleSpecifier;
+              if (!ts.isStringLiteralLike(spec) || !isRemovableModule(spec.text, file, visiting)) {
+                inert = false;
+                break;
+              }
               continue;
-            }
-            if (ts.isImportEqualsDeclaration(statement)) {
-              if (statement.isTypeOnly) continue;
-              return false;
             }
             if (ts.isExportDeclaration(statement)) {
-              if (statement.isTypeOnly) continue;
-              const specifier = statement.moduleSpecifier;
-              if (!specifier) continue;
-              if (!ts.isStringLiteralLike(specifier)) return false;
-              if (!isEffectFreeModule(specifier.text, file, visiting)) return false;
-              continue;
-            }
-            if (ts.isExportAssignment(statement)) {
-              if (runsCode(statement.expression)) return false;
+              if (statement.moduleSpecifier) {
+                const spec = statement.moduleSpecifier;
+                if (!ts.isStringLiteralLike(spec) || !isRemovableModule(spec.text, file, visiting)) {
+                  inert = false;
+                  break;
+                }
+              }
               continue;
             }
             if (ts.isVariableStatement(statement)) {
-              for (const declaration of statement.declarationList.declarations) {
-                if (declaration.initializer && runsCode(declaration.initializer)) return false;
-                if (patternRunsCode(declaration.name)) return false;
-              }
-              continue;
-            }
-            if (ts.isFunctionDeclaration(statement) || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) {
-              continue;
-            }
-            if (ts.isModuleDeclaration(statement)) {
-              if (isAmbient(statement)) continue;
-              if (!statement.body || !ts.isModuleBlock(statement.body)) return false;
-              if (!statementsAreInert(statement.body.statements)) return false;
-              continue;
-            }
-            // An enum object is built at evaluation: `enum E { A = init() }` runs
-            // `init` on import.
-            if (ts.isEnumDeclaration(statement)) {
-              for (const member of statement.members) {
-                if (member.initializer && runsCode(member.initializer)) return false;
-              }
-              continue;
-            }
-            if (ts.isClassDeclaration(statement)) {
-              if (!classIsInert(statement)) return false;
-              continue;
-            }
-            if (ts.isEmptyStatement(statement)) continue;
-            // An expression statement, a top-level `if`/`for`/`while`/`try`/`switch`,
-            // a labelled block: any of them can run code, and `if (cond) { document
-            // .title = 'x' }` is exactly the initialisation a consumer writes.
-            return false;
-          }
-          return true;
-        };
-        return statementsAreInert(parsed.statements);
-      } finally {
-        visiting.delete(file);
-      }
-    };
-
-    const isEffectFreeModule = (
-      moduleName: string,
-      fromFile: string,
-      visiting: Set<string> = new Set(),
-    ): boolean => {
-      const key = `${dirname(fromFile)}|${moduleName}`;
-      const cached = effectFreeModules.get(key);
-      if (cached !== undefined) return cached;
-      let verdict = false;
-      const resolved = ts.resolveModuleName(moduleName, fromFile, compilerOptions, ts.sys).resolvedModule?.resolvedFileName;
-      if (resolved) {
-        const source = program.getSourceFile(resolved);
-        const text = source ? source.text : existsSync(resolved) ? readFileSync(resolved, 'utf8') : '';
-        const inside = !relative(root, pathKey(resolved)).startsWith('..');
-        if (text.startsWith(GENERATOR_HEADER)) verdict = true;
-        else if (inside) verdict = hasNoTopLevelEffect(resolved, text, source ?? undefined, visiting);
-        else verdict = packageDeclaresNoSideEffects(resolved);
-      }
-      effectFreeModules.set(key, verdict);
-      return verdict;
-    };
-
-    /**
-     * The key of a member, when the code fixes it.
-     *
-     * Only a `const` decides: `let key = 'data-safe'` says what the value was, not
-     * what it is when the element renders, and a later assignment can make it the
-     * policed attribute. An unresolved key is treated as genuinely unknown.
-     */
-    const staticKeyName = (name: import('typescript').PropertyName): string | undefined => {
-      if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
-        return name.text;
-      }
-      // A numeric key fixes its name too: `{ 0: x }` and `{ [0]: x }` both name "0".
-      if (ts.isNumericLiteral(name)) return name.text;
-      if (!ts.isComputedPropertyName(name)) return undefined;
-      const value = unwrapped(ts, name.expression);
-      if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value)) return value.text;
-      if (ts.isNumericLiteral(value)) return value.text;
-      if (ts.isIdentifier(value)) {
-        const declaration = canonical(checker.getSymbolAtLocation(value))?.valueDeclaration;
-        if (
-          declaration &&
-          ts.isVariableDeclaration(declaration) &&
-          declaration.initializer &&
-          (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
-        ) {
-          const initializer = unwrapped(ts, declaration.initializer);
-          if (ts.isStringLiteralLike(initializer) || ts.isNoSubstitutionTemplateLiteral(initializer)) {
-            return initializer.text;
-          }
-        }
-      }
-      return undefined;
-    };
-
-    /**
-     * The statically known key of an element access: a literal, or a const bound
-     * to a literal. Anything else is computed at runtime.
-     */
-    const staticAccessKey = (expression: import('typescript').Expression | undefined): string | undefined => {
-      if (!expression) return undefined;
-      const value = unwrapped(ts, expression);
-      if (ts.isStringLiteralLike(value) || ts.isNoSubstitutionTemplateLiteral(value) || ts.isNumericLiteral(value)) {
-        return value.text;
-      }
-      if (ts.isIdentifier(value)) {
-        const declaration = canonical(checker.getSymbolAtLocation(value))?.valueDeclaration;
-        if (
-          declaration &&
-          ts.isVariableDeclaration(declaration) &&
-          declaration.initializer &&
-          (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
-        ) {
-          return staticAccessKey(declaration.initializer);
-        }
-      }
-      return undefined;
-    };
-
-    /**
-     * The policed name, compared the way the DOM compares it.
-     *
-     * `setAttribute` and the HTML parser both fold ASCII case, so `DATA-TESTID` in
-     * JSX and `'DATA-TESTID'` in a spread key ship the very attribute this build
-     * removes. Comparing the spelling let both through.
-     */
-    const isPolicedName = (name: string | undefined): boolean =>
-      name !== undefined && name.toLowerCase() === attribute.toLowerCase();
-
-    /**
-     * The literals held by the member `wanted` of the given base literals:
-     * `{...box.attrs}` reads the literal assigned to `attrs` inside `box`.
-     */
-    function memberLiterals(
-      literals: readonly import('typescript').ObjectLiteralExpression[],
-      wanted: string,
-      depth: number,
-    ): import('typescript').ObjectLiteralExpression[] {
-      const out: import('typescript').ObjectLiteralExpression[] = [];
-      for (const literal of literals) {
-        for (const property of literal.properties) {
-          if (ts.isPropertyAssignment(property) && staticKeyName(property.name) === wanted) {
-            out.push(...spreadLiterals(property.initializer, depth + 1));
-          }
-        }
-      }
-      return out;
-    }
-
-    /**
-     * The object literals a spread value can hold.
-     *
-     * `{...attrs}` names a local object, `{...attrs()}` returns one, and a nested
-     * spread carries another: all of them are literals in everything but name, so
-     * their members are read where they are written. A value the build cannot
-     * follow (a parameter, an import, a call into another module) yields nothing
-     * here and stays a data read - the artifact scan is what covers it.
-     */
-    const spreadLiterals = (
-      expression: import('typescript').Expression,
-      depth = 0,
-    ): import('typescript').ObjectLiteralExpression[] => {
-      if (depth > 6) return [];
-      const node = unwrapped(ts, expression);
-      if (ts.isObjectLiteralExpression(node)) return [node];
-      if (ts.isConditionalExpression(node)) {
-        return [...spreadLiterals(node.whenTrue, depth + 1), ...spreadLiterals(node.whenFalse, depth + 1)];
-      }
-      // `{...(ready && attrs)}`, `{...(attrs ?? {})}`, `{...(first, attrs)}`: every
-      // branch can be the object the element receives.
-      if (ts.isBinaryExpression(node)) {
-        const kind = node.operatorToken.kind;
-        if (kind === ts.SyntaxKind.CommaToken) return spreadLiterals(node.right, depth + 1);
-        if (
-          kind === ts.SyntaxKind.AmpersandAmpersandToken ||
-          kind === ts.SyntaxKind.BarBarToken ||
-          kind === ts.SyntaxKind.QuestionQuestionToken
-        ) {
-          return [...spreadLiterals(node.left, depth + 1), ...spreadLiterals(node.right, depth + 1)];
-        }
-      }
-      if (ts.isIdentifier(node)) {
-        const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
-        // Only a const: a `let` may be reassigned before the element renders.
-        if (
-          declaration &&
-          ts.isVariableDeclaration(declaration) &&
-          declaration.initializer &&
-          (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
-        ) {
-          return spreadLiterals(declaration.initializer, depth + 1);
-        }
-        return [];
-      }
-      // `{...box.attrs}` and `{...box['attrs']}`: the spread value is a member of
-      // a local object, so the literal lives one level down and its members are
-      // read there too.
-      if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
-        return memberLiterals(spreadLiterals(node.expression, depth + 1), node.name.text, depth);
-      }
-      if (ts.isElementAccessExpression(node)) {
-        const key = staticAccessKey(node.argumentExpression);
-        const base = spreadLiterals(node.expression, depth + 1);
-        if (key === undefined) {
-          // The key is computed at runtime, so any member of the base can be read:
-          // the union of all of them is what the element may receive.
-          const out: import('typescript').ObjectLiteralExpression[] = [];
-          for (const literal of base) {
-            for (const property of literal.properties) {
-              if (ts.isPropertyAssignment(property)) out.push(...spreadLiterals(property.initializer, depth + 1));
-            }
-          }
-          return out;
-        }
-        return memberLiterals(base, key, depth);
-      }
-      if (ts.isCallExpression(node)) {
-        const declaration = canonical(checker.getSymbolAtLocation(node.expression))?.valueDeclaration;
-        const body = declaration && ts.isFunctionDeclaration(declaration)
-          ? declaration
-          : declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
-            ? unwrapped(ts, declaration.initializer)
-            : undefined;
-        if (body && ts.isFunctionLike(body)) {
-          return returnedExpressions(ts, body).flatMap((returned) => spreadLiterals(returned, depth + 1));
-        }
-      }
-      return [];
-    };
-
-    /**
-     * What a spread value says about the policed attribute.
-     *
-     * Every kind of member is read, because `loaders` writes attributes the same
-     * way whatever built them: an object literal, a nested spread, a `const`
-     * object, a helper that returns one. A key the build cannot read is reported
-     * as unknown - `{ get [key]() {} }` ships the attribute exactly like
-     * `{ 'data-testid': … }` does, and nothing else notices a computed accessor.
-     * A value the build cannot follow (a parameter, an import) yields nothing
-     * here and stays data forwarding.
-     */
-    interface SpreadScan {
-      readonly raw: import('typescript').Node[];
-      readonly unknown?: import('typescript').Node;
-    }
-
-    const scanSpread = (expression: import('typescript').Expression, depth = 0): SpreadScan => {
-      const raw: import('typescript').Node[] = [];
-      let unknown: import('typescript').Node | undefined;
-      if (depth > 6) return { raw, unknown };
-      for (const literal of spreadLiterals(expression, depth)) {
-        for (const property of literal.properties) {
-          if (ts.isSpreadAssignment(property)) {
-            const nested = scanSpread(property.expression, depth + 1);
-            raw.push(...nested.raw);
-            if (!unknown) unknown = nested.unknown;
-            continue;
-          }
-          if (ts.isShorthandPropertyAssignment(property)) {
-            // `{ 'data-testid': value }` and `{ value }` name the same key space.
-            if (isPolicedName(property.name.text)) raw.push(property);
-            continue;
-          }
-          const holder = property as unknown as { name?: import('typescript').PropertyName };
-          const name = holder.name ? staticKeyName(holder.name) : undefined;
-          if (name === undefined) {
-            if (!unknown && holder.name) unknown = holder.name;
-            continue;
-          }
-          if (isPolicedName(name)) raw.push(property);
-        }
-      }
-      return { raw, unknown };
-    };
-
-    /**
-     * A spread value the program itself can change.
-     *
-     * A `let` or `var` binding is written somewhere by definition, so the literal
-     * it was initialised with is not what the element renders and no static rule
-     * can exclude the attribute. A parameter or an import is data forwarding - the
-     * value comes from outside this program - and stays a data read.
-     */
-    const reassignableSpread = (
-      expression: import('typescript').Expression,
-      depth = 0,
-    ): import('typescript').Node | undefined => {
-      if (depth > 6) return undefined;
-      const node = unwrapped(ts, expression);
-      if (ts.isConditionalExpression(node)) {
-        return (
-          reassignableSpread(node.whenTrue, depth + 1) ?? reassignableSpread(node.whenFalse, depth + 1)
-        );
-      }
-      if (ts.isBinaryExpression(node)) {
-        const kind = node.operatorToken.kind;
-        if (kind === ts.SyntaxKind.CommaToken) return reassignableSpread(node.right, depth + 1);
-        if (
-          kind === ts.SyntaxKind.AmpersandAmpersandToken ||
-          kind === ts.SyntaxKind.BarBarToken ||
-          kind === ts.SyntaxKind.QuestionQuestionToken
-        ) {
-          return reassignableSpread(node.left, depth + 1) ?? reassignableSpread(node.right, depth + 1);
-        }
-      }
-      if (!ts.isIdentifier(node)) return undefined;
-      const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
-      if (!declaration || !ts.isVariableDeclaration(declaration)) return undefined;
-      if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0) return undefined;
-      return node;
-    };
-
-    /**
-     * A write into an object a spread reads after the object was declared.
-     *
-     * `const attrs = { 'aria-label': 'x' }; attrs[key] = v; <h1 {...attrs} />` looks
-     * like a plain const spread, but the write can add the policed attribute with
-     * a name composed at runtime, and the literal scanned at the declaration
-     * cannot see it. The write is reported wherever it sits in the file, through
-     * the root binding or an alias of it (`const alias = attrs`).
-     */
-    const mutationTracker = createMutationTracker({
-      ts,
-      checker,
-      canonical,
-      unwrapped: (expression) => unwrapped(ts, expression),
-    });
-    const calleeResolver = makeCalleeResolver({
-      ts,
-      checker,
-      canonical,
-      unwrapped: (expression) => unwrapped(ts, expression),
-    });
-    const { argumentAt, argCount } = makeCallArgsResolver({
-      ts,
-      checker,
-      canonical,
-      unwrapped: (expression) => unwrapped(ts, expression),
-    });
-    /**
-     * The member chain of an expression from its root: `box.attrs` -> ['attrs'],
-     * `box.attrs[key]` -> ['attrs', undefined] (the runtime key). Used to tell a
-     * write that replaces the spread object outright (`box.attrs = …` where the
-     * spread is `{...box.attrs}`) from a write into one of its named members
-     * (`attrs.title = 'updated'`).
-     */
-    const memberChain = (expression: import('typescript').Expression, depth = 0): (string | undefined)[] => {
-      if (depth > 8) return [];
-      const node = unwrapped(ts, expression);
-      if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
-        return [...memberChain(node.expression, depth + 1), node.name.text];
-      }
-      if (ts.isElementAccessExpression(node)) {
-        return [...memberChain(node.expression, depth + 1), staticAccessKey(node.argumentExpression)];
-      }
-      return [];
-    };
-
-    /** True when `a` is a prefix of `b` (element-wise, `a.length <= b.length`). */
-    const chainIsPrefix = (a: readonly (string | undefined)[], b: readonly (string | undefined)[]): boolean =>
-      a.length <= b.length && a.every((value, index) => value === b[index]);
-
-    /**
-     * The `set` bodies a property descriptor installs, in both spellings:
-     * `set: function (v) { … }` (a property assignment) and the shorthand method
-     * `set(v) { … }` (a method declaration named `set`).
-     */
-    const descriptorSetterBodies = (descriptor: import('typescript').Node): import('typescript').Node[] => {
-      const bodies: import('typescript').Node[] = [];
-      if (!ts.isObjectLiteralExpression(descriptor)) return bodies;
-      for (const property of descriptor.properties) {
-        if (!property.name || staticKeyName(property.name) !== 'set') continue;
-        if (ts.isPropertyAssignment(property)) bodies.push(unwrapped(ts, property.initializer));
-        else if (ts.isMethodDeclaration(property)) bodies.push(property);
-      }
-      return bodies;
-    };
-
-    /**
-     * Setter bodies installed by a keyed mutator (`Object.defineProperty(o, key,
-     * { set(v) { … } })`), indexed per file, root symbol and key — so a write to
-     * a statically named key can be checked for the setter it runs.
-     */
-    const definePropertySetters = new Map<import('typescript').SourceFile, Map<import('typescript').Symbol, Map<string, import('typescript').Node[]>>>();
-    const collectDefinePropertySetters = (file: import('typescript').SourceFile): Map<import('typescript').Symbol, Map<string, import('typescript').Node[]>> => {
-      const cached = definePropertySetters.get(file);
-      if (cached) return cached;
-      const byRoot = new Map<import('typescript').Symbol, Map<string, import('typescript').Node[]>>();
-      definePropertySetters.set(file, byRoot);
-      const walk = (node: import('typescript').Node): void => {
-        if (
-          ts.isCallExpression(node) &&
-          KEYED_MUTATOR_CALLS.has(node.expression.getText()) &&
-          node.arguments.length >= 3 &&
-          node.arguments[2]
-        ) {
-          const key = staticAccessKey(node.arguments[1]);
-          const root = rootIdentifier(node.arguments[0]);
-          const rootSymbol = root ? canonical(checker.getSymbolAtLocation(root)) : undefined;
-          const descriptor = unwrapped(ts, node.arguments[2]);
-          if (key !== undefined && rootSymbol) {
-            const setters = descriptorSetterBodies(descriptor);
-            if (setters.length) {
-              let byKey = byRoot.get(rootSymbol);
-              if (!byKey) byRoot.set(rootSymbol, (byKey = new Map()));
-              const list = byKey.get(key) ?? [];
-              list.push(...setters);
-              byKey.set(key, list);
-            }
-          }
-        }
-        ts.forEachChild(node, walk);
-      };
-      walk(file);
-      return byRoot;
-    };
-
-    /** The root identifier of a member chain. */
-    const rootIdentifier = (expression: import('typescript').Expression): import('typescript').Identifier | undefined => {
-      let current = unwrapped(ts, expression);
-      while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
-        current = unwrapped(ts, current.expression);
-      }
-      return ts.isIdentifier(current) ? current : undefined;
-    };
-
-    /**
-     * The filter for the helpers a setter body calls with `this`: inside the
-     * helper, a plain write to a statically named, non-policed key cannot add
-     * the attribute; a mutator call or a computed/policed write can — exactly
-     * what the direct walk below checks in the setter's own body.
-     */
-    const setterHelperFilter: MutationFilter = {
-      keyIsSafe: (key, write) => !ts.isCallExpression(write) && key !== undefined && !isPolicedName(key),
-    };
-
-    /**
-     * Whether a setter body can add the policed attribute: any member write
-     * whose key is the attribute or cannot be read statically (`this[key] = v`),
-     * any mutator call (`Object.defineProperty(this, 'data-testid', …)`), or a
-     * call to a local helper that receives `this` and does either inside its own
-     * body (`writeMarker(this)` runs `Object.defineProperty(target, key, …)`).
-     */
-    const setterBodyAddsAttribute = (body: import('typescript').Node): boolean => {
-      let found = false;
-      // Aliases of `this` inside the body: `const self = this; writeMarker(self)`.
-      const thisAliases = new Set<import('typescript').Symbol>();
-      let aliasesChanged = true;
-      while (aliasesChanged) {
-        aliasesChanged = false;
-        const collectAliases = (node: import('typescript').Node): void => {
-          if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-            const init = unwrapped(ts, node.initializer);
-            let initIsThis = init.kind === ts.SyntaxKind.ThisKeyword;
-            if (!initIsThis && ts.isIdentifier(init)) {
-              const initSymbol = canonical(checker.getSymbolAtLocation(init));
-              initIsThis = initSymbol !== undefined && thisAliases.has(initSymbol);
-            }
-            if (initIsThis) {
-              const symbol = canonical(checker.getSymbolAtLocation(node.name));
-              if (symbol && !thisAliases.has(symbol)) {
-                thisAliases.add(symbol);
-                aliasesChanged = true;
-              }
-            }
-          }
-          ts.forEachChild(node, collectAliases);
-        };
-        collectAliases(body);
-      }
-      const isThisArg = (expression: import('typescript').Expression): boolean => {
-        const node = unwrapped(ts, expression);
-        if (node.kind === ts.SyntaxKind.ThisKeyword) return true;
-        if (ts.isIdentifier(node)) {
-          const symbol = canonical(checker.getSymbolAtLocation(node));
-          return symbol !== undefined && thisAliases.has(symbol);
-        }
-        return false;
-      };
-      const walk = (node: import('typescript').Node): void => {
-        if (found) return;
-        if (
-          ts.isBinaryExpression(node) &&
-          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
-          (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
-        ) {
-          const key = ts.isPropertyAccessExpression(node.left)
-            ? node.left.name.text
-            : staticAccessKey(node.left.argumentExpression);
-          if (key === undefined || isPolicedName(key)) {
-            found = true;
-            return;
-          }
-        }
-        if (ts.isCallExpression(node) && node.arguments.length && MUTATOR_CALLS.has(node.expression.getText())) {
-          found = true;
-          return;
-        }
-        if (ts.isCallExpression(node)) {
-          // A helper the setter passes `this` to runs on the object:
-          // `writeMarker(this)` can add the attribute inside the helper's body —
-          // local or IMPORTED or a NAMESPACE member (`helpers.writeMarker(this)`),
-          // the callee resolves to its own module. A spread argument (`f(...args)`)
-          // maps onto the tuple's elements.
-          const callee = calleeResolver(node.expression);
-          const entry = callee ? mutationTracker.mutatingEntryOf(callee, setterHelperFilter) : undefined;
-          if (entry) {
-            for (const index of entry.indexes) {
-              const candidates = callArgIndexes(entry, index, argCount(node));
-              for (const argIndex of candidates) {
-                const resolved = argumentAt(node, argIndex);
-                const args = resolved === 'any' ? node.arguments : resolved;
-                if (args.some((arg) => isThisArg(arg))) {
-                  found = true;
-                  return;
+              sawValueStatement = true;
+              for (const decl of statement.declarationList.declarations) {
+                if (!decl.initializer) {
+                  inert = false;
+                  break;
                 }
-              }
-            }
-          }
-        }
-        ts.forEachChild(node, walk);
-      };
-      walk(body);
-      return found;
-    };
-
-    /**
-     * The actual effect of writing `key` through `write`: a setter for that key
-     * runs — declared on the object, or installed by a keyed mutator elsewhere
-     * on the same root — and its body may write the policed attribute even
-     * though `key` itself is an ordinary name. Every spelling of the write runs
-     * the setter: `attrs.title = v`, `attrs['title'] = v` and
-     * `Reflect.set(attrs, 'title', v)` are the same operation.
-     * `attrs.title = 'updated'` is safe only when no such setter can add
-     * `data-testid`.
-     */
-    const writeRunsAttributeSetter = (write: import('typescript').Node, key: string): boolean => {
-      const bodies: import('typescript').Node[] = [];
-      const addBody = (fn: import('typescript').Node): void => {
-        const body = (fn as unknown as { body?: import('typescript').Node }).body;
-        if (ts.isFunctionLike(fn) && body) bodies.push(body);
-      };
-      // The setters that can run for a write of `writeKey` on `rootExpr`.
-      const collectRootSetters = (rootExpr: import('typescript').Expression, writeKey: string): void => {
-        // …declared on the object's type, wherever the accessor sits (the
-        // property symbol of `attrs.title` and of `attrs['title']` alike)…
-        const property = checker.getPropertyOfType(checker.getTypeAtLocation(rootExpr), writeKey);
-        for (const declaration of property?.declarations ?? []) {
-          if (ts.isSetAccessorDeclaration(declaration)) addBody(declaration);
-        }
-        const root = rootIdentifier(rootExpr);
-        const rootSymbol = root ? canonical(checker.getSymbolAtLocation(root)) : undefined;
-        if (rootSymbol) {
-          // …installed by a keyed mutator on the same root elsewhere in the file…
-          const byRoot = collectDefinePropertySetters(rootExpr.getSourceFile());
-          for (const fn of byRoot.get(rootSymbol)?.get(writeKey) ?? []) addBody(fn);
-          // …or declared in the root's object literal when an annotation hides
-          // the accessor from the property symbol (`Record<string, string>`).
-          const declared = rootSymbol.valueDeclaration;
-          const initializer = declared && ts.isVariableDeclaration(declared) && declared.initializer ? unwrapped(ts, declared.initializer) : undefined;
-          if (initializer && ts.isObjectLiteralExpression(initializer)) {
-            for (const member of initializer.properties) {
-              if (ts.isSetAccessorDeclaration(member) && staticKeyName(member.name) === writeKey) addBody(member);
-            }
-          }
-        }
-      };
-      if (ts.isCallExpression(write)) {
-        if (write.expression.getText() === 'Reflect.set' && write.arguments.length >= 3) {
-          // `Reflect.set(o, key, v)` runs the setter for `key` on `o`; its third
-          // argument is the value, not a descriptor.
-          collectRootSetters(write.arguments[0], staticAccessKey(write.arguments[1]) ?? key);
-        } else if (write.arguments.length >= 3) {
-          // A keyed mutator installing a descriptor: its own `set` may add the attribute.
-          for (const setter of descriptorSetterBodies(unwrapped(ts, write.arguments[2]))) addBody(setter);
-        }
-      } else if (ts.isPropertyAccessExpression(write) || ts.isElementAccessExpression(write)) {
-        // A member write: the tracker hands over the assignment's left side.
-        if (ts.isPropertyAccessExpression(write)) {
-          const property = checker.getSymbolAtLocation(write.name);
-          for (const declaration of property?.declarations ?? []) {
-            if (ts.isSetAccessorDeclaration(declaration)) addBody(declaration);
-          }
-        }
-        collectRootSetters(write.expression, key);
-      }
-      return bodies.some((body) => setterBodyAddsAttribute(body));
-    };
-
-
-    const writtenSpread = (expression: import('typescript').Expression): import('typescript').Node | undefined => {
-      // The member chains of the spread value per root: `{...box.attrs}` records
-      // box -> [['attrs']]; a conditional spread records every branch's chain.
-      const chainsBySymbol = new Map<import('typescript').Symbol, (string | undefined)[][]>();
-      const collectChains = (expr: import('typescript').Expression, depth: number): void => {
-        if (depth > 6) return;
-        const node = unwrapped(ts, expr);
-        if (ts.isIdentifier(node)) {
-          const symbol = canonical(checker.getSymbolAtLocation(node));
-          if (symbol) {
-            const list = chainsBySymbol.get(symbol) ?? [];
-            list.push([]);
-            chainsBySymbol.set(symbol, list);
-          }
-          return;
-        }
-        if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-          let root: import('typescript').Expression = node;
-          while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
-            root = unwrapped(ts, root.expression);
-          }
-          if (ts.isIdentifier(root)) {
-            const symbol = canonical(checker.getSymbolAtLocation(root));
-            if (symbol) {
-              const list = chainsBySymbol.get(symbol) ?? [];
-              list.push(memberChain(node));
-              chainsBySymbol.set(symbol, list);
-            }
-          }
-          return;
-        }
-        if (ts.isConditionalExpression(node)) {
-          collectChains(node.whenTrue, depth + 1);
-          collectChains(node.whenFalse, depth + 1);
-          return;
-        }
-        if (ts.isBinaryExpression(node)) {
-          const kind = node.operatorToken.kind;
-          if (kind === ts.SyntaxKind.CommaToken) return collectChains(node.right, depth + 1);
-          if (
-            kind === ts.SyntaxKind.AmpersandAmpersandToken ||
-            kind === ts.SyntaxKind.BarBarToken ||
-            kind === ts.SyntaxKind.QuestionQuestionToken
-          ) {
-            collectChains(node.left, depth + 1);
-            collectChains(node.right, depth + 1);
-          }
-        }
-      };
-      collectChains(expression, 0);
-      for (const [symbol, chains] of chainsBySymbol) {
-        const declaration = symbol.valueDeclaration;
-        if (declaration && ts.isVariableDeclaration(declaration)) {
-          // Only a write that can add the policed attribute (or replace the
-          // spread object) matters: a statically named key that is not the
-          // attribute (`attrs.title = 'updated'`) cannot, so the spread stays
-          // provable.
-          const found = mutationTracker.mutationOf(symbol, declaration, {
-            // `chain` is the write's member chain relative to the matched
-            // spread object (a keyed mutator's key is its last element).
-            keyIsSafe: (key, write, chain) => {
-              // The name is not the effect: a setter for `title` can write the
-              // policed attribute itself, so check what the write actually runs.
-              if (key !== undefined && !isPolicedName(key) && writeRunsAttributeSetter(write, key)) return false;
-              let related = false;
-              for (const spreadChain of chains) {
-                // The write replaces the spread value or a container of it.
-                if (chainIsPrefix(chain, spreadChain)) return false;
-                // The write goes into the spread object: only its first
-                // diverging member decides.
-                if (spreadChain.length < chain.length && chainIsPrefix(spreadChain, chain)) {
-                  related = true;
-                  const diverging = chain[spreadChain.length];
-                  if (diverging === undefined || isPolicedName(diverging)) return false;
+                const value = plainDataValue(proveCtx, decl.initializer, 0);
+                if (!value.plain) {
+                  inert = false;
+                  break;
                 }
+                hasBuilderLeaf = hasBuilderLeaf || value.builderLeaf;
               }
-              if (related) return true;
-              return key !== undefined && !isPolicedName(key);
-            },
-          });
-          if (found) return found;
+              if (!inert) break;
+              continue;
+            }
+            inert = false;
+            break;
+          }
+          // Positive evidence protects application data: a module of plain
+          // `const` data is not a test module. A pure import/export barrel has
+          // no value statements and is removable when its targets are.
+          result = inert && (hasBuilderLeaf || !sawValueStatement);
         }
+      } catch {
+        result = false;
       }
-      return undefined;
+      visiting.delete(file);
+      removableCache.set(file, result);
+      return result;
     };
 
-    /** `export const x` - a declaration with the export modifier. */
     const isExportedDeclaration = (declaration: import('typescript').VariableDeclaration): boolean => {
       const statement = declaration.parent.parent;
       if (!ts.isVariableStatement(statement) || !ts.canHaveModifiers(statement)) return false;
@@ -2537,6 +923,149 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       return entryPublicSymbols.has(symbol) || entryPublicSymbols.has(canonical(symbol) ?? symbol);
     };
 
+    /** Attribute names compare the way the DOM compares them (ASCII case-insensitive). */
+    const isPolicedName = (name: string): boolean => name.toLowerCase() === attribute.toLowerCase();
+
+    /**
+     * The narrow JSX-spread rule. A spread the analysis can read statically is
+     * checked key by key; anything opaque (`{...props}`, a helper result, an
+     * import) is ALLOWED through - property forwarding is legitimate - and the
+     * emitted artifacts are scanned for the attribute name instead
+     * (`RETAINED_ATTRIBUTE`). No mutation tracking: only writes in the same
+     * file, directly on the spread binding, are considered.
+     */
+    type SpreadProblem =
+      | { kind: 'raw'; node: import('typescript').Node }
+      | { kind: 'computed'; node: import('typescript').Node }
+      | { kind: 'reassignable'; node: import('typescript').Node }
+      | { kind: 'written'; node: import('typescript').Node };
+
+    /** Key-by-key check of an object literal a spread reads. */
+    const checkObjectLiteral = (
+      literal: import('typescript').ObjectLiteralExpression,
+      file: string,
+      source: import('typescript').SourceFile,
+    ): SpreadProblem | undefined => {
+      for (const property of literal.properties) {
+        if (ts.isSpreadAssignment(property)) {
+          const inner = checkSpread(property.expression, file, source);
+          if (inner) return inner;
+          continue;
+        }
+        const name = (property as { name?: import('typescript').PropertyName }).name;
+        if (!name) continue;
+        const staticName = staticKeyName(ts, checker, (e) => unwrapped(ts, e), name);
+        if (ts.isComputedPropertyName(name) && staticName === undefined) {
+          return { kind: 'computed', node: name };
+        }
+        if (staticName !== undefined && isPolicedName(staticName)) {
+          return { kind: 'raw', node: name };
+        }
+      }
+      return undefined;
+    };
+
+    /** Direct same-file writes into a spread binding after its declaration. */
+    const checkLocalWrites = (
+      id: import('typescript').Identifier,
+      declaration: import('typescript').VariableDeclaration,
+      source: import('typescript').SourceFile,
+    ): SpreadProblem | undefined => {
+      const declaredAt = declaration.getStart(source);
+      let problem: SpreadProblem | undefined;
+      const keyOfTarget = (target: import('typescript').Expression): string | undefined | 'unknown' => {
+        if (ts.isPropertyAccessExpression(target) && !target.questionDotToken) return target.name.text;
+        if (ts.isElementAccessExpression(target) && !target.questionDotToken) {
+          const key = staticKeyExpression(ts, checker, (e) => unwrapped(ts, e), target.argumentExpression);
+          return key === undefined ? 'unknown' : key;
+        }
+        return undefined;
+      };
+      const visit = (node: import('typescript').Node): void => {
+        if (problem) return;
+        if (
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+        ) {
+          const left = node.left;
+          if (
+            (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) &&
+            ts.isIdentifier(left.expression) &&
+            left.expression.text === id.text &&
+            node.getStart(source) > declaredAt
+          ) {
+            const key = keyOfTarget(left);
+            if (key === 'unknown') problem = { kind: 'written', node: left };
+            else if (typeof key === 'string' && isPolicedName(key)) problem = { kind: 'raw', node: left };
+          }
+        }
+        if (ts.isDeleteExpression(node)) {
+          const target = node.expression;
+          if (
+            (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
+            ts.isIdentifier(target.expression) &&
+            target.expression.text === id.text &&
+            node.getStart(source) > declaredAt
+          ) {
+            const key = keyOfTarget(target);
+            if (key === 'unknown') problem = { kind: 'written', node: target };
+            else if (typeof key === 'string' && isPolicedName(key)) problem = { kind: 'raw', node: target };
+          }
+        }
+        if (ts.isCallExpression(node) && !node.questionDotToken) {
+          // Keyed mutators on the spread binding itself: the key is the second argument.
+          const calleeText = node.expression.getText(source);
+          if (
+            (calleeText === 'Object.defineProperty' || calleeText === 'Reflect.defineProperty' || calleeText === 'Reflect.set') &&
+            node.arguments.length >= 2 &&
+            ts.isIdentifier(node.arguments[0]) &&
+            node.arguments[0].text === id.text &&
+            node.getStart(source) > declaredAt
+          ) {
+            const key = staticKeyExpression(ts, checker, (e) => unwrapped(ts, e), node.arguments[1]);
+            if (key === undefined) problem = { kind: 'written', node: node.arguments[1] };
+            else if (isPolicedName(key)) problem = { kind: 'raw', node: node.arguments[1] };
+          }
+          if (calleeText === 'Object.defineProperties' && node.arguments.length >= 1 && ts.isIdentifier(node.arguments[0]) && node.arguments[0].text === id.text) {
+            problem = { kind: 'written', node: node };
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      return problem;
+    };
+
+    const checkSpread = (
+      spread: import('typescript').Expression,
+      file: string,
+      source: import('typescript').SourceFile,
+    ): SpreadProblem | undefined => {
+      const node = unwrapped(ts, spread);
+      if (ts.isObjectLiteralExpression(node)) return checkObjectLiteral(node, file, source);
+      if (ts.isIdentifier(node)) {
+        const symbol = canonical(checker.getSymbolAtLocation(node));
+        for (const decl of symbol?.declarations ?? []) {
+          if (!ts.isVariableDeclaration(decl) || !decl.initializer) continue;
+          // A `let`/`var` spread object: its initialiser is not what the element renders.
+          if ((decl.parent.flags & ts.NodeFlags.Const) === 0) {
+            return { kind: 'reassignable', node };
+          }
+          const init = unwrapped(ts, decl.initializer);
+          if (ts.isObjectLiteralExpression(init)) {
+            const problem = checkObjectLiteral(init, file, source) ?? checkLocalWrites(node, decl, source);
+            if (problem) return problem;
+          }
+          // Anything else (a call, an import, a parameter) is opaque: allowed.
+          return undefined;
+        }
+        return undefined;
+      }
+      // Calls, member accesses, conditionals, JSX props: opaque forwarding.
+      return undefined;
+    };
+
     // Pass A: JSX stamps (testIdProps spreads, testIdValue bindings, raw attrs).
     for (const [file, source] of sources) {
       const visit = (node: import('typescript').Node): void => {
@@ -2561,7 +1090,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                   // The binding deletes its argument exactly like the spread form,
                   // so it owes the same proof: `data-testid={testIdValue(bump())}`
                   // must not lose the call silently.
-                  const verdict = proveStampArgument(expr.arguments[0]);
+                  const verdict = proveId(expr.arguments[0]);
                   if (!verdict.ok) {
                     errors.push({ file, pos: verdict.node.getStart(source), message: `SIDE_EFFECT: ${verdict.reason}` });
                     continue;
@@ -2583,55 +1112,36 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             if (!ts.isJsxSpreadAttribute(attr)) continue;
             const spread = unwrapped(ts, attr.expression);
             const isStamp = ts.isCallExpression(spread) && resolveHelper(spread.expression) === 'testIdProps';
-            // Every other spread is a possible raw attribute: an inline literal, a
-            // computed but statically known key (`{['data-testid']: x}`), a nested
-            // spread, or a const-bound local object (`{...attrs}`). What cannot be
-            // read statically is caught by the artifact scan (`RETAINED_ATTRIBUTE`).
             if (!isStamp) {
-              const scan = scanSpread(spread);
-              for (const site of scan.raw) {
-                errors.push({
-                  file,
-                  pos: site.getStart(source),
-                  message: `RAW_ATTRIBUTE: ${attribute} inside a JSX spread is not allowed in a strict build; use {...testIdProps(id)}`,
-                });
-              }
-              // An object literal with a key the build cannot read could carry the
-              // attribute past every static rule, and a name computed at runtime
-              // also escapes the artifact scan: refuse the shape, keep the property
-              // forwarding that has no literal to inspect.
-              if (!scan.raw.length) {
-                if (scan.unknown) {
+              const problem = checkSpread(spread, file, source);
+              if (problem) {
+                if (problem.kind === 'raw') {
                   errors.push({
                     file,
-                    pos: scan.unknown.getStart(source),
-                    message: `RAW_ATTRIBUTE: the key of "${scan.unknown.getText(source)}" is computed at runtime, so a strict build cannot exclude ${attribute} from this spread; pass a statically named object or {...testIdProps(id)}`,
+                    pos: problem.node.getStart(source),
+                    message: `RAW_ATTRIBUTE: ${attribute} inside a JSX spread is not allowed in a strict build; use {...testIdProps(id)}`,
+                  });
+                } else if (problem.kind === 'computed') {
+                  errors.push({
+                    file,
+                    pos: problem.node.getStart(source),
+                    message: `RAW_ATTRIBUTE: the key of "${problem.node.getText(source)}" is computed at runtime, so a strict build cannot exclude ${attribute} from this spread; pass a statically named object or {...testIdProps(id)}`,
+                  });
+                } else if (problem.kind === 'reassignable') {
+                  errors.push({
+                    file,
+                    pos: problem.node.getStart(source),
+                    message: `RAW_ATTRIBUTE: "${problem.node.getText(source)}" can be reassigned before the element renders, so a strict build cannot exclude ${attribute} from this spread; use a const object or {...testIdProps(id)}`,
                   });
                 } else {
-                  // A local binding the program can write: its initialiser is not
-                  // evidence of what the element renders.
-                  const mutable = reassignableSpread(spread);
-                  if (mutable) {
-                    errors.push({
-                      file,
-                      pos: mutable.getStart(source),
-                      message: `RAW_ATTRIBUTE: "${mutable.getText(source)}" can be reassigned before the element renders, so a strict build cannot exclude ${attribute} from this spread; use a const object or {...testIdProps(id)}`,
-                    });
-                  } else {
-                    // A const object written after its declaration (`attrs[key] = v`,
-                    // through an alias too): the literal scanned above is not what the
-                    // element receives.
-                    const written = writtenSpread(spread);
-                    if (written) {
-                      errors.push({
-                        file,
-                        pos: written.getStart(source),
-                        message: `RAW_ATTRIBUTE: "${written.getText(source)}" writes into an object this spread reads after its declaration, so a strict build cannot exclude ${attribute} from it; build the object whole or use {...testIdProps(id)}`,
-                      });
-                    }
-                  }
+                  errors.push({
+                    file,
+                    pos: problem.node.getStart(source),
+                    message: `RAW_ATTRIBUTE: "${problem.node.getText(source)}" writes into an object this spread reads after its declaration, so a strict build cannot exclude ${attribute} from it; build the object whole or use {...testIdProps(id)}`,
+                  });
                 }
               }
+              // An opaque spread is allowed: the artifact scan is the net.
               continue;
             }
             const [idArg, attrArg, ...extra] = spread.arguments;
@@ -2658,7 +1168,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
               continue;
             }
             // Deleting the stamp deletes its argument: prove that is safe.
-            const verdict = proveStampArgument(idArg);
+            const verdict = proveId(idArg);
             if (!verdict.ok) {
               // The attribute is still a stamp, so the declarations it reads are
               // not business code: claiming both would bury the real diagnostic.
@@ -2737,9 +1247,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                   const statement = node.parent.parent;
                   if (ts.isVariableStatement(statement)) {
                     // Declarators are one comma-separated list, so the edit depends
-                    // on what else leaves: two stamp-only declarations in one
-                    // statement used to be removed one by one and left `const` glued
-                    // to the next statement. Decisions are collected per statement
+                    // on what else leaves: decisions are collected per statement
                     // and applied once every pass has seen all of them.
                     pendingDeclarator(file, statement, node as import('typescript').VariableDeclaration);
                   } else {
@@ -2756,34 +1264,20 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       };
       visit(source);
     }
-    // One statement, one decision: either every declarator leaves and the
-    // statement goes with them, or the survivors keep a valid list. Applied after
-    // both passes: a statement can lose one declarator to the `defineTestId` pass
-    // and another to the stamp-only pass.
 
-    /** A write anywhere inside an expression: the effect that cannot survive. */
-    const writesInside = (node: import('typescript').Node): boolean => {
-      if (
-        ts.isBinaryExpression(node) &&
-        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-      ) {
-        return true;
-      }
-      if (ts.isPrefixUnaryExpression(node)) {
-        return node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken;
-      }
-      if (ts.isPostfixUnaryExpression(node) || ts.isDeleteExpression(node)) return true;
-      let found = false;
-      ts.forEachChild(node, (child) => {
-        if (!found && writesInside(child)) found = true;
-      });
-      return found;
-    };
-
-    // Pass B2: a local const that only deleted stamps read is stamp-only itself.
+    // Pass B2: a local const that only deleted stamps read is stamp-only itself,
+    // when its value IS a test ID and its initializer is deletable.
     // `const key = keys.items.row('BTC', 42)` otherwise keeps the generated
     // registry in the module graph even though nothing surviving reads the value.
+    //
+    // A const whose initializer CANNOT be deleted (`const key = row.id`,
+    // `const v = compute()`) is KEPT on purpose: its computation - a getter
+    // read, a call, an exception - must run in BOTH modes, in the same branch
+    // and order, so it stays in the code while only the stamp is removed. It is
+    // only refused when it carries a test ID (so the registry must leave the
+    // graph) but cannot be deleted: then the effect would vanish with the
+    // stamp or the registry would stay in the bundle, and the fix is to split
+    // the computation from the ID.
     const removeStampOnlyConsts = (): boolean => {
       let changed = false;
       for (const [file, source] of sources) {
@@ -2800,51 +1294,12 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
             return;
           }
           const initializer = unwrapped(ts, node.initializer);
-          // A binding can leave with its stamps only when its value IS a test ID
-          // and nothing else: a generated registry projection, a read from a
-          // hand-written registry, plain data, or a pure builder call. Anything
-          // else - a call to user code, a computed value - keeps its place,
-          // because deleting it could drop an effect the app depends on.
-          const fromRegistry =
-            isGeneratedRegistryRoot(initializer) ||
-            chainRootsAtHandwrittenRegistry(initializer) ||
-            isHandwrittenRegistry(symbol);
-          // Origin does not prove safety: `keys.items.row(label += ' x')` comes from
-          // the registry and still writes. Removal always owes the proof.
-          const verdict = proveStampArgument(initializer);
+          const verdict = proveId(initializer);
           const deletable = verdict.ok;
-          const helper = ts.isCallExpression(initializer) ? resolveHelper(initializer.expression) : undefined;
-          // A builder call produces a test ID value; a literal or a read does not.
-          const builderCall =
-            helper === 'sid' || helper === 'factory' || helper === 'bareFactory' || helper === 'unsafeId' || helper === 'ns';
-          const carriesTestId = fromRegistry || builderCall;
-          if (!deletable) {
-            // If the deleted stamps are this binding's only readers, the bundler
-            // drops the declaration and its effect with them. Refuse the pattern
-            // instead of trusting that tree-shaking to keep the behaviour.
-            const others = findReferences(symbol, true).filter((ref) => ref.node !== node.name);
-            const onlyStamps =
-              others.length > 0 && others.every((ref) => classifyReference(ref, node.name) !== 'runtime');
-            // Only a write is guaranteed to disappear with the declaration: a
-            // function member or an unprovable read has no effect to lose, and the
-            // bundler keeps a call it cannot prove pure.
-            // One actionable failure per file: when a stamp in this file already
-            // failed, the declaration it reads is not a second problem, and the
-            // extra diagnostic buries the coordinates of the real one.
-            const alreadyReported = errors.some((error) => error.file === file);
-            if (!alreadyReported && onlyStamps && writesInside(initializer)) {
-              errors.push({
-                file,
-                pos: verdict.ok ? node.getStart(source) : verdict.node.getStart(source),
-                // The declaration is already at the top, so "move it before the
-                // element" is not the fix: the write and the read are one
-                // expression and have to be split.
-                message: `SIDE_EFFECT: "${node.name.getText(source)}" is initialised by an expression that writes, and the deleted stamps were its only readers, so the write would leave the bundle; split the write from the read - run the assignment as its own statement, then read the value (label += ' After'; const key = label) - so the write survives the removed stamp`,
-              });
-            }
-            ts.forEachChild(node, visit);
-            return;
-          }
+          // A binding carries a test ID when its value comes from the generated
+          // registry, a hand-written registry, a package builder call or a
+          // defineTestId-declared factory - through a member read or a call.
+          const carriesTestId = carriesTestIdExpr(initializer);
           const refs = findReferences(symbol, true).filter((ref) => ref.node !== node.name);
           // Only a declaration that deleted stamps actually read may leave with
           // them. A declaration nothing reads is not ours to delete: that is how
@@ -2862,9 +1317,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           if (blocking.length) {
             // Only a binding that *carries* a test ID turns a surviving read into
             // business code: plain data (`const label = 'Before'`) that happens to
-            // feed a stamp is the app's own value. The registry object itself
-            // stays quiet too - the declaration it feeds reports the usage.
-            if (carriesTestId && !isHandwrittenRegistry(symbol)) {
+            // feed a stamp is the app's own value.
+            if (carriesTestId) {
               for (const ref of blocking) {
                 errors.push({
                   file: ref.file,
@@ -2873,6 +1327,24 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
                 });
               }
             }
+            ts.forEachChild(node, visit);
+            return;
+          }
+          if (!deletable) {
+            if (carriesTestId) {
+              // One actionable failure per file: when a stamp in this file already
+              // failed, the declaration it reads is not a second problem, and the
+              // extra diagnostic buries the coordinates of the real one.
+              const alreadyReported = errors.some((error) => error.file === file);
+              if (!alreadyReported) {
+                errors.push({
+                  file,
+                  pos: verdict.node.getStart(source),
+                  message: `SIDE_EFFECT: "${node.name.getText(source)}" is initialised by an expression the strict build cannot delete, and the deleted stamps were its only readers; split the computation from the ID - compute the key into a const first (const key = …), then read the ID (const id = ids.app.retry(key)) - so the computation survives the removed stamp and the registry can leave the graph`,
+                });
+              }
+            }
+            // Otherwise the const stays: its evaluation runs in both modes.
             ts.forEachChild(node, visit);
             return;
           }
@@ -2932,8 +1404,9 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
               const specifier = node.moduleSpecifier;
               const moduleName = ts.isStringLiteralLike(specifier) ? specifier.text : undefined;
               // Dropping the statement is only safe when the module provably has
-              // no side effects; otherwise its evaluation is kept in place.
-              if (moduleName && !isEffectFreeModule(moduleName, file)) {
+              // no side effects; otherwise its evaluation is kept in place as a
+              // side-effect import.
+              if (moduleName && !isRemovableModule(moduleName, file)) {
                 edits(file).push({
                   start: node.getStart(source),
                   end: node.getEnd(),
@@ -2967,7 +1440,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           if (removed.length === clause.elements.length && removed.length > 0) {
             const specifier = node.moduleSpecifier;
             const moduleName = specifier && ts.isStringLiteralLike(specifier) ? specifier.text : undefined;
-            if (moduleName && !isEffectFreeModule(moduleName, file)) {
+            if (moduleName && !isRemovableModule(moduleName, file)) {
               edits(file).push({
                 start: node.getStart(source),
                 end: node.getEnd(),
@@ -3069,7 +1542,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * A plain text mention is not a tag and does not match.
    */
   const htmlAttrInStringLiterals = (code: string, name: string): boolean => {
-    for (const match of code.matchAll(/'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|`((?:[^`\\]|\\.)*)`/gs)) {
+    for (const match of code.matchAll(/'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\"|`((?:[^`\\]|\\.)*)`/gs)) {
       const text = match[1] ?? match[2] ?? match[3] ?? '';
       if (findHtmlAttribute(text, name) !== undefined) return true;
     }
@@ -3092,7 +1565,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         // an attribute; any other text asset only has to spell the name.
         const spelled = /\.html?$/i.test(fileName)
           ? findHtmlAttribute(asset, attribute) !== undefined
-          : new RegExp(`(?:^|[\\s"'])${attribute}(?:[=\\s"'>])`, 'i').test(asset);
+          : new RegExp(`(?:^|[\\s\"'])${attribute}(?:[=\\s\"'>])`, 'i').test(asset);
         if (spelled) {
           hits.push(
             `  RETAINED_ATTRIBUTE: "${attribute}" reaches ${fileName}; an HTML entry or an emitted asset carries the attribute name, and a strict build serves no test attributes`,
@@ -3102,7 +1575,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       }
       const text = typeof chunk.code === 'string' ? chunk.code : undefined;
       if (!text) continue;
-      const needles = [`'${attribute}'`, `"${attribute}"`, '`' + attribute + '`'];
+      const needles = [`'${attribute}'`, `\"${attribute}\"`, '`' + attribute + '`'];
       const named = needles.some((needle) => text.includes(needle));
       // The name can also sit inside an HTML string the module writes.
       const inHtmlString = !named && htmlAttrInStringLiterals(text, attribute);
@@ -3111,7 +1584,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
           `  RETAINED_ATTRIBUTE: "${attribute}" reaches ${fileName}; ` +
             (inHtmlString
               ? 'an HTML string written by a module carries the attribute name, and a strict build serves no test attributes'
-              : 'a raw attribute arrived through a spread the analysis could not read. Use {...testIdProps(id)}, or set `verify: \'off\'` when your own code legitimately names the attribute'),
+              : "a raw attribute arrived through a spread the analysis could not read. Use {...testIdProps(id)}, or set `verify: 'off'` when your own code legitimately names the attribute"),
         );
       }
     }
@@ -3195,8 +1668,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       for (const [token, meta] of scanTokens) {
         // A value the application also uses as data is not evidence of residue.
         if (businessTokens.has(token)) continue;
-        const needles = [`'${token}'`, `"${token}"`, '`' + token + '`'];
-        if (meta.kind === 'prefix') needles.push(`'${token}-`, `"${token}-`, '`' + token + '-');
+        const needles = [`'${token}'`, `\"${token}\"`, '`' + token + '`'];
+        if (meta.kind === 'prefix') needles.push(`'${token}-`, `\"${token}-`, '`' + token + '-');
         if (needles.some((needle) => text.includes(needle))) {
           hits.push(`  RETAINED_TEST_ID: "${token}" (declared at ${meta.at}) survives in ${fileName}`);
         }
@@ -3263,13 +1736,24 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
     },
     /**
      * Every module Vite really built must have been analysed. A module the import
-     * walk cannot see (a glob import, a generated specifier) would otherwise ship
-     * untransformed, so the strict build fails instead.
+     * walk cannot see (a query import, an injected import) would otherwise ship
+     * untransformed, so the strict build fails instead. A verbatim query id
+     * (`?raw`, `?url`, `?inline`, `?worker`) is reported even when the plain file
+     * was analysed: the raw copy ships unstripped.
      */
     buildEnd() {
       if (!strict || typeof this.getModuleIds !== 'function') return;
       const orphans = new Set<string>();
       for (const id of this.getModuleIds()) {
+        if (SPECIAL_QUERY_RE.test(id)) {
+          const file = pathKey(id.split('?')[0]);
+          if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
+          const rel = relative(root, file);
+          if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
+          if (!existsSync(file)) continue;
+          orphans.add(`${rel.split('\\').join('/')} (imported with ${id.slice(id.indexOf('?'))})`);
+          continue;
+        }
         const file = pathKey(id.split('?')[0]);
         if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
         // Only the application's own modules are this plugin's responsibility: a
@@ -3310,8 +1794,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         if (hits.length) {
           this.error(
             `[playwright-elements/testids] strict build failed:\n${hits.join('\n')}\n  ` +
-              'A test ID reached the artifact although the analysis planned to remove it. Reach the module ' +
-              'through a static import (the walk cannot prove a computed one), or set `verify: \'off\'` when ' +
+              "A test ID reached the artifact although the analysis planned to remove it. Reach the module " +
+              "through a static import (the walk cannot prove a computed one), or set `verify: 'off'` when " +
               'your own data legitimately contains the same literal.',
           );
         }
@@ -3437,7 +1921,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
         this.error(
           `[playwright-elements/testids] strict build failed:\n${hits.join('\n')}\n  ` +
             'A test attribute or ID reached the final bundle after the last generateBundle hook. ' +
-            'Do not rewrite bundle assets in a post generateBundle; emit them earlier or set `verify: \'off\'` with a justification.',
+            "Do not rewrite bundle assets in a post generateBundle; emit them earlier or set `verify: 'off'` with a justification.",
         );
       }
     },
