@@ -112,10 +112,10 @@ node -e "
 echo ""
 echo "4. Checking all browser entry points of the standalone package stay node-only-free..."
 
-# Every browser entry point (., /builder, /selectors, /strippable, /registry)
+# Every browser entry point (., /builder, /selectors, /strippable, /registry, /stamp)
 # must not load the node-only CLI/Vite modules or the TypeScript compiler.
 node -e "
-  const entries = ['index', 'builder', 'selectors', 'strippable', 'registry'];
+  const entries = ['index', 'builder', 'selectors', 'strippable', 'registry', 'stamp'];
   let failed = false;
   for (const entry of entries) {
     const before = new Set(Object.keys(require.cache));

@@ -207,6 +207,100 @@ characters (U+0001–U+001F, U+007F as `\XX ` hex escapes, so an ID with a newli
 still produces a selector every engine parses). A value containing U+0000 throws:
 `\00` decodes to U+FFFD in CSS, so no selector can express NUL.
 
+## Macro mode: the JSX stamp is the single source of a test ID (v1.1.0 RC)
+
+In macro mode one JSX spread is the ONLY declaration of a test ID — components
+carry no test-ID imports:
+
+```tsx
+<section {...testIdProps("watchlist.root")} />
+
+function WatchlistRow({ rowId, title }: { rowId: string; title: string }) {
+  return <li {...testIdProps("watchlist.row", rowId)}>{title}</li>;
+}
+```
+
+Enable it once in the build config and once for the types:
+
+```ts
+// vite.config.ts
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+plugins: [testIdsPlugin({ macro: true }), react()],
+
+// src/vite-env.d.ts
+/// <reference types="@playwright-elements/testids/macro" />
+```
+
+`testIdProps` is a reserved macro name (`TEST_ID_MACRO_NAME`). The `.d.ts` from
+`@playwright-elements/testids/macro` (shipped as `macro.d.ts`) types it for the
+editor and `tsc`; the plugin provides the runtime in dev, E2E and production
+builds — no global browser function. The stamp must be the direct JSX spread on
+a DOM element, the last spread when ordinary spreads are present, at most one
+per element; transparent parentheses are allowed. Aliases, shadowing the
+reserved name, custom components, other call positions, several stamps on one
+element and an explicit `data-testid` in JSX all fail the build with
+`file:line:col` in both lanes (`MACRO_ALIAS`, `MACRO_SHADOWED`, `MACRO_NON_DOM`,
+`MACRO_CALL_POSITION`, `MACRO_MULTIPLE`, `MACRO_NOT_LAST`, `RAW_ATTRIBUTE`).
+
+The first argument is a string literal path: segments start with a lowercase
+ASCII letter and contain ASCII letters/digits, dot-separated; empty segments,
+`constructor` / `prototype` / `__proto__` (`STAMP_RESERVED_SEGMENTS`) and
+leaf/branch conflicts are rejected (`validateStampPath`, `isStampPath`). The
+optional key argument must be a simple identifier resolving through the type
+checker to a `string` parameter of the current function or a local `const`
+initialized before the stamp (`validateStampKey` guards the runtime value);
+`row.id`, calls, templates, conditionals and wrappers are rejected
+(`MACRO_KEY_FORM`, `MACRO_KEY_BINDING`, `MACRO_KEY_TYPE`, `MACRO_ANALYSIS`).
+
+```bash
+npx generate-registry --macro        # scans the TSX of the tsconfig project
+npx generate-registry check --macro   # read-only CI gate: exit 1 on drift
+```
+
+generates `registry.generated.ts` with `ids` / `selectors`:
+
+```ts
+ids.watchlist.root                  // TestId<"watchlist.root"> = "pe1.watchlist.root"
+ids.watchlist.row("AAPL")           // TestId<"watchlist.row">  = "pe1.watchlist.row@4:AAPL"
+selectors.watchlist.root            // '[data-testid="pe1.watchlist.root"]'
+selectors.watchlist.row.exact("AAPL")
+selectors.watchlist.row.family()
+```
+
+One semantic path is declared in exactly one place in the project (a duplicate
+stops generation with BOTH locations, `DUPLICATE_PATH`; a leaf/branch conflict
+is `LEAF_AND_GROUP`). One stamp may render many times — the product provides a
+stable unique key (include the list identity when two lists can hold the same
+value). Check the rendered DOM from E2E with `assertNoDuplicateStamps(document)`
+(or `findDuplicateStamps(root?)`); it names every duplicated value. Limits: it
+does not pierce shadow DOM or iframes — pass each shadow root / iframe document
+explicitly.
+
+The value format (version `pe1`, `STAMP_VALUE_PREFIX`) is one shared codec —
+`encodeStampValue(path, key?)` / `parseStampValue(value)` from
+`@playwright-elements/testids/stamp` — used by the E2E transform, the registry
+factories (`stampId`) and the selectors (`stampSelector`, `stampExactSelector`,
+`stampFamilySelector`; the dev/E2E runtime is `stampProps`,
+`STAMP_KEY_SEPARATOR` is `@`): static `pe1.<path>`, dynamic
+`pe1.<path>@<len>:<key>` where `<len>` counts UTF-16 code units — unambiguous
+for any (path, key) pair incl. separators, quotes, spaces and Unicode.
+`selectors.<path>` matches one exact static ID; `.exact(key)` matches the value
+the stamp set; `.family()` matches only that path's family. In production the
+stamp spread is removed at the AST level before JSX lowering (PE_TESTIDS=on keeps
+it in a test build, =off strips in dev); published sourcemaps are sanitized
+(`sourcesContent` nulled, `names` cleared), so no ID names reach public
+artifacts. `tsc` alone does not prove the plugin is installed — build the real
+entry point in CI. Verified: Vite 8.4.1 + plugin-react 6.3.1 + React 19.3.1 +
+TypeScript 6.0.3, Node 22/24, Chromium; peer ranges stay open.
+
+Everything published before macro mode keeps working: the legacy builder
+(`sid`, `ns`, `factory`, `bareFactory`, `unsafeId`, imported `testIdProps` /
+`testIdValue`), `defineTestId` / `defineTestIdScope` with the non-`--macro`
+`generate` / `check` / `migrate` / `discover` commands, and `testIdsPlugin({
+strip: 'strict' })`. Migration: replace `{...testIdProps(idExpr)}` with
+`{...testIdProps("path"[, key])}`, delete the declarations and imports, and
+switch the CLI to `--macro` (`LEGACY_DECLARATION` is reported while both exist).
+
 ## Declarative IDs, the generated registry, and strict builds (v1.1.0)
 
 Since `@playwright-elements/testids` 1.1.0 you can declare each test ID next to
@@ -547,6 +641,16 @@ const locationId = defineTestId('weather.locationName');
   `playwright-elements/testIds/registry` (browser-safe).
 - `testIdsPlugin({ strip: 'strict', attribute? })` — from
   `@playwright-elements/testids/vite` (node-only Vite plugin).
+- `testIdsPlugin({ macro: true })` — macro mode (see above).
+- `@playwright-elements/testids/stamp` — the shared stamp codec:
+  `TEST_ID_MACRO_NAME`, `STAMP_VALUE_PREFIX`, `STAMP_KEY_SEPARATOR`,
+  `STAMP_RESERVED_SEGMENTS`, `validateStampPath`, `isStampPath`,
+  `validateStampKey`, `encodeStampValue`, `parseStampValue`, `stampId`,
+  `stampProps`, `stampSelector`, `stampExactSelector`, `stampFamilySelector`,
+  `findDuplicateStamps`, `assertNoDuplicateStamps` (+ types `ParsedStamp`,
+  `StampDuplicate`).
+- `@playwright-elements/testids/macro` — types-only ambient `testIdProps`
+  declaration for macro mode.
 
 ## Core Concepts
 

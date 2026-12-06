@@ -26,12 +26,14 @@ the install command and exits 2). Node >= 22 or Bun for the bin.
 | `@playwright-elements/testids/strippable` | `TEST_IDS_ENABLED`, `quote`, `createStrippableAttribute`, `testIds`, `createTestIds`, `omitTestIdAttribute` + types | browser/node |
 | `@playwright-elements/testids/selectors` | `testIdSelector`, `testIdPrefixSelector`, `testIdContainsSelector`, `testIdEndsWithSelector` (CSS strings) | browser/node |
 | `@playwright-elements/testids/registry` | `defineTestIdScope`, `isTestIdScope` + scope types | browser/node |
-| `@playwright-elements/testids/vite` | `testIdsPlugin` (strict production stripping) | **node only** (Vite config) |
+| `@playwright-elements/testids/stamp` | macro stamp codec: `TEST_ID_MACRO_NAME`, `STAMP_VALUE_PREFIX`, `STAMP_KEY_SEPARATOR`, `STAMP_RESERVED_SEGMENTS`, `validateStampPath`, `isStampPath`, `validateStampKey`, `encodeStampValue`, `parseStampValue`, `stampId`, `stampProps`, `stampSelector`, `stampExactSelector`, `stampFamilySelector`, `findDuplicateStamps`, `assertNoDuplicateStamps` + types `ParsedStamp`, `StampDuplicate` | browser/node |
+| `@playwright-elements/testids/macro` | types-only ambient declaration of the reserved `testIdProps` macro (`/// <reference types="@playwright-elements/testids/macro" />`) | types only |
+| `@playwright-elements/testids/vite` | `testIdsPlugin` (`macro: true` macro mode, `strip: 'strict'`) | **node only** (Vite config) |
 | `generate-registry` (bin) | CLI, see §4 | **node only** |
 
 Full-package equivalents: `playwright-elements` (main), `playwright-elements/testids`,
 `playwright-elements/testIds/builder`, `playwright-elements/testIds/selectors`,
-`playwright-elements/testIds/registry`. The full package adds Playwright-bound
+`playwright-elements/testIds/registry`, `playwright-elements/testIds/stamp`. The full package adds Playwright-bound
 `$byTestId`, `$byTestIdPrefix`, `$byTestIdContaining`, `$byTestIdEndingWith`.
 
 ## 2. Declaring IDs — `defineTestId` (v1.1.0, recommended)
@@ -104,6 +106,72 @@ reported).
 Legacy builders (`sid`, `factory`, `bareFactory`, `ns`, `unsafeId`,
 `testIdProps`, `testIdValue`) keep working unchanged — see README API reference.
 
+## 2b. Macro mode — the JSX stamp is the single declaration source (v1.1.0 RC headline)
+
+Components declare test IDs with a reserved macro and NO imports:
+
+```tsx
+<section {...testIdProps("watchlist.root")} />
+<li {...testIdProps("watchlist.row", rowId)}>{title}</li>
+```
+
+Setup (once per product): `testIdsPlugin({ macro: true })` in `vite.config.ts`
+plus `/// <reference types="@playwright-elements/testids/macro" />` in one
+`.d.ts` (the shipped `macro.d.ts` declares the global). The plugin runs in
+serve AND build: dev/E2E rewrite the callee to `stampProps` from `/stamp`
+(injected import), production removes the whole stamp spread at the AST level
+before JSX lowering. `PE_TESTIDS=on` keeps attributes in a build (E2E lane),
+`PE_TESTIDS=off` strips in dev, otherwise build strips and serve keeps.
+
+Contract (shared analyzer `src/cli/stamps.ts`, used by BOTH the CLI `--macro`
+and the plugin, so generator and transformer always agree):
+
+- Position: direct JSX spread on a DOM element (lowercase tag), at most one
+  stamp per element, LAST among the spreads when ordinary spreads exist;
+  transparent parentheses around the call allowed.
+- Rejected with `file:line:col` in both lanes: `MACRO_ALIAS` (alias/use as a
+  value), `MACRO_SHADOWED` (the reserved name bound locally), `MACRO_CALL_POSITION`
+  (call outside a JSX spread), `MACRO_NON_DOM` (custom component), `MACRO_MULTIPLE`,
+  `MACRO_NOT_LAST`, `RAW_ATTRIBUTE` (explicit `data-testid` in JSX — the message
+  points to the stamp), `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS`,
+  `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_KEY_FORM`,
+  `MACRO_KEY_BINDING`, `MACRO_KEY_TYPE`, `MACRO_ANALYSIS` (keyed stamp without a
+  checker — never a silent pass), `UNANALYZED_MODULE` (unanalyzed bundled TSX),
+  `UNSTRIPPED_MACRO` / `RETAINED_TEST_ID` (artifact scan in a stripping build).
+- Path grammar (`validateStampPath`): dot-separated segments, each
+  `[a-z][a-zA-Z0-9]*`; no empty segments; `constructor`/`prototype`/`__proto__`
+  reserved; ≤32 segments, ≤256 chars. File name/line/scan order never matter.
+- Key argument: a simple identifier resolving via the TS checker to a
+  `string`-typed parameter of the current function or a local `const`
+  initialized before the stamp. Rejected: `any`/non-string, let, TDZ
+  (const after use), imports/module-level, property reads, calls, templates,
+  conditionals, assignments. Runtime guard: empty/wrong-typed key throws a clear
+  error in the E2E build and in `stampId` (`validateStampKey`).
+- Uniqueness: one path = one declaration in the whole project (duplicate →
+  `DUPLICATE_PATH` with both locations; leaf/branch → `LEAF_AND_GROUP`), even in
+  mutually exclusive branches. Rendered instances: `assertNoDuplicateStamps(document)`
+  / `findDuplicateStamps(root?)` detect a repeated static stamp or (path,key)
+  pair and name the value; they do NOT pierce shadow DOM/iframes — pass each
+  root explicitly.
+- Value format `pe1` (`STAMP_VALUE_PREFIX`): static `pe1.<path>`; dynamic
+  `pe1.<path>@<len>:<key>` (`STAMP_KEY_SEPARATOR` = `@`, `<len>` = UTF-16 code
+  units). One codec (`encodeStampValue`/`parseStampValue` in `/stamp`) serves
+  the transform, the registry and the selectors — byte-identical values.
+  `selectors.<path>` = exact static; `.exact(key)` = the stamped value;
+  `.family()` = `[data-testid="pe1.<path>"], [data-testid^="pe1.<path>@"]`
+  (only that family).
+- `generate-registry --macro` emits `registry.generated.ts` with
+  `ids.<path>` (`stampId("path")` static / `(key: string) => TestId<"path">`
+  dynamic) and `selectors.<path>` (string / `{ exact, family }`), plus
+  `testIdAttribute`. Deterministic; `check --macro` is read-only (exit 1 on
+  drift). While `defineTestId` declarations still exist, macro mode refuses
+  with `LEGACY_DECLARATION` — migrate to stamps (see README "Migration").
+- Legacy API published before macro mode is unchanged (builder helpers,
+  `defineTestId`/`defineTestIdScope`, non-`--macro` CLI, `strip: 'strict'`).
+- Verified environments: Vite 8.4.1 + @vitejs/plugin-react 6.3.1 + React 19.3.1 +
+  TS 6.0.3, Node 22/24, Chromium. `tsc` alone does not install the plugin —
+  gate CI on a real `vite build` of the entry point.
+
 ## 3. Emission & runtime flags
 
 - `testIdProps(id, attr?)` → `{ [attr]: id }`, or frozen `{}` when stripped —
@@ -134,6 +202,8 @@ npx generate-registry --project packages/app/tsconfig.json --out packages/app/sr
 npx generate-registry --attribute data-pw --no-selectors
 npx generate-registry migrate --from src/testIds/index.ts   # legacy ids registry -> JSON declarations (stdout)
 npx generate-registry discover            # JSX inventory (stdout: JSON)
+npx generate-registry --macro             # macro mode: scan testIdProps JSX stamps in TSX (see §2b)
+npx generate-registry check --macro       # read-only CI gate for the macro registry
 npx generate-registry --format json       # machine-readable diagnostics
 npx generate-registry --version           # prints package version
 # npm scripts:
@@ -545,6 +615,12 @@ export default defineConfig({
 | `RETAINED_TEST_ID` | a test ID the analysis planned to remove still appears (quoted) in an emitted chunk | find the module that kept it, or set `verify: 'off'` if the literal is your own data |
 | `UNANALYZED_MODULE` | the bundle carries an application module the analysis could not read — a query import (`?raw`/`?url`/…) of a module with test-metadata markers, or an import injected by another build step | import the module normally, or drop the query; a `?raw` of a marker-free module is fine |
 | `DECLARATION_PATH` / `DECLARATION_GRAMMAR` / `DECLARATION_TYPE` / `UNKNOWN_OPTION` / `DUPLICATE_OPTION` | declaration grammar violation | use literal options only |
+| `MACRO_ALIAS` / `MACRO_SHADOWED` / `MACRO_CALL_POSITION` | the reserved `testIdProps` name aliased, bound or called outside a JSX spread | call it directly: `{...testIdProps("path"[, key])}` on a DOM element |
+| `MACRO_NON_DOM` / `MACRO_MULTIPLE` / `MACRO_NOT_LAST` | stamp on a component, several stamps, or a spread after the stamp | one stamp per DOM element, last spread |
+| `MACRO_NO_ARGUMENTS` / `MACRO_TOO_MANY_ARGUMENTS` / `MACRO_PATH_NOT_LITERAL` / `MACRO_INVALID_PATH` | bad stamp arguments | string-literal path obeying the grammar, ≤2 args |
+| `MACRO_KEY_FORM` / `MACRO_KEY_BINDING` / `MACRO_KEY_TYPE` / `MACRO_ANALYSIS` | key not a checker-verified string parameter/local const | compute the key into a `const` before the element |
+| `LEGACY_DECLARATION` | `defineTestId` declarations found in macro mode | migrate to JSX stamps |
+| `UNSTRIPPED_MACRO` | a `testIdProps(...)` call survived into a production artifact | import the module normally (no `?raw`/`?url`) |
 
 ## 7. CI integration (recommended)
 

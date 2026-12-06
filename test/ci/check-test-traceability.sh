@@ -66,6 +66,7 @@ const entries = {
   '/selectors': 'packages/testids/lib/selectors.js',
   '/strippable': 'packages/testids/lib/strippable.js',
   '/registry': 'packages/testids/lib/registry.js',
+  '/stamp': 'packages/testids/lib/stamp.js',
   '/vite': 'packages/testids/lib/vite/index.js',
 };
 const exportsList = new Set();
