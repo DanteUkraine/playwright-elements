@@ -54,6 +54,7 @@ export {
   createStrippableAttribute,
   createTestIds,
   testIds,
+  omitTestIdAttribute,
   TEST_IDS_ENABLED,
   testIdSelector,
   testIdPrefixSelector,

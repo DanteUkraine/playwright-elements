@@ -20,6 +20,7 @@
  */
 
 import type { TestId, IdFactory } from './builder';
+import { DEFAULT_TEST_ID_ATTRIBUTE } from './attribute';
 
 /**
  * R2/R3/R4 — the ONE decision, made once at module scope.
@@ -189,7 +190,46 @@ export const createStrippableAttribute = <Name extends string = string>(
 // ---------------------------------------------------------------------------
 
 /** Canonical strippable attribute for `data-testid`. */
-export const testIds = createStrippableAttribute('data-testid');
+export const testIds = createStrippableAttribute(DEFAULT_TEST_ID_ATTRIBUTE);
+
+/**
+ * Verified forwarding helper for DOM elements: returns `props` unchanged when
+ * test IDs are enabled (the E2E lane), and a shallow copy WITHOUT the reserved
+ * attribute — compared case-insensitively, because the HTML parser lowercases
+ * attribute names, so `DATA-TESTID` renders as `data-testid` — when stripping
+ * is on (production). Spread it directly on a DOM element:
+ *
+ * ```tsx
+ * function Card({ title, ...rest }: Props) {
+ *   return <h1 title={title} {...omitTestIdAttribute(rest)}>Ready</h1>;
+ * }
+ * ```
+ *
+ * The strict Vite adapter recognizes this call by symbol and allows the
+ * spread on a DOM element; every other opaque or rest spread there is
+ * refused (`UNSAFE_SPREAD`), because no static analysis can exclude the
+ * reserved key under a runtime-computed name. Prop order, getters, `ref`,
+ * handlers and ARIA props are preserved (a spread reads them the same way).
+ *
+ * @param props - The props object to forward
+ * @param attribute - The reserved attribute name (defaults to `data-testid`)
+ * @param strip - Force stripping on. The strict Vite adapter passes `true` in
+ *   production builds, because the runtime flag is not folded the same way by
+ *   every bundler; defaults to the runtime `TEST_IDS_ENABLED` flag.
+ */
+export const omitTestIdAttribute = <P extends object>(
+  props: P,
+  attribute: string = DEFAULT_TEST_ID_ATTRIBUTE,
+  strip: boolean = !TEST_IDS_ENABLED,
+): P => {
+  if (!strip) return props;
+  const reserved = attribute.toLowerCase();
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(props)) {
+    if (key.toLowerCase() !== reserved) out[key] = (props as Record<string, unknown>)[key];
+  }
+  return out as P;
+};
 
 /**
  * A5 — factory for a configurable attribute name. Returns the bound helpers

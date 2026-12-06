@@ -11,6 +11,7 @@
  * @packageDocumentation
  */
 
+import { DEFAULT_TEST_ID_ATTRIBUTE } from './attribute';
 import { TEST_IDS_ENABLED } from './strippable';
 
 /** R8 — frozen empty object shared by every stripped stamp. */
@@ -426,7 +427,7 @@ export function defineTestId(
  */
 export const testIdProps = <K extends string>(
   id: TestId<K>,
-  attr = 'data-testid',
+  attr = DEFAULT_TEST_ID_ATTRIBUTE,
 ): Record<string, string> => {
   if (!TEST_IDS_ENABLED) return NOTHING as Record<string, string>;
   return { [attr]: id as string };

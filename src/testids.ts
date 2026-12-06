@@ -56,6 +56,7 @@ export {
   createTestIds,
   testIds,
   TEST_IDS_ENABLED,
+  omitTestIdAttribute,
 } from '@playwright-elements/testids';
 
 export type { StrippableAttribute } from '@playwright-elements/testids';
