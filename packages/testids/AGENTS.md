@@ -258,8 +258,13 @@ export default defineConfig({
   member of the generated registry (`ids.card.shell`, `keys.items.row`) or of a
   hand-written registry proven to be plain builder data; a factory call over
   one of those (`retryId(key)`, `ids.app.retry(key)`). A registry read must be
-  a fully STATIC member path: `ids.app.root` is fine, `ids.app[pick()]` (a
-  computed segment, a call, an opaque alias) fails with `SIDE_EFFECT`.
+  a fully STATIC member path: `ids.app.root` is fine; a computed segment, a
+  call, a dynamic index or an opaque alias anywhere on the path
+  (`ids.app[pick()]`, `ids.app.retry(key())[0]`) fails with `SIDE_EFFECT` -
+  the only call allowed is the factory call in the stamp's top position
+  (`ids.app.retry(key)`). The codec of a factory is resolved by the LEAF
+  segment (`ids.app.beta`), not by the first scheme found in the shared
+  namespace.
   - A KEY inside a factory call must be a primitive literal or an
     already-initialized local binding / parameter of a primitive type
     (`string | number | boolean` or a literal union). The supported shape is
@@ -277,22 +282,36 @@ export default defineConfig({
     fails with `SIDE_EFFECT` before the stamp is removed. A `const`-bound
     literal key needs no further proof. Any other dynamic key must be provably
     initialized before the stamp reads it (a binding the enclosing call runs
-    before its declaration fails — TDZ; positive control: declare before the
-    call). A `string`-typed key — a `string` still admits `''`
+    before its declaration fails — TDZ, also through a `const` alias of the
+    call: `const launch = render; launch()`; positive controls: declare before
+    the call, or pass the key as a parameter). A `string`-typed key — a `string` still admits `''`
     (`const key: string = document.documentElement.dataset.key ?? ''` passes TS
     and Vite but throws at runtime in the E2E lane) — needs a RECOGNIZABLE
     GUARD: an `if` before the stamp whose test checks emptiness
     whitespace-aware (`!key.trim()`, `key.trim() === ''`,
     `key.trim().length === 0`) and whose branch throws or returns. The guard
-    is app code: it survives and runs in BOTH modes, so an invalid key throws
-    in production too. Composite `keyCodec` keys keep the wire format; compute
-    them outside the JSX. Public factories keep their runtime behavior.
+    must be UNCONDITIONAL (only blocks between the `if` and the stamp's
+    container — a guard inside a branch that may not run does not count) and
+    the checked binding must be IMMUTABLE (`const` or a parameter; a `let`
+    reassigned after the guard does not count). The guard is app code: it
+    survives and runs in BOTH modes, so an invalid key throws in production
+    too. A `keyCodec` `number` segment must be provably finite — `NaN` and
+    `Infinity` are invalid segments: a literal is checked, a dynamic value
+    needs a recognizable `Number.isFinite(x)` guard in the same unconditional
+    position. Composite `keyCodec` keys keep the wire format; compute them
+    outside the JSX. Public factories keep their runtime behavior.
   - A `defineTestId` / `defineTestIdScope` declaration is validated with the
     CLI grammar BEFORE it is removed: an option that runs code at module
     evaluation (`defineTestId('app.root', { note: note() })`) fails with
     `SIDE_EFFECT` and the declaration is KEPT, so its side effect runs in both
-    modes (the CLI `generate` rejects it as `DECLARATION_GRAMMAR`; the strict
-    build refuses independently of `generate`).
+    modes. The option VALUES are validated too (non-empty path/value/prefix,
+    no trailing separator in `prefix`, `type` one of `static`/`factory`/`bare`,
+    `keyCodec` only with a factory and a non-empty `string`/`number` tuple,
+    scope name/parent/target non-empty): a statically invalid value such as
+    `defineTestId('app.root', { value: '' })` fails with `SIDE_EFFECT` and the
+    declaration is KEPT, so the runtime error it would throw runs in both
+    modes (the CLI `generate` rejects it with exit 2; the strict build
+    refuses independently of `generate`).
 - **JSX spreads and forwarding.** A statically readable spread is checked key
   by key: an inline object literal (or a `const`-bound one) with a statically
   known key equal to the policed attribute — in any case — is `RAW_ATTRIBUTE`;
@@ -305,10 +324,15 @@ export default defineConfig({
   DOM ELEMENT (a lowercase JSX tag) the boundary is explicit — an opaque spread
   there can carry the policed attribute under a runtime-computed key that no
   artifact scan can see (`['data','testid'].join(...)` passed through a
-  component): only a statically readable object literal (checked key by key)
-  or a REST binding from a destructuring (`const { id, ...rest } = props;
-  <button {...rest}>`, whose own later writes are still checked) is allowed;
-  anything else on a DOM element fails with `UNSAFE_SPREAD` and `file:line:col`.
+  component): only a statically readable object literal (checked key by key,
+  NESTED spreads included — an opaque nested spread inside the literal,
+  `{...{ title: 'safe', ...attrs }}`, is `UNSAFE_SPREAD` too) or a REST binding
+  from a destructuring that BINDS THE RESERVED ATTRIBUTE OUT
+  (`const { 'data-testid': _testId, ...rest } = props; <button {...rest}>`; with
+  a configured custom `attribute` the bound key is the DOM property name,
+  `el.propertyName ?? el.name`) is allowed — a rest that does not bind it out
+  still carries it and fails. The rest's own later writes are still checked.
+  Anything else on a DOM element fails with `UNSAFE_SPREAD` and `file:line:col`.
   For deliberate forwarding through a component, project the props or pass a
   helper verified separately (spread order, getters, `ref`, handlers, ARIA;
   control fixture `dom-spread-forward-control`). Do not rely on
@@ -344,12 +368,16 @@ export default defineConfig({
   imports, `import.meta.glob(...)` and template/concatenated `import()` with a
   static directory prefix. A file Vite never loads is not analysed. A special
   query import (`?raw`, `?url`, `?inline`, `?worker`) of a module carrying
-  test-metadata markers (a `defineTestId`/`defineTestIdScope` call, a stamp
-  helper call, the generated registry, or the quoted attribute name) — even
-  alongside a normal import of the same file — fails as `UNANALYZED_MODULE`
-  because the raw copy ships verbatim; a `?raw` import of a SAFE module (no
-  markers) keeps Vite's semantics and passes (`raw-safe-module`); a plain
-  `?v=1` on a script `src` is cache busting. There is
+  test-metadata markers — even alongside a normal import of the same file —
+  fails as `UNANALYZED_MODULE` because the raw copy ships verbatim. Markers are
+  STRUCTURAL, not name-based: a package-helper import used beyond its binding
+  (including an alias `defineTestId as declare` or a namespace member call), a
+  generated-registry import, a JSX attribute with the policed name, or a string
+  literal equal to the attribute / containing an HTML tag that carries it. A
+  local function merely NAMED like a helper (`function factory() {}`) is not a
+  marker. A `?raw` import of a SAFE module (no markers) keeps Vite's semantics
+  and passes (`raw-safe-module`); a plain `?v=1` on a script `src` is cache
+  busting. There is
   no `allow` list in 1.1.0: import the module normally, or drop the query.
 - **FAILS the strict build (with `file:line:col`) on:** a raw attribute in JSX
   or HTML or a statically readable spread key naming it (`RAW_ATTRIBUTE`);
@@ -386,9 +414,10 @@ export default defineConfig({
   ```ts
   const hasTestIdAttr = (html: string): boolean => {
     // Raw-text elements hold text, never markup: a tag spelled inside
-    // <textarea>/<title>/<style>/<script>/<xmp>/<iframe>/<noembed>/<noframes>/<noscript>
-    // is not an attribute use; <plaintext> has no close tag, the rest is text.
-    const rawText = /^(textarea|title|style|script|xmp|iframe|noembed|noframes|noscript)$/i;
+    // <textarea>/<title>/<style>/<script>/<xmp>/<iframe>/<noembed>/<noframes> is not
+    // an attribute use; <noscript> IS scanned (scripting disabled parses it as
+    // DOM); <plaintext> has no close tag, the rest is text.
+    const rawText = /^(textarea|title|style|script|xmp|iframe|noembed|noframes)$/i;
     for (let i = html.indexOf('<'); i !== -1; i = html.indexOf('<', i + 1)) {
       if (html.startsWith('<!--', i)) { const e = html.indexOf('-->', i + 4); if (e === -1) return false; i = e + 2; continue; }
       if (!/[a-zA-Z]/.test(html[i + 1] ?? '')) continue;
@@ -406,7 +435,14 @@ export default defineConfig({
         if (attr[1].toLowerCase() === 'data-testid') return true;
       const lower = name.toLowerCase();
       if (lower === 'plaintext') return false;
-      if (rawText.test(name)) { const c = html.toLowerCase().indexOf(`</${lower}`, end + 1); if (c === -1) return false; i = c - 1; continue; }
+      if (rawText.test(name)) {
+        // The close must be a REAL `</name>`: `</textarea-preview>` is a different tag.
+        const hay = html.toLowerCase();
+        let c = hay.indexOf(`</${lower}`, end + 1);
+        while (c !== -1 && !/[\s/>]/.test(hay[c + 2 + lower.length] ?? '')) c = hay.indexOf(`</${lower}`, c + 1);
+        if (c === -1) return false;
+        i = c - 1; continue;
+      }
       i = end;
     }
     return false;
@@ -430,7 +466,10 @@ export default defineConfig({
   An inline module script joins the graph with its static imports; a chunk
   string literal that writes a tag carrying the attribute to an HTML SINK
   (`innerHTML`/`outerHTML`, `insertAdjacentHTML`, `document.write`) is refused
-  (`RETAINED_ATTRIBUTE`) — a TEXT sink (`textContent`) renders the string as
+  (`RETAINED_ATTRIBUTE`) — including a literal reached through a local `const`
+  binding in the same module (`const markup = '<p data-testid="…">…';
+  el.insertAdjacentHTML('beforeend', markup)`), in inline module scripts and
+  in analysed sources alike — a TEXT sink (`textContent`) renders the string as
   text and passes (`html-inline-module-textcontent-string` vs
   `html-inline-module-html-string`). Artifact contract: production HTML/JS/CSS/lazy chunks
   contain no test DOM attributes, values, prefixes, registry keys, scope

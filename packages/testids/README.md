@@ -370,9 +370,12 @@ one of:
 - a factory call whose origin is one of the above: `retryId(key)`,
   `ids.app.retry(key)`, `defineTestId('a.b', { type: 'factory' })(key)`.
 
-A registry read must be a fully static member path: `ids.app.root` is fine,
-`ids.app[pick()]` (a computed segment, a call, an opaque alias) is refused with
-`SIDE_EFFECT`. A **key inside a factory call** must be a primitive literal or an
+A registry read must be a fully static member path: `ids.app.root` is fine;
+a computed segment, a call, a dynamic index or an opaque alias anywhere on the
+path (`ids.app[pick()]`, `ids.app.retry(key())[0]`) is refused with
+`SIDE_EFFECT` - the only call allowed is the factory call in the stamp's top
+position (`ids.app.retry(key)`). The codec of a factory is resolved by the LEAF
+segment (`ids.app.beta`), not by the first scheme in the namespace. A **key inside a factory call** must be a primitive literal or an
 already-initialized local binding / parameter of a primitive type
 (`string | number | boolean` or a literal union) - so
 `const key = row.id; <button {...testIdProps(ids.app.retry(key))}>` is the
@@ -391,12 +394,19 @@ codec call with the wrong arity or a wrongly typed segment - is refused with
 `SIDE_EFFECT` before the stamp is removed. A `const`-bound literal key needs no
 further proof. Any other dynamic key must be provably initialized before the
 stamp reads it (a binding the enclosing call runs before its declaration is
-refused), and a `string`-typed key - a `string` still admits `''` and
+refused - TDZ, also through a `const` alias of the call, `const launch =
+render; launch()`; controls: declare before the call, or pass the key as a
+parameter), and a `string`-typed key - a `string` still admits `''` and
 whitespace - needs a **recognizable guard**: an `if` before the stamp whose test
 checks emptiness whitespace-aware (`!key.trim()`, `key.trim() === ''`,
-`key.trim().length === 0`) and whose branch throws or returns. The guard is
-app code: it survives and runs in BOTH modes, so an invalid key throws in
-production too instead of rendering. The public factories keep their current
+`key.trim().length === 0`) and whose branch throws or returns. The guard must
+be UNCONDITIONAL (only blocks between the `if` and the stamp's container) and
+the checked binding must be IMMUTABLE (`const` or a parameter; a `let`
+reassigned after the guard does not count). The guard is app code: it survives
+and runs in BOTH modes, so an invalid key throws in production too instead of
+rendering. A `keyCodec` `number` segment must be provably finite
+(`NaN`/`Infinity` are invalid): a literal is checked, a dynamic value needs a
+recognizable `Number.isFinite(x)` guard in the same unconditional position. The public factories keep their current
 runtime behavior and the wire format of valid IDs is unchanged. For composite
 keys (`keyCodec`) compute the key outside the JSX
 (`const key = \`${symbol}-\${point.openTime}\``) and pass the binding; a
@@ -406,7 +416,12 @@ only inside stamps.
 A `defineTestId` / `defineTestIdScope` declaration is validated with the CLI
 grammar before it is removed: an option that runs code at module evaluation
 (`defineTestId('app.root', { note: note() })`) is refused with `SIDE_EFFECT` and
-the declaration is KEPT, so its side effect runs in both modes.
+the declaration is KEPT, so its side effect runs in both modes; the option
+VALUES are validated too (non-empty path/value/prefix, no trailing separator in
+`prefix`, `type` one of `static`/`factory`/`bare`, `keyCodec` only with a
+factory, scope fields non-empty) - a statically invalid value such as
+`defineTestId('app.root', { value: '' })` is refused the same way (the CLI
+`generate` exits 2; the strict build refuses independently).
 
 ### JSX spreads and forwarding
 
@@ -422,10 +437,15 @@ forwarding is legitimate, and the emitted artifacts are scanned for the
 attribute name instead (`RETAINED_ATTRIBUTE`). On a **DOM element** (a
 lowercase JSX tag) the boundary is explicit, because an opaque spread there can
 carry the policed attribute under a runtime-computed key that no artifact scan
-can see: only a statically readable object literal (checked key by key) or a
-rest binding from a destructuring (`const { id, ...rest } = props;
-<button {...rest}>` - its own later writes are still checked) is allowed;
-anything else on a DOM element is refused with `UNSAFE_SPREAD` and coordinates.
+can see: only a statically readable object literal (checked key by key, nested
+spreads included - an opaque nested spread inside the literal,
+`{...{ title: 'safe', ...attrs }}`, is refused too) or a rest binding from a
+destructuring that BINDS THE RESERVED ATTRIBUTE OUT
+(`const { 'data-testid': _testId, ...rest } = props; <button {...rest}>`; with a
+custom `attribute` the bound key is the DOM property name) is allowed - a rest
+that does not bind it out still carries it and is refused; its own later writes
+are still checked. Anything else on a DOM element is refused with
+`UNSAFE_SPREAD` and coordinates.
 Forward through a component instead, and verify your helper separately (spread
 order, getters, `ref`, handlers, ARIA). Do not rely on mutation-through-rest
 tricks: they are not analysed and predictably fail as `RAW_ATTRIBUTE` or
@@ -459,12 +479,15 @@ All diagnostics carry `file:line:col`:
   appears (as a quoted literal) in an emitted chunk;
 - `UNANALYZED_MODULE` - the bundle carries an application module the analysis
   could not read. A verbatim query import (`?raw`, `?url`, `?inline`, `?worker`)
-  of a module carrying test-metadata markers (a `defineTestId` declaration, a
-  stamp helper call, the generated registry, or the quoted attribute name)
-  fails - the raw copy would ship unstripped, even when the same file is also
-  imported normally. A `?raw` import of a SAFE module (no markers) keeps Vite's
-  semantics and passes; a plain cache-busting query (`?v=1`) is an ordinary
-  import.
+  of a module carrying test-metadata markers fails - the raw copy would ship
+  unstripped, even when the same file is also imported normally. Markers are
+  STRUCTURAL, not name-based: a package-helper import used beyond its binding
+  (an alias `defineTestId as declare` counts), a generated-registry import, a
+  JSX attribute with the policed name, or a string literal equal to the
+  attribute / containing an HTML tag that carries it; a local function merely
+  NAMED like a helper is not a marker. A `?raw` import of a SAFE module (no
+  markers) keeps Vite's semantics and passes; a plain cache-busting query
+  (`?v=1`) is an ordinary import.
 
 ### Registries, module evaluation, artifacts
 
@@ -517,10 +540,13 @@ All diagnostics carry `file:line:col`:
   query on a script `src` (`?v=1`) is cache busting; Vite's special queries keep
   the file out of the analysed graph on purpose and fail as `UNANALYZED_MODULE`.
   An inline module script joins the graph with its static imports, and an
-  inline module (or any emitted chunk string literal) that writes a literal tag
-  carrying the attribute to an HTML SINK (`innerHTML`/`outerHTML`,
-  `insertAdjacentHTML`, `document.write`) is refused as `RETAINED_ATTRIBUTE`; a
-  TEXT sink (`textContent`) renders the same string as text, so it passes.
+  inline module (or any emitted chunk string literal, including one reached
+  through a local `const` binding in the same module:
+  `const markup = '<p data-testid="…">…'; el.insertAdjacentHTML(…, markup)`)
+  that writes a literal tag carrying the attribute to an HTML SINK
+  (`innerHTML`/`outerHTML`, `insertAdjacentHTML`, `document.write`) is refused
+  as `RETAINED_ATTRIBUTE`; a TEXT sink (`textContent`) renders the same string
+  as text, so it passes.
 - Source maps never return removed text: `sourcesContent` is nulled, `names`
   is cleared and every mapping segment's name index is rewritten so the map
   stays decodable - external `.map` assets (string OR binary `Uint8Array`
