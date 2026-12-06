@@ -36,6 +36,10 @@
       "types": "./lib/testIds/registry.d.ts",
       "default": "./lib/testIds/registry.js"
     },
+    "./testIds/stamp": {
+      "types": "./lib/testIds/stamp.d.ts",
+      "default": "./lib/testIds/stamp.js"
+    },
     "./testids": {
       "types": "./lib/testids.d.ts",
       "default": "./lib/testids.js"
@@ -129,7 +133,11 @@
     "playwright-core": ">= 1.65.x"
   },
   "peerDependenciesMeta": {
-    "@playwright/test": { "optional": true },
-    "playwright-core": { "optional": true }
+    "@playwright/test": {
+      "optional": true
+    },
+    "playwright-core": {
+      "optional": true
+    }
   }
 }

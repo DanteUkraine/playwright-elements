@@ -16,5 +16,6 @@
 export * from './builder';
 export * from './selectors';
 export * from './registry';
+export * from './stamp';
 // Re-export for convenience (these are already exported via * but being explicit)
 export { unsafeId, ns, assertNoPrefixCollisions } from './builder';

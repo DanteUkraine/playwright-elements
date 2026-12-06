@@ -12,6 +12,7 @@
   "sideEffects": false,
   "files": [
     "lib",
+    "macro.d.ts",
     "README.md",
     "AGENTS.md",
     "LICENSE"
@@ -37,11 +38,18 @@
       "types": "./lib/registry.d.ts",
       "default": "./lib/registry.js"
     },
+    "./macro": {
+      "types": "./macro.d.ts"
+    },
     "./vite": {
       "types": "./lib/vite/index.d.ts",
       "default": "./lib/vite/index.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./stamp": {
+      "types": "./lib/stamp.d.ts",
+      "default": "./lib/stamp.js"
+    }
   },
   "bin": {
     "generate-registry": "./lib/cli/generate-registry.js"
