@@ -64,6 +64,32 @@ purpose. The migration block at the end says what to adjust.
   assumed safe. The same pass stopped matching bindings by NAME: a local `const
   props` in another function is a different object, so a write to it no longer
   refuses a provable spread.
+- **The position model counts every preceding argument.** The tuple spread was
+  numbered from zero, so `decorate(false, ...args)` with
+  `const args = [props, key] as const` handed `props` to parameter 1 while the
+  verdict was read at parameter 0: the flag was judged, the object was written,
+  and production rendered `data-testid="prefixed-tuple"` from a build that
+  exited 0. Positions are now counted left to right with every preceding
+  argument accounted for (an argument after a spread of unknowable length is
+  refused), a container is followed at ANY depth
+  (`const holder = { inner: { props } }; holder.inner.props[key] = …`), an alias
+  bound by ASSIGNMENT is the same object (`let alias: typeof props;
+  alias = props`), and an optional call (`decorate?.(props, key)`,
+  `props.update?.(key)`, `inner?.(first)`) is judged exactly like the plain form.
+- **A second installed copy of the package is the same runtime.** `npm install
+  pe-copy@file:…tgz` installs a physically different copy of the package under a
+  folder that is not its name; both copies declare
+  `name: "@playwright-elements/testids"`. The production audit recognized only
+  the copy the plugin was loaded from, so `import { stampId } from
+  'pe-copy/stamp'` built with exit 0 and rendered `pe1.*`. A module now belongs
+  to the package by its MANIFEST NAME, in every installed copy, and the
+  diagnostic names the copy that shipped.
+- **A `?raw` copy of a module outside the Vite root ships the stamp source.**
+  The verbatim audit skipped every module whose path left the root, so an app at
+  `root: 'app'` reading `../shared/Stamped.tsx?raw` shipped the source of
+  `<b {...testIdProps('review.sharedSecret')}>` with exit 0. Vite bundles what
+  it reads; the root is not the boundary of the artifact, and the diagnostic
+  names the shared file and the import that pulled it in.
 - **The production audit follows the resolution and the finished graph.** The
   specifier-text audit missed two routes into the codec: a `resolve.alias` entry
   with a RegExp `find` (there is no alias text to search for) and a virtual

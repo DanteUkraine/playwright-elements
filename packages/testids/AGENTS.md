@@ -160,15 +160,24 @@ and the plugin, so generator and transformer always agree):
   a store, `arguments`, an unresolved call), or is re-entered through a cycle
   does not — and by the argument index otherwise, so a rest parameter maps
   `items[1]` onto the SECOND argument. EVERY position is judged, not only the
-  first: `decorate(props, props, attr)` writes the second one. So is every way
-  the object can travel: a TUPLE spread keeps the indices its elements carry
-  (`const args = [props, key] as const; decorate(...args)`), a spread this
-  analysis cannot enumerate is refused outright, a CONTAINER that stores the
-  object is followed (`const holder = { props }; holder.props[key] = …
-  mutates props, `holder.other = …` does not), and a method call on the object
-  is judged through `this` inside the callee (`update() { Reflect.set(this, key,
-  …) }`, `this[key] = …`, `return this`), where `this` is the receiver —
-  argument 0. Bindings are matched by IDENTITY (the symbol the checker resolves),
+  first: `decorate(props, props, attr)` writes the second one, and the positions
+  are counted LEFT TO RIGHT with every preceding argument accounted for, so
+  `decorate(false, ...args)` hands the object to parameter 1 — the position the
+  callee writes — not to the flag. So is every way the object can travel: a
+  TUPLE spread keeps the indices its elements carry after that offset
+  (`const args = [props, key] as const; decorate(false, ...args)`), a spread
+  this analysis cannot enumerate is refused outright (as is any argument after
+  it: its position is unknowable), a CONTAINER that stores the object is
+  followed at any depth (`const holder = { inner: { props } };
+  holder.inner.props[key] = …` mutates props, `holder.other = …` does not), an
+  alias bound by ASSIGNMENT is the same object (`let alias: typeof props;
+  alias = props; alias[key] = …`, and `holder.inner = { props }` stores it), and
+  a method call on the object is judged through `this` inside the callee
+  (`update() { Reflect.set(this, key, …) }`, `this[key] = …`, `return this`),
+  where `this` is the receiver — argument 0. An OPTIONAL call is a call
+  (`decorate?.(props, key)`, `props.update?.(key)`, `inner?.(first)`): nothing
+  here can prove the callee is undefined, so it is judged exactly like the plain
+  form. Bindings are matched by IDENTITY (the symbol the checker resolves),
   not by name: a local `const props` in another function is a different object,
   so a write to it cannot refuse the spread, while the same binding in the same
   scope is still judged. The strict lane keeps its own published contract for
@@ -261,15 +270,22 @@ and the plugin, so generator and transformer always agree):
   it that is not `/strippable`, `/selectors` or what those import (`attribute`)
   fails with `MACRO_RUNTIME_IMPORT` — which is how a virtual module another
   plugin resolves to the package runtime (`resolveId` returning
-  `this.resolve('@playwright-elements/testids/stamp', …)`) is caught. The
-  diagnostic names the importing module and the specifier that resolved there,
-  read from its own import statement, because that is the line to change. A
-  verbatim query copy is judged too: a `?raw`/`?url`/
+  `this.resolve('@playwright-elements/testids/stamp', …)`) is caught. A module
+  belongs to the package by its MANIFEST NAME, not by its directory: a second
+  copy installed from the same tarball under another alias
+  (`npm install pe-copy@file:…tgz`, then `import … from 'pe-copy/stamp'`) is
+  the same runtime in a different folder, and the diagnostic names that folder.
+  The diagnostic names the importing module and the specifier that resolved
+  there, read from its own import statement, because that is the line to
+  change. A verbatim query copy is judged too: a `?raw`/`?url`/
   `?inline` import of a module carrying test metadata fails a stripping build
   with `UNANALYZED_MODULE` at the IMPORT site — the macro callee is an ambient
   global, so a CALL to `testIdProps(...)` is the marker, while a visible label
   spelling `Example testIdProps(example)` is a JSX text node and a `?raw` copy of
-  a marker-free module keeps Vite's semantics. The plugin option
+  a marker-free module keeps Vite's semantics. A `?raw` copy of a module OUTSIDE
+  the Vite root (`root: 'app'` reading `../shared/Stamped.tsx?raw`) is the same
+  leak and is refused the same way: Vite bundles what it reads, and the root is
+  not the boundary of the artifact. The plugin option
   `registry` (default `src/testIds/registry.generated.ts`) names the generated
   file: it is excluded from the legacy scan and is the path the audit matches.
 - Legacy `defineTestId`/`defineTestIdScope` in any scanned source fails BOTH
@@ -634,7 +650,10 @@ export default defineConfig({
   static directory prefix. A file Vite never loads is not analysed. A special
   query import (`?raw`, `?url`, `?inline`, `?worker`) of a module carrying
   test-metadata markers — even alongside a normal import of the same file —
-  fails as `UNANALYZED_MODULE` because the raw copy ships verbatim. Markers are
+  fails as `UNANALYZED_MODULE` because the raw copy ships verbatim. The Vite root
+  is not the boundary: a `?raw` import of a module OUTSIDE it (`root: 'app'`
+  reading `../shared/Stamped.tsx?raw`) ships the same text and fails the same
+  way, named relative to the root (`../shared/Stamped.tsx`). Markers are
   STRUCTURAL, not name-based: a package-helper NAME used beyond its binding -
   directly imported, aliased (`defineTestId as declare`), a namespace member
   call, or reached through SUPPORTED re-export chains (`export { defineTestId as

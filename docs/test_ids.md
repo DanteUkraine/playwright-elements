@@ -361,7 +361,10 @@ is refused like the literal specifier, and the diagnostic names the alias and it
 target. The finished module graph is audited as well, so a specifier the source
 never spells — a `virtual:stamp-runtime` another plugin resolves to the package
 with `resolveId` — is refused too, with the importing module and the specifier
-that resolved there. The only package runtime a production
+that resolved there. A module belongs to the package by its manifest NAME, not
+its folder, so a second copy installed from the same tarball under another alias
+(`npm install pe-copy@file:…tgz`, then `import { stampId } from 'pe-copy/stamp'`)
+is refused as the same runtime, and the diagnostic names that copy. The only package runtime a production
 module may import is `/strippable` (the strip helper) or `/selectors`. Set the
 `registry` plugin option when the CLI writes the registry elsewhere (default
 `src/testIds/registry.generated.ts`); that file is excluded from the legacy scan
@@ -475,7 +478,9 @@ const locationId = defineTestId('weather.locationName');
   the attribute / containing an HTML tag that carries it; a local function
   merely NAMED like a helper is not a marker. A `?raw` import of a safe module (no markers) keeps
   Vite's semantics and passes, and a plain cache-busting query (`?v=1`) is an
-  ordinary import.
+  ordinary import. The Vite root is not the boundary: a `?raw` import of a
+  module outside it (`root: 'app'` reading `../shared/Stamped.tsx?raw`) ships
+  the same text and is refused the same way.
 - **The narrow stamp contract.** A stamp is `{...testIdProps(id)}` (plus an
   optional attribute name equal to the configured `attribute`) or
   `attr={testIdValue(id)}`. The ID must be a primitive literal, a

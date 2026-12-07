@@ -407,7 +407,11 @@ in code; the DOM check covers the instances actually rendered.
   target. The finished module graph is audited too, so a specifier the source
   never spells (`virtual:stamp-runtime`, resolved to the package by another
   plugin's `resolveId`) is refused as well, with the importing module and the
-  specifier that resolved there.
+  specifier that resolved there. A module belongs to the package by its
+  manifest NAME, not its folder: a second copy installed from the same tarball
+  under another alias (`npm install pe-copy@file:…tgz`,
+  `import { stampId } from 'pe-copy/stamp'`) is the same runtime, and the
+  diagnostic names that copy.
 - A stamp in a file that no referenced tsconfig includes is
   `MACRO_OUT_OF_PROJECT` in BOTH lanes: the registry is generated from the
   project, so the build refuses to invent an ID the registry cannot contain.
@@ -830,7 +834,9 @@ All diagnostics carry `file:line:col`:
   literal equal to the attribute / containing an HTML tag that carries it; a
   local function merely NAMED like a helper is not a marker. A `?raw` import of a SAFE module (no
   markers) keeps Vite's semantics and passes; a plain cache-busting query
-  (`?v=1`) is an ordinary import.
+  (`?v=1`) is an ordinary import. The Vite root is not the boundary: a `?raw`
+  import of a module OUTSIDE it (`root: 'app'` reading
+  `../shared/Stamped.tsx?raw`) ships the same text and is refused the same way.
 
 ### Registries, module evaluation, artifacts
 
