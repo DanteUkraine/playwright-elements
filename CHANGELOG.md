@@ -52,6 +52,26 @@ purpose. The migration block at the end says what to adjust.
   and a TSX module Vite really bundles outside the tsconfig gets the same spread
   verdict instead of returning before it. A `for-of` key in the iterable header
   is `MACRO_KEY_BINDING`: the right-hand side runs before the binding exists.
+- **Every route the object takes into a call is judged, by binding.** A spread
+  object mutated through a callee was followed only at the FIRST argument and
+  only as a bare name, so four shapes shipped `data-testid` from a build that
+  exited 0: the same object in a second position (`decorate(props, props, key)`),
+  a tuple spread (`decorate(...args)` with `const args = [props, key] as const`),
+  a container that stores it (`const holder = { props }; holder.props[key] = …`)
+  and a method writing its own receiver (`update() { Reflect.set(this, key, …) }`).
+  All positions, tuple indices, container members and `this` are judged now, and
+  an import/member path the analysis cannot enumerate is refused instead of
+  assumed safe. The same pass stopped matching bindings by NAME: a local `const
+  props` in another function is a different object, so a write to it no longer
+  refuses a provable spread.
+- **The production audit follows the resolution and the finished graph.** The
+  specifier-text audit missed two routes into the codec: a `resolve.alias` entry
+  with a RegExp `find` (there is no alias text to search for) and a virtual
+  module another plugin resolves with `resolveId` to the package runtime. Both
+  built with exit 0 and rendered `pe1.*` in production. The audit now judges the
+  modules that really entered the graph (`getModuleIds`), refusing any package
+  module that is not `/strippable`, `/selectors` or what those import, and it
+  names the importing module and the specifier that resolved there.
 - **The forwarding helper is rewritten by binding and by supported form.** A
   local parameter that spelled an imported alias is no longer given the lane's
   arguments, only the one-argument `omitTestIdAttribute(props)` is accepted on a
@@ -159,6 +179,15 @@ purpose. The migration block at the end says what to adjust.
   empty parts are dropped.
 - The strict build fails where `1.1.0-rc1` passed. That is the intended
   contract.
+
+### Known limitations of the strict lane
+
+The strict rewrite and its runtime guard still disagree on three shapes, so a
+production build passes while the `PE_TESTIDS=on` lane throws at render time: a
+key destructured and then reassigned, a guard that shadows `Number.isFinite`
+with a local of that name, and a key read before its initialization through a
+function. Do not rely on strict mode covering those shapes until they are closed;
+macro mode is unaffected (its key contract is judged in both lanes).
 
 ### Migration from 1.1.0-rc1
 

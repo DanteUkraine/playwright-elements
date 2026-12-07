@@ -323,8 +323,18 @@ a.title = … }`), cannot add the attribute and keeps the spread provable, while
 one that writes a key it cannot read (`function decorate(o, name) { o[name] =
 … }`) or hands the object on to code the analysis never sees is a write. A rest
 parameter maps a static element index onto the ARGUMENT, so `items[1][key]`
-writes the second argument. Ordinary props and the order they are evaluated in
-are untouched, and on a component an opaque spread stays legal prop forwarding. The
+writes the second argument. Every POSITION counts — `decorate(props, props, key)`
+writes the second argument — and so does every way the object travels: a tuple
+spread keeps the indices its elements carry (`const args = [props, key] as const;
+decorate(...args)`), a spread the analysis cannot enumerate is refused, a
+container that stores the object is followed (`const holder = { props };
+holder.props[key] = …` writes `props`), and a method call on the object is judged
+through `this` inside the callee (`update() { Reflect.set(this, key, …) }`).
+Bindings are matched by IDENTITY, not by name: a local `const props` in another
+function is a different object, so writing to it cannot refuse the spread, while
+a write to the same binding is still judged. Ordinary props and the order they
+are evaluated in are untouched, and on a component an opaque spread stays legal
+prop forwarding. The
 verified form is the ONE-argument helper, and the adapter writes the lane's
 verdict into that call — `{...omitTestIdAttribute(rest)}` becomes
 `omitTestIdAttribute(rest, void 0, true)` while stripping and `..., false` in the
@@ -345,8 +355,13 @@ one that imports the package root, the stamp runtime or the builders fails with
 `MACRO_RUNTIME_IMPORT` — the registry ships the codec and the path table and the
 CJS package entry ships the whole runtime. The audit matches the RESOLVED
 target: a `resolve.alias` entry that renames the subpath
-(`'@stampRuntime' -> '@playwright-elements/testids/stamp'`) is refused like the
-literal specifier, and the diagnostic names the alias and its target. The only package runtime a production
+(`'@stampRuntime' -> '@playwright-elements/testids/stamp'`), or a RegExp `find`
+(`{ find: /^@runtime$/, replacement: '@playwright-elements/testids/stamp' }`),
+is refused like the literal specifier, and the diagnostic names the alias and its
+target. The finished module graph is audited as well, so a specifier the source
+never spells — a `virtual:stamp-runtime` another plugin resolves to the package
+with `resolveId` — is refused too, with the importing module and the specifier
+that resolved there. The only package runtime a production
 module may import is `/strippable` (the strip helper) or `/selectors`. Set the
 `registry` plugin option when the CLI writes the registry elsewhere (default
 `src/testIds/registry.generated.ts`); that file is excluded from the legacy scan

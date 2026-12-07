@@ -159,8 +159,20 @@ and the plugin, so generator and transformer always agree):
   (`function decorate(o, name) { o[name] = … }`), hands the object on (a return,
   a store, `arguments`, an unresolved call), or is re-entered through a cycle
   does not — and by the argument index otherwise, so a rest parameter maps
-  `items[1]` onto the SECOND argument. The strict lane keeps its own published
-  contract for calls (the artifact scan); see §5.
+  `items[1]` onto the SECOND argument. EVERY position is judged, not only the
+  first: `decorate(props, props, attr)` writes the second one. So is every way
+  the object can travel: a TUPLE spread keeps the indices its elements carry
+  (`const args = [props, key] as const; decorate(...args)`), a spread this
+  analysis cannot enumerate is refused outright, a CONTAINER that stores the
+  object is followed (`const holder = { props }; holder.props[key] = …
+  mutates props, `holder.other = …` does not), and a method call on the object
+  is judged through `this` inside the callee (`update() { Reflect.set(this, key,
+  …) }`, `this[key] = …`, `return this`), where `this` is the receiver —
+  argument 0. Bindings are matched by IDENTITY (the symbol the checker resolves),
+  not by name: a local `const props` in another function is a different object,
+  so a write to it cannot refuse the spread, while the same binding in the same
+  scope is still judged. The strict lane keeps its own published contract for
+  calls (the artifact scan); see §5.
 - Path grammar (`validateStampPath`): dot-separated segments, each
   `[a-z][a-zA-Z0-9]*`; no empty segments; `constructor`/`prototype`/`__proto__`
   reserved; ≤32 segments, ≤256 chars. File name/line/scan order never matter.
@@ -241,7 +253,18 @@ and the plugin, so generator and transformer always agree):
   `resolve.alias` entry (`'@stampRuntime' ->
   '@playwright-elements/testids/stamp'`) and an alias pointing straight into the
   installed package are both `MACRO_RUNTIME_IMPORT`, and the diagnostic names the
-  alias and its target. A verbatim query copy is judged too: a `?raw`/`?url`/
+  alias and its target. A RegExp `find`
+  (`{ find: /^@runtime$/, replacement: '@playwright-elements/testids/stamp' }`)
+  has no text to search for, so such a rule makes every plain module interesting
+  instead of being skipped. Resolution also covers what the source never spells:
+  the FINISHED module graph (`getModuleIds`) is audited, and a package module in
+  it that is not `/strippable`, `/selectors` or what those import (`attribute`)
+  fails with `MACRO_RUNTIME_IMPORT` — which is how a virtual module another
+  plugin resolves to the package runtime (`resolveId` returning
+  `this.resolve('@playwright-elements/testids/stamp', …)`) is caught. The
+  diagnostic names the importing module and the specifier that resolved there,
+  read from its own import statement, because that is the line to change. A
+  verbatim query copy is judged too: a `?raw`/`?url`/
   `?inline` import of a module carrying test metadata fails a stripping build
   with `UNANALYZED_MODULE` at the IMPORT site — the macro callee is an ambient
   global, so a CALL to `testIdProps(...)` is the marker, while a visible label
@@ -574,6 +597,14 @@ export default defineConfig({
   `RAW_ATTRIBUTE` or `UNSAFE_SPREAD`.
   Attribute names and keys are compared as the DOM compares them
   (`DATA-TESTID` counts).
+- **Open blockers in the strict lane** (recorded, NOT fixed): the rewrite and
+  the runtime guard still disagree on three shapes, so a production build
+  passes while the `PE_TESTIDS=on` E2E lane throws at render time — a key
+  destructured and then reassigned, a guard that shadows `Number.isFinite` with
+  a local of that name, and a key read before its initialization through a
+  function. Do not ship strict mode with a guarantee that covers those shapes
+  until they are closed; macro mode is unaffected (its key contract is judged by
+  the project analysis in both lanes).
 - **Registries and module evaluation.** A hand-written registry needs positive
   evidence: an object/array literal of statically named plain data or
   package-builder calls (`sid`/`factory`/`bareFactory`/`unsafeId`/`ns`/

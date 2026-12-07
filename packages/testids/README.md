@@ -400,6 +400,14 @@ in code; the DOM check covers the instances actually rendered.
   Set `registry` on the plugin when the CLI writes the registry elsewhere
   (default `src/testIds/registry.generated.ts`); that file is excluded from the
   legacy scan and is the path the import audit matches.
+  The audit follows the RESOLUTION, not the spelling: a `resolve.alias` entry —
+  keyed by string or by RegExp (`{ find: /^@runtime$/, replacement:
+  '@playwright-elements/testids/stamp' }`) — and an alias pointing into the
+  installed package are refused, and the diagnostic names the alias and its
+  target. The finished module graph is audited too, so a specifier the source
+  never spells (`virtual:stamp-runtime`, resolved to the package by another
+  plugin's `resolveId`) is refused as well, with the importing module and the
+  specifier that resolved there.
 - A stamp in a file that no referenced tsconfig includes is
   `MACRO_OUT_OF_PROJECT` in BOTH lanes: the registry is generated from the
   project, so the build refuses to invent an ID the registry cannot contain.
@@ -429,8 +437,18 @@ in code; the DOM check covers the instances actually rendered.
   the callee is a function this program declares: a helper that only reads the
   object, or writes a key it spells, keeps the spread provable, and one that
   writes a key it cannot read (`function decorate(o, name) { o[name] = … }`) or
-  hands the object on does not. Ordinary props and the order they are evaluated
-  in are untouched. On a component an opaque spread stays legal prop forwarding.
+  hands the object on does not. Every POSITION counts (`decorate(props, props,
+  key)` writes the second argument), and so does every way the object travels: a
+  tuple spread keeps its indices (`const args = [props, key] as const;
+  decorate(...args)`), a spread the analysis cannot enumerate is refused, a
+  container that stores the object is followed (`const holder = { props };
+  holder.props[key] = …` writes `props`), and a method call on the object is
+  judged through `this` inside the callee (`update() { Reflect.set(this, key, …)
+  }`). Bindings are matched by IDENTITY, not by name: a local `const props` in
+  another function is a different object, so writing to it cannot refuse the
+  spread, while a write to the same binding is still judged. Ordinary props and
+  the order they are evaluated in are untouched. On a component an opaque spread
+  stays legal prop forwarding.
 - The verified form is `{...omitTestIdAttribute(rest)}` with EXACTLY one
   argument, and the adapter writes the lane's verdict into the call
   (`rest, void 0, true` in a stripping build, `false` in the E2E lane): the
