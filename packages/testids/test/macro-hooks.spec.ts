@@ -197,7 +197,9 @@ test.describe('macro buildEnd: the production graph may not depend on the test r
   const runBuildEnd = async (root: string, ids: readonly string[], plugin: TestIdsVitePlugin): Promise<string | undefined> => {
     const reported: string[] = [];
     try {
-      plugin.buildEnd.call({
+      // The hook is awaited like the bundler awaits it: `buildEnd` resolves the
+      // module graph through `this.resolve`, which is asynchronous.
+      await plugin.buildEnd.call({
         getModuleIds: () => ids,
         error(message: string | { message: string }): never {
           const text = typeof message === 'string' ? message : message.message;

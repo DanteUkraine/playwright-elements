@@ -34,7 +34,7 @@ test.afterEach(() => {
 });
 
 /** Runs `buildEnd` with a stub bundler context, returning the reported message. */
-const runBuildEnd = (root: string, ids: readonly string[]): string | undefined => {
+const runBuildEnd = async (root: string, ids: readonly string[]): Promise<string | undefined> => {
   const plugin = testIdsPlugin({ strip: 'strict' });
   plugin.configResolved({ root });
   const reported: string[] = [];
@@ -46,7 +46,9 @@ const runBuildEnd = (root: string, ids: readonly string[]): string | undefined =
     },
   };
   try {
-    plugin.buildEnd.call(context);
+    // Awaited the way the bundler awaits it: `buildEnd` may resolve the module
+    // graph through `this.resolve`, which is asynchronous.
+    await plugin.buildEnd.call(context);
   } catch {
     // `error` throws, exactly like the bundler does.
   }
@@ -54,9 +56,9 @@ const runBuildEnd = (root: string, ids: readonly string[]): string | undefined =
 };
 
 test.describe('buildEnd: UNANALYZED_MODULE', () => {
-  test('names the module and explains the two real causes', () => {
+  test('names the module and explains the two real causes', async () => {
     const root = project({ 'src/App.tsx': 'export const App = () => null;\n', 'src/widgets/Card.tsx': 'export {};\n' });
-    const message = runBuildEnd(root, [join(root, 'src/App.tsx'), join(root, 'src/widgets/Card.tsx')]);
+    const message = await runBuildEnd(root, [join(root, 'src/App.tsx'), join(root, 'src/widgets/Card.tsx')]);
     expect(message).toBeDefined();
     expect(message).toContain('UNANALYZED_MODULE');
     expect(message).toContain('src/App.tsx');
@@ -85,7 +87,7 @@ test.describe('buildEnd: UNANALYZED_MODULE', () => {
       },
     };
     try {
-      plugin.buildEnd.call(context);
+      await plugin.buildEnd.call(context);
     } catch {
       // `error` throws, exactly like the bundler does.
     }
@@ -107,23 +109,23 @@ test.describe('buildEnd: UNANALYZED_MODULE', () => {
       },
     };
     try {
-      plugin.buildEnd.call(context);
+      await plugin.buildEnd.call(context);
     } catch {
       // `error` throws, exactly like the bundler does.
     }
     expect(reported).toEqual([]);
   });
 
-  test('a dependency outside the Vite root is not this plugin business', () => {
+  test('a dependency outside the Vite root is not this plugin business', async () => {
     const root = project({ 'src/App.tsx': 'export {};\n' });
     const outside = join(root, '..', 'linked-package', 'src', 'index.ts');
-    expect(runBuildEnd(root, [outside])).toBeUndefined();
+    expect(await runBuildEnd(root, [outside])).toBeUndefined();
   });
 
-  test('node_modules, declarations and non-source modules are ignored', () => {
+  test('node_modules, declarations and non-source modules are ignored', async () => {
     const root = project({ 'src/App.tsx': 'export {};\n' });
     expect(
-      runBuildEnd(root, [
+      await runBuildEnd(root, [
         join(root, 'node_modules/dep/index.js'),
         join(root, 'src/types.d.ts'),
         join(root, 'src/styles.css'),
@@ -149,25 +151,25 @@ test.describe('buildEnd: UNANALYZED_MODULE', () => {
       },
     };
     try {
-      plugin.buildEnd.call(context);
+      await plugin.buildEnd.call(context);
     } catch {
       // expected
     }
     expect(reported[0]).toContain('src/broken.ts');
   });
 
-  test('a plain (non-strict) plugin never checks the graph', () => {
+  test('a plain (non-strict) plugin never checks the graph', async () => {
     const root = project({ 'src/App.tsx': 'export {};\n' });
     const plugin = testIdsPlugin({});
     plugin.configResolved({ root });
-    expect(() =>
+    await expect(
       plugin.buildEnd.call({
         getModuleIds: () => [join(root, 'src/App.tsx')],
         error: () => {
           throw new Error('must not be called');
         },
       }),
-    ).not.toThrow();
+    ).resolves.toBeUndefined();
   });
 });
 

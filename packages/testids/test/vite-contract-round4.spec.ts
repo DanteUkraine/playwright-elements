@@ -59,7 +59,7 @@ interface Analysis {
   readonly code: (file: string) => Promise<string | null>;
   readonly artifact: (bundle: Record<string, { code?: string; source?: string | Uint8Array }>) => string | undefined;
   readonly html: (document: string) => string;
-  readonly buildEnd: (moduleIds: string[]) => string | undefined;
+  readonly buildEnd: (moduleIds: string[]) => Promise<string | undefined>;
   readonly plugin: ReturnType<typeof testIdsPlugin>;
 }
 
@@ -86,7 +86,7 @@ const analyse = async (
     dir,
     plugin,
     /** Runs buildEnd over a module id list, like Vite would after the build. */
-    buildEnd: (moduleIds) => {
+    buildEnd: async (moduleIds) => {
       const context = {
         getModuleIds: () => moduleIds,
         error(message: string): never {
@@ -94,7 +94,7 @@ const analyse = async (
         },
       };
       try {
-        plugin.buildEnd.call(context as never);
+        await plugin.buildEnd.call(context as never);
         return undefined;
       } catch (error) {
         return (error as Error).message;
@@ -250,7 +250,7 @@ test.describe('?raw markers resolve through re-export barrels', () => {
   test('a barrel re-export of defineTestId marks the raw module as test metadata', async () => {
     const analysis = await analyse(BARREL_PROJECT);
     expect(analysis.failure).toBeUndefined();
-    const verdict = analysis.buildEnd([
+    const verdict = await analysis.buildEnd([
       join(analysis.dir, 'src/main.tsx'),
       join(analysis.dir, 'src/App.tsx'),
       join(analysis.dir, 'src/side.ts?raw'),
@@ -274,7 +274,7 @@ test.describe('?raw markers resolve through re-export barrels', () => {
       'src/App.tsx': "import raw from './safe.ts?raw';\n\nexport const App = () => <p>{raw}</p>;\n",
     });
     expect(analysis.failure).toBeUndefined();
-    const verdict = analysis.buildEnd([join(analysis.dir, 'src/App.tsx'), join(analysis.dir, 'src/safe.ts?raw')]);
+    const verdict = await analysis.buildEnd([join(analysis.dir, 'src/App.tsx'), join(analysis.dir, 'src/safe.ts?raw')]);
     expect(verdict).toBeUndefined();
   });
 });

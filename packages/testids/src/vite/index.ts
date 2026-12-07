@@ -124,6 +124,14 @@ interface ViteConfigLike {
 interface HookContext {
   error(error: string | { message: string }): never;
   getModuleIds?(): Iterable<string>;
+  /** What one graph module imports, and what imports it. */
+  getModuleInfo?(id: string): { readonly importers?: readonly string[]; readonly importedIds?: readonly string[] } | null;
+  /**
+   * Rollup's resolver: the id a specifier resolves to through EVERY plugin, so
+   * a `resolveId` another plugin implements (a virtual module re-exporting the
+   * package runtime) is visible here and not in the source text.
+   */
+  resolve?(source: string, importer?: string, options?: { skipSelf?: boolean }): Promise<{ id: string } | null>;
 }
 
 interface TransformResult {
@@ -139,7 +147,7 @@ export interface TestIdsVitePlugin {
   transformIndexHtml(html: string): string;
   buildStart(this: HookContext): Promise<void>;
   transform(this: HookContext, code: string, id: string): Promise<TransformResult | null>;
-  buildEnd(this: HookContext): void;
+  buildEnd(this: HookContext): Promise<void>;
   generateBundle: {
     readonly order: 'post';
     handler(this: HookContext, options: unknown, bundle: Record<string, unknown>): void;
@@ -2670,19 +2678,161 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   };
 
   /**
-   * Alias `find` strings whose replacement lands in this package's runtime.
+   * Alias rules whose replacement lands in this package's runtime.
+   *
    * A plain module is only parsed when it looks interesting, and a module that
    * reaches the codec as `@stampRuntime` mentions neither `playwright-elements`
    * nor the registry: the alias itself is the only hint that the text carries a
-   * package import, so the hint is collected from the resolved config.
+   * package import, so the hint is collected from the resolved config. A STRING
+   * `find` can be searched for in the module text; a RegExp `find`
+   * (`{ find: /^@runtime$/, replacement: '@playwright-elements/testids/stamp' }`)
+   * has no literal to search for, and skipping it made every plain module
+   * uninteresting - the runtime shipped with no auditable import at all. Such a
+   * rule makes every plain module worth reading (`pattern`).
    */
-  const packageAliasFinds = (): string[] => {
+  const packageAliasHints = (): { finds: string[]; pattern: boolean } => {
     const finds: string[] = [];
+    let pattern = false;
     for (const rule of aliasRulesOf(resolvedConfig)) {
-      if (typeof rule.find !== 'string') continue;
-      if (packageRuntimeOf(rule.find, root) !== undefined) finds.push(rule.find);
+      if (typeof rule.find === 'string') {
+        if (packageRuntimeOf(rule.find, root) !== undefined) finds.push(rule.find);
+        continue;
+      }
+      // The replacement is the only thing that says where the alias lands.
+      const runtime = packageRuntimeOf(rule.replacement, root);
+      if (runtime !== undefined && !runtime.allowed) pattern = true;
     }
-    return finds;
+    return { finds, pattern };
+  };
+
+  /** The file a graph module id denotes, canonical (`\0` and query stripped). */
+  const graphFile = (id: string): string => pathKey((id.startsWith('\0') ? id.slice(1) : id).split('?')[0]);
+
+  /** The module name a graph id denotes INSIDE this package (`…/lib/stamp.js` -> `stamp`). */
+  const ownModuleName = (id: string): string | undefined => {
+    const file = graphFile(id);
+    if (!file.startsWith(ownPackageRoot)) return undefined;
+    return file.slice(ownPackageRoot.length).replace(/^lib\//, '').replace(/\.[cm]?[jt]s$/, '');
+  };
+
+  /**
+   * The package modules a production graph may carry: the strip helper, the
+   * read-only selectors, and what THOSE import (`attribute`). The closure runs
+   * from the allowed entries outward, so the codec importing the helper does not
+   * make the codec allowed.
+   */
+  const allowedPackageModules = (context: HookContext): Set<string> => {
+    const allowed = new Set<string>();
+    const queue: string[] = [];
+    for (const id of context.getModuleIds?.() ?? []) {
+      const name = ownModuleName(id);
+      if (name !== 'strippable' && name !== 'selectors') continue;
+      allowed.add(graphFile(id));
+      queue.push(id);
+    }
+    while (queue.length) {
+      const id = queue.pop() as string;
+      for (const imported of context.getModuleInfo?.(id)?.importedIds ?? []) {
+        if (ownModuleName(imported) === undefined) continue;
+        const file = graphFile(imported);
+        if (allowed.has(file)) continue;
+        allowed.add(file);
+        queue.push(imported);
+      }
+    }
+    return allowed;
+  };
+
+  /**
+   * The coordinate of the import that put `id` into the graph, as the author
+   * sees it: the importer's own specifier text, with its line and column. The
+   * specifier is resolved through the WHOLE plugin chain, so an import spelled
+   * `virtual:stamp-runtime` and resolved by another plugin's `resolveId` is
+   * attributed to the line that a reader has to change.
+   */
+  const importCoordinateOf = async (
+    context: HookContext,
+    id: string,
+  ): Promise<{ importer: string; at: string; specifier: string } | undefined> => {
+    const compiler = tsModule;
+    if (!compiler) return undefined;
+    const target = graphFile(id);
+    for (const importer of context.getModuleInfo?.(id)?.importers ?? []) {
+      // A package-internal import is attributed to the entry that pulled the
+      // package in, which is reported on its own.
+      if (ownModuleName(importer) !== undefined) continue;
+      const file = graphFile(importer);
+      if (!isAbsolute(file) || !SOURCE_RE.test(file) || !existsSync(file)) continue;
+      let text: string;
+      try {
+        text = readFileSync(file, 'utf8');
+      } catch {
+        continue;
+      }
+      const sourceFile = parseModule(compiler, file, text);
+      const sites: { specifier: string; start: number }[] = [];
+      const visit = (node: import('typescript').Node): void => {
+        const specifier = runtimeSpecifierOf(node);
+        if (specifier && compiler.isStringLiteralLike(specifier)) {
+          sites.push({ specifier: specifier.text, start: specifier.getStart(sourceFile) });
+        }
+        compiler.forEachChild(node, visit);
+      };
+      visit(sourceFile);
+      for (const site of sites) {
+        let resolved: string | undefined;
+        try {
+          resolved = (await context.resolve?.(site.specifier, file, { skipSelf: true }))?.id;
+        } catch {
+          continue;
+        }
+        if (resolved === undefined || graphFile(resolved) !== target) continue;
+        const { line, character } = sourceFile.getLineAndCharacterOfPosition(site.start);
+        return { importer: file, at: `${file}:${line + 1}:${character + 1}`, specifier: site.specifier };
+      }
+    }
+    return undefined;
+  };
+
+  /**
+   * The package runtime the production graph really contains.
+   *
+   * The specifier audit above judges what the source SAYS, and a resolution is
+   * not text: a RegExp alias and another plugin's `resolveId` both put the codec
+   * in the graph while the import site spells something the package is never
+   * named in. `getModuleIds` is the only evidence that covers every route into
+   * the graph, and the importer's own import statement is what names the file
+   * the author has to change.
+   */
+  const graphRuntimeImports = async (context: HookContext, reported: ReadonlySet<string>): Promise<string[]> => {
+    if (typeof context.getModuleIds !== 'function') return [];
+    const allowed = allowedPackageModules(context);
+    const lines: string[] = [];
+    const seen = new Set<string>();
+    for (const id of context.getModuleIds()) {
+      const name = ownModuleName(id);
+      if (name === undefined) continue;
+      const file = graphFile(id);
+      // Only a source module can carry the codec: a `?raw` copy of the package
+      // manifest is data, not the runtime, and the same file can appear under
+      // several interop ids.
+      if (!SOURCE_RE.test(file) || allowed.has(file) || seen.has(file)) continue;
+      seen.add(file);
+      const rel = relative(ownPackageRoot, file).split('\\').join('/');
+      const site = await importCoordinateOf(context, id);
+      if (site) {
+        // The specifier audit already spoke for this import: one site, one line.
+        if (reported.has(`${site.importer}|${site.specifier}`)) continue;
+        lines.push(
+          `  ${site.at} [MACRO_RUNTIME_IMPORT] ${JSON.stringify(site.specifier)} resolves to the package runtime (${rel}), so the codec and the path table ship with the page and an ID is rendered by code the build cannot strip; import "@playwright-elements/testids/strippable" for omitTestIdAttribute and keep the stamp, the registry and the builders in the test lane`,
+        );
+        continue;
+      }
+      lines.push(
+        `  [MACRO_RUNTIME_IMPORT] the production graph contains ${rel}, part of the package runtime, and no import site in the project leads to it; import "@playwright-elements/testids/strippable" for omitTestIdAttribute and keep the stamp, the registry and the builders in the test lane`,
+      );
+    }
+    return lines;
   };
 
   /** transform() body for macro mode: validate + inject (dev/E2E) or strip (production). */
@@ -2697,12 +2847,16 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       // import the registry/test runtime. Modules that mention neither cost a
       // string test, not a parse.
       const registryName = registryFile().split('/').pop() ?? '';
+      // A specifier may say nothing: only its alias knows it is the runtime.
+      const hints = packageAliasHints();
       const interesting =
         code.includes(FORWARD_HELPER_NAME) ||
         code.includes('playwright-elements') ||
         (registryName !== '' && code.includes(registryName)) ||
-        // A specifier may say nothing: only its alias knows it is the runtime.
-        packageAliasFinds().some((find) => code.includes(find));
+        hints.finds.some((find) => code.includes(find)) ||
+        // A RegExp alias cannot be searched for, so a module whose only hint is
+        // one (`export { stampId } from '@runtime'`) is read instead.
+        hints.pattern;
       if (!interesting) return null;
       // Its runtime default cannot see the lane, so the plugin writes the
       // decision into the helper call here as well. The rewrite uses the
@@ -2976,7 +3130,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
      * (`?raw`, `?url`, `?inline`, `?worker`) is reported even when the plain file
      * was analysed: the raw copy ships unstripped.
      */
-    buildEnd() {
+    async buildEnd() {
       if (macro) {
         // A module outside the tsconfig can only be judged once Vite transformed
         // it: fold those records into the project-wide verdict here.
@@ -2989,6 +3143,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         // the artifact and renders an ID production is meant to strip.
         if (macroStrip()) {
           const dependencies: string[] = [];
+          const reported = new Set<string>();
           for (const [file, imports] of macroImports) {
             for (const record of imports) {
               const at = `${file}:${record.line}:${record.column}`;
@@ -2998,13 +3153,20 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
                 dependencies.push(
                   `  ${at} [MACRO_RUNTIME_IMPORT] ${JSON.stringify(record.specifier)}${resolved} keeps the test runtime in the production graph; import "@playwright-elements/testids/strippable" for omitTestIdAttribute (the only package runtime a production module needs) and keep the stamp, the registry and the builders in the test lane`,
                 );
+                reported.add(`${file}|${record.specifier}`);
               } else if (importsRegistry(record.specifier, file)) {
                 dependencies.push(
                   `  ${at} [MACRO_REGISTRY_IMPORT] the generated registry is imported here, so the codec and the path table ship and an ID is rendered at runtime; the registry is the typed mirror of the JSX stamps, not an application dependency - import it in tests only`,
                 );
+                reported.add(`${file}|${record.specifier}`);
               }
             }
           }
+          // What the source SAYS is not what the build RESOLVES: an alias with a
+          // RegExp `find` and another plugin's `resolveId` both reach the codec
+          // through a specifier the audit cannot read. The module graph is the
+          // last word on what shipped.
+          dependencies.push(...(await graphRuntimeImports(this, reported)));
           if (dependencies.length) {
             this.error(
               '[playwright-elements/testids] macro production build failed:\n' +

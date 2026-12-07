@@ -570,6 +570,95 @@ export default defineConfig({
     }
   });
 
+  test('a RegExp alias is resolved, not searched for in the module text', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      // `find` is a RegExp, so there is no text to look for: the plain `.ts`
+      // module that re-exports through the alias used to be skipped entirely,
+      // and the codec shipped with a green build.
+      writeFileSync(
+        join(app.dir, 'vite.config.ts'),
+        `import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+
+export default defineConfig({
+  plugins: [testIdsPlugin({ macro: true }), react()],
+  resolve: { alias: [{ find: /^@runtime$/, replacement: '@playwright-elements/testids/stamp' }] },
+  build: { sourcemap: true },
+});
+`,
+      );
+      writeFileSync(join(app.dir, 'src/Extra.ts'), `export { stampId } from '@runtime';\n`);
+      writeFileSync(
+        join(app.dir, 'src/main.tsx'),
+        `import { createRoot } from 'react-dom/client';\nimport App from './App';\nimport { stampId } from './Extra';\n\ncreateRoot(document.getElementById('root')!).render(<><App /><span>{stampId('review.extra')}</span></>);\n`,
+      );
+
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).not.toBe(0);
+      expect(namesDiagnostic(prod.output, ['MACRO_RUNTIME_IMPORT'])).toBe(true);
+      expect(prod.output).toContain('@runtime');
+      expect(prod.output).toContain('src/Extra.ts');
+      expect(prod.output).toMatch(/aliased to/);
+
+      // The E2E lane keeps the runtime, so the alias still resolves there.
+      const e2e = buildLane(app.dir, 'dist-e2e', { PE_TESTIDS: 'on' });
+      expect(e2e.status, e2e.output).toBe(0);
+      expect(distText(app.dir, 'dist-e2e')).toContain('review.extra');
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('a virtual module another plugin resolves to the runtime is refused', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      // Nothing in the project spells the package: the specifier is virtual and
+      // the resolution belongs to another plugin, so only the finished module
+      // graph shows that the codec is in the bundle.
+      writeFileSync(
+        join(app.dir, 'vite.config.ts'),
+        `import { defineConfig, type Plugin } from 'vite';
+import react from '@vitejs/plugin-react';
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+
+const virtualRuntime = (): Plugin => ({
+  name: 'virtual-stamp-runtime',
+  async resolveId(source, importer) {
+    if (source !== 'virtual:stamp-runtime') return null;
+    return this.resolve('@playwright-elements/testids/stamp', importer, { skipSelf: true });
+  },
+});
+
+export default defineConfig({
+  plugins: [testIdsPlugin({ macro: true }), virtualRuntime(), react()],
+  build: { sourcemap: true },
+});
+`,
+      );
+      writeFileSync(join(app.dir, 'src/Extra.ts'), `export { stampId } from 'virtual:stamp-runtime';\n`);
+      writeFileSync(
+        join(app.dir, 'src/main.tsx'),
+        `import { createRoot } from 'react-dom/client';\nimport App from './App';\nimport { stampId } from './Extra';\n\ncreateRoot(document.getElementById('root')!).render(<><App /><span>{stampId('review.extra')}</span></>);\n`,
+      );
+
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).not.toBe(0);
+      expect(namesDiagnostic(prod.output, ['MACRO_RUNTIME_IMPORT'])).toBe(true);
+      expect(prod.output).toContain('virtual:stamp-runtime');
+      expect(prod.output).toContain('src/Extra.ts');
+
+      const e2e = buildLane(app.dir, 'dist-e2e', { PE_TESTIDS: 'on' });
+      expect(e2e.status, e2e.output).toBe(0);
+      expect(distText(app.dir, 'dist-e2e')).toContain('review.extra');
+    } finally {
+      app.cleanup();
+    }
+  });
+
   test('a `?raw` copy of a module carrying a stamp fails the production build', () => {
     test.setTimeout(240_000);
     const app = prepareFixture('macro-app');

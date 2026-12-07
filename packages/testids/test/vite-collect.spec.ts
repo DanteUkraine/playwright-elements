@@ -65,7 +65,7 @@ const analyse = async (
     },
   };
   await plugin.buildStart.call(context);
-  plugin.buildEnd.call({
+  await plugin.buildEnd.call({
     error: context.error,
     getModuleIds: () => graph.map((file) => join(dir, file)),
   });
