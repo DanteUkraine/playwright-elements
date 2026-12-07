@@ -262,8 +262,10 @@ shape `tsc` reports as TS2373), a stamp inside the initializer of its own
 initialized on the path that reaches the stamp (again `MACRO_KEY_BINDING`, the
 shape `tsc` reports as TS2454 and the browser throws `Cannot access ... before
 initialization` on at render time). A `for (const rowId of keys)` loop binding
-IS initialized by its own iteration, so a stamp inside that loop accepts it, and
-a template-literal key type (`` `bk-${string}` ``) counts as a string.
+IS initialized by its own iteration, so a stamp in that loop's BODY accepts it —
+the right-hand side of `of`/`in` runs BEFORE the first binding exists, so a stamp
+there is `MACRO_KEY_BINDING`. A template-literal key type
+(`` `bk-${string}` ``) counts as a string.
 
 A key passed at runtime never degrades to the static value:
 `ids.watchlist.row(undefined)` and `stampId("watchlist.row", undefined)` throw,
@@ -309,13 +311,19 @@ analysis can read (an inline literal, a `const`-bound literal, nested spreads)
 must not name the attribute in any case spelling (`RAW_ATTRIBUTE`); a key
 computed at runtime — `{ [["data", "testid"].join("-")]: "marker" }` — cannot be
 excluded at all (`RAW_ATTRIBUTE`); every other spread on a DOM element is
-`UNSAFE_SPREAD`. Ordinary props and the order they are evaluated in are
+`UNSAFE_SPREAD`. The literal a spread starts as is not the evidence: a write
+into that object after its declaration — directly, through an alias, `delete`,
+`Object.assign` or a `Reflect` mutator — is judged at the level of the key
+(`RAW_ATTRIBUTE` when it names the attribute, `UNSAFE_SPREAD` when the key
+cannot be read). Ordinary props and the order they are evaluated in are
 untouched, and on a component an opaque spread stays legal prop forwarding. The
-verified form is the helper, and the adapter writes the lane's verdict into the
-call — `{...omitTestIdAttribute(rest)}` becomes
+verified form is the ONE-argument helper, and the adapter writes the lane's
+verdict into that call — `{...omitTestIdAttribute(rest)}` becomes
 `omitTestIdAttribute(rest, void 0, true)` while stripping and `..., false` in the
 E2E lane — because the helper's runtime default reads `process.env`, which a
-browser bundle never has. Import it from
+browser bundle never has. A call with an explicit attribute or strip argument is
+not rewritten (the adapter does not control that decision), so it is
+`UNSAFE_SPREAD` on a DOM element. Import it from
 `@playwright-elements/testids/strippable`.
 
 **Production dependencies.** The generated registry is the typed mirror of the

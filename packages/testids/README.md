@@ -279,8 +279,11 @@ installed — verify the real build entry point in CI (see below).
     the path that reaches the stamp — `MACRO_KEY_BINDING` again, the shape `tsc`
     reports as TS2454 and the browser throws on at render time.
   - A `for (const rowId of keys)` loop binding is initialized by its own
-    iteration, so the stamp inside that loop accepts it (and only there), and a
-    template-literal key type (`` type RowId = `bk-${string}` ``) is a string.
+    iteration, so a stamp in that loop's BODY accepts it (and only there). The
+    right-hand side of `of`/`in` is evaluated BEFORE the first binding exists, so
+    a stamp there is `MACRO_KEY_BINDING` even though it sits inside the loop
+    node. A template-literal key type (`` type RowId = `bk-${string}` ``) is a
+    string.
   - A passed key never degrades to the static value: `ids.watchlist.row(undefined)`,
     `stampId("watchlist.row", undefined)` and `stampProps(...)` throw. Empty,
     whitespace-only, wrong-typed and U+0000 keys throw in every lane — U+0000
@@ -413,15 +416,21 @@ in code; the DOM check covers the instances actually rendered.
   could write the attribute: a spread the analysis can read must not name the
   attribute in any case spelling (`RAW_ATTRIBUTE`), a key computed at runtime
   (`{ [["data", "testid"].join("-")]: "marker" }`) cannot be excluded at all
-  (`RAW_ATTRIBUTE`), and any other spread there is `UNSAFE_SPREAD`. Ordinary
+  (`RAW_ATTRIBUTE`), and any other spread there is `UNSAFE_SPREAD`. The literal a
+  spread starts as is not the evidence: a write into that object after its
+  declaration - directly, through an alias, `delete`, `Object.assign` or a
+  `Reflect` mutator - is judged at the level of the key (`RAW_ATTRIBUTE` when it
+  names the attribute, `UNSAFE_SPREAD` when the key cannot be read). Ordinary
   props and the order they are evaluated in are untouched. On a component an
   opaque spread stays legal prop forwarding.
-- The verified form is `{...omitTestIdAttribute(rest)}`, and the adapter writes
-  the lane's verdict into the call (`rest, void 0, true` in a stripping build,
-  `false` in the E2E lane): the helper's runtime default reads `process.env`,
-  which a browser bundle never has, so trusting the flag left the attribute in
-  production. Import the helper from
-  `@playwright-elements/testids/strippable`.
+- The verified form is `{...omitTestIdAttribute(rest)}` with EXACTLY one
+  argument, and the adapter writes the lane's verdict into the call
+  (`rest, void 0, true` in a stripping build, `false` in the E2E lane): the
+  helper's runtime default reads `process.env`, which a browser bundle never
+  has, so trusting the flag left the attribute in production. A call with an
+  explicit attribute or strip argument is not rewritten, so it is refused as
+  `UNSAFE_SPREAD` on a DOM element instead of being trusted. Import the helper
+  from `@playwright-elements/testids/strippable`.
 - The generator and the transformer share one analyzer
   (`testIdProps` symbol + form), so they always agree on what a valid stamp is.
 - Verified environments: Vite 8.4.1 + `@vitejs/plugin-react` 6.3.1 + React 19.3.1
@@ -742,7 +751,11 @@ variants, because the HTML parser lowercases attribute names, so `DATA-TESTID`
 renders as `data-testid`. The helper removes the reserved key
 case-insensitively at runtime in production and passes the props through
 unchanged in the E2E lane, so `{...omitTestIdAttribute(rest)}` is the supported
-forwarding form; prop order, getters, `ref`, handlers and ARIA are preserved.
+forwarding form - and only the one-argument call is: an explicit attribute or
+strip flag is the caller's own decision, which the adapter does not rewrite, so
+it is `UNSAFE_SPREAD` on a DOM element. Prop order, getters, `ref`, handlers and
+ARIA are preserved; the stripping copy reads every own enumerable value before
+it drops the reserved key, so a getter's side effect runs in BOTH lanes.
 Anything else on a DOM element is refused with `UNSAFE_SPREAD` and
 coordinates. Forward through a component otherwise. Do not rely on
 mutation-through-rest tricks: they are not analysed and predictably fail as
@@ -1209,14 +1222,17 @@ The verified forwarding helper for DOM elements. Returns `props` unchanged when
 test IDs are enabled (the E2E lane); when stripping is on (production) returns a
 shallow copy without the reserved attribute, compared **case-insensitively** -
 the HTML parser lowercases attribute names, so `DATA-TESTID` renders as
-`data-testid`. Prop order, getters, `ref`, handlers and ARIA props are
-preserved. Both Vite lanes recognize this call by symbol and allow its spread on
-a DOM element, and both write their own verdict into the call
-(`props, void 0, true` while stripping, `false` in the E2E lane): the helper's
-runtime default reads `process.env`, which a browser bundle does not have, so
-the flag alone left the attribute in production. Every other opaque or rest
-spread on a DOM element is `UNSAFE_SPREAD` in strict mode and in macro mode
-alike. Import it from `@playwright-elements/testids/strippable` in macro mode -
+`data-testid`. The copy reads every own enumerable value (the reserved one
+included) before it filters, so a getter's side effect runs in BOTH lanes
+instead of only where the object is handed to the renderer. Prop order, getters,
+`ref`, handlers and ARIA props are preserved. Both Vite lanes recognize this
+call by symbol and allow its spread on a DOM element - the ONE-argument form,
+which they rewrite with their own verdict (`props, void 0, true` while
+stripping, `false` in the E2E lane): the helper's runtime default reads
+`process.env`, which a browser bundle does not have, so the flag alone left the
+attribute in production. A call with an explicit attribute or strip argument is
+not rewritten and is `UNSAFE_SPREAD` on a DOM element; every other opaque or
+rest spread there is `UNSAFE_SPREAD` in strict mode and in macro mode alike. Import it from `@playwright-elements/testids/strippable` in macro mode -
 the package root re-exports the whole test runtime, which a production graph
 must not carry.
 

@@ -45,6 +45,26 @@ purpose. The migration block at the end says what to adjust.
 
 ### Fixed
 
+- **A spread is judged at its use, not at its initial literal.** A write into a
+  spread object after its declaration — directly, through an alias, `delete`,
+  `Object.assign` or a `Reflect` mutator — is refused at the level of the key in
+  both lanes (it shipped `data-testid="via-alias"` from a build that exited 0),
+  and a TSX module Vite really bundles outside the tsconfig gets the same spread
+  verdict instead of returning before it. A `for-of` key in the iterable header
+  is `MACRO_KEY_BINDING`: the right-hand side runs before the binding exists.
+- **The forwarding helper is rewritten by binding and by supported form.** A
+  local parameter that spelled an imported alias is no longer given the lane's
+  arguments, only the one-argument `omitTestIdAttribute(props)` is accepted on a
+  DOM element, and clicking through a nested call rewrites both levels without
+  producing `…true)void 0, true))`. The stripping copy reads every own
+  enumerable value before it drops the reserved key, so a reserved-key getter
+  runs in BOTH lanes and the same component renders the same text.
+- **The production graph sees dynamic imports.** `await import('…/stamp')` fails
+  production with `MACRO_RUNTIME_IMPORT` like a static import, while `import
+  type`, all-type-only named imports and `typeof import(...)` are ignored.
+  `vite dev` replaces a module's stamp records whole, so a path renamed or moved
+  between files is judged on the current text instead of a stale declaration.
+
 - **The strict build no longer changes the application's behaviour.** A stamp
   argument counted as deletable as soon as the callee was recognized, so
   `testIdProps(retryId(label += ' After'))` dropped the mutation and reading

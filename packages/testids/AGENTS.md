@@ -168,8 +168,10 @@ and the plugin, so generator and transformer always agree):
   initializer ended earlier in the text (TS2454, and the browser throws at
   render time); inside a parameter default initializer only parameters declared
   BEFORE that parameter count (the reverse order is TS2373). A
-  `for (const rowId of keys)` binding is live inside its own loop only, and a
-  template-literal type (`\`bk-${string}\``) is string-compatible. Runtime guard: empty,
+  `for (const rowId of keys)` binding is live in that loop's BODY only — the
+  right-hand side of `of`/`in` is evaluated BEFORE the first binding exists, so a
+  stamp there is `MACRO_KEY_BINDING` even though it sits inside the loop node —
+  and a template-literal type (`\`bk-${string}\``) is string-compatible. Runtime guard: empty,
   whitespace-only, wrong-typed and U+0000 keys throw in every entry
   (`validateStampKey`); a passed `undefined` throws too — `encodeStampValue`/
   `stampId`/`stampProps` take the key as a rest tuple (`StampKeyArgument`) so a
@@ -211,8 +213,12 @@ and the plugin, so generator and transformer always agree):
   imports the generated registry fails with `MACRO_REGISTRY_IMPORT`, and one
   that imports the package root, `/stamp` or the builders fails with
   `MACRO_RUNTIME_IMPORT` (the registry ships the codec and the path table; the
-  CJS package entry ships the whole runtime). `/strippable` and `/selectors` are
-  the only package runtime a production module may import. The plugin option
+  CJS package entry ships the whole runtime). Runtime DYNAMIC imports count
+  (`await import("@playwright-elements/testids/stamp")` is the same dependency,
+  in its own chunk); `import type`, all-type-only named imports and
+  `typeof import(...)` exist only for typing and are ignored.
+  `/strippable` and `/selectors` are the only package runtime a production
+  module may import. The plugin option
   `registry` (default `src/testIds/registry.generated.ts`) names the generated
   file: it is excluded from the legacy scan and is the path the audit matches.
 - Legacy `defineTestId`/`defineTestIdScope` in any scanned source fails BOTH
@@ -223,9 +229,16 @@ and the plugin, so generator and transformer always agree):
   (`omitTestIdAttribute(rest)` → `omitTestIdAttribute(rest, void 0, true)` while
   stripping, `..., false` in the E2E lane), in TSX and in plain `.ts` modules
   alike: the runtime default reads `process.env`, which a browser bundle never
-  has, so the flag alone forwarded the attribute it exists to remove. The
-  attribute argument is emitted as `void 0` / a fold-proof reduction so no
-  minifier re-creates the literal the artifact scan refuses. Import it from
+  has, so the flag alone forwarded the attribute it exists to remove. The call
+  is matched by BINDING (symbol via the program's checker), never by the
+  imported alias text, so a parameter that spells `forward` is left alone; a
+  script module outside every tsconfig is left as written (its spreads are
+  refused as opaque, so nothing unproven ships). Only the ONE-argument form is the verified spread; a
+  call with an explicit attribute or strip argument is not rewritten and is
+  `UNSAFE_SPREAD` on a DOM element. Nested calls are pinned at every level by
+  inserting after each argument list, so the edits never overlap. The attribute
+  argument is emitted as `void 0` / a fold-proof reduction so no minifier
+  re-creates the literal the artifact scan refuses. Import it from
   `@playwright-elements/testids/strippable` in macro mode.
 - Artifact residue is decided on the AST: a surviving `testIdProps(...)` CALL
   fails (`UNSTRIPPED_MACRO`); a visible label that spells `testIdProps(example)`
@@ -258,9 +271,15 @@ and the plugin, so generator and transformer always agree):
   helper for DOM elements: `props` unchanged when test IDs are enabled (E2E
   lane); a shallow copy without the reserved attribute, compared
   CASE-INSENSITIVELY (HTML lowercases attribute names, so `DATA-TESTID` counts),
-  when stripping. Spread it on a DOM element (`{...omitTestIdAttribute(rest)}`);
-  the strict adapter recognizes the call by symbol and forces the strip in
-  production builds. Prop order, getters, `ref`, handlers, ARIA preserved.
+  when stripping. The copy reads EVERY own enumerable value (the reserved one
+  included) before it filters, so a getter's side effect runs in BOTH lanes — a
+  copy that skipped the reserved getter made the same component render
+  different text in the two builds. Spread the ONE-argument form on a DOM
+  element (`{...omitTestIdAttribute(rest)}`); the strict adapter recognizes the
+  call by symbol and forces the strip in production builds. An explicit
+  attribute or strip argument is the caller's own decision, is not rewritten and
+  is `UNSAFE_SPREAD` there. Prop order, getters, `ref`, handlers, ARIA
+  preserved.
 - `TEST_IDS_ENABLED` decision (build-time foldable, one module constant):
   `PE_TESTIDS=on` → emit even in production builds (E2E lane);
   `PE_TESTIDS=off` → strip in ANY mode (incl. dev);
@@ -500,10 +519,16 @@ export default defineConfig({
   case-insensitively at runtime in production (the strict build rewrites the
   call to force the strip, because the runtime flag is not folded the same way
   by every bundler) and passes props through unchanged in the E2E lane, so
-  `{...omitTestIdAttribute(rest)}` is the supported forwarding form; prop order,
-  getters, `ref`, handlers and ARIA are preserved (control fixtures
-  `dom-spread-helper-uppercase`, `dom-spread-forward-control`). Anything else
-  on a DOM element fails with `UNSAFE_SPREAD` and `file:line:col`. For
+  `{...omitTestIdAttribute(rest)}` is the supported forwarding form — the
+  ONE-argument call; an explicit attribute or strip argument is not rewritten,
+  so it is refused there — and its stripping copy reads every own enumerable
+  value before filtering, so a reserved-key getter runs in both lanes (fixtures
+  `dom-spread-helper-uppercase`, `dom-spread-forward-control`,
+  `helper-getter-parity`). Prop order, getters, `ref`, handlers and ARIA are
+  preserved. A write into a spread object after its declaration (directly, or
+  through an alias of it) is judged at the level of the key — the initial
+  literal is not what renders. Anything else on a DOM element fails with
+  `UNSAFE_SPREAD` and `file:line:col`. For
   deliberate forwarding through a component, project the props. Do not rely on
   mutation-through-rest tricks: they are not analysed and predictably fail as
   `RAW_ATTRIBUTE` or `UNSAFE_SPREAD`.
