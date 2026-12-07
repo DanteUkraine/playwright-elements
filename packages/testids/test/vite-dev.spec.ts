@@ -224,3 +224,44 @@ test('macro dev: a duplicate added after startup fails the next request and remo
   expect(restored).toContain('watchlist.list');
   expect(restored).not.toContain('watchlist.root');
 });
+
+test('macro dev: a path moved between two files is judged on the current text', async () => {
+  test.setTimeout(120_000);
+  app = prepareFixture('macro-app');
+  server = await startDev(app.dir, 'on');
+  const appFile = join(app.dir, 'src', 'App.tsx');
+  const listFile = join(app.dir, 'src', 'Watchlist.tsx');
+  const appText = readFileSync(appFile, 'utf8');
+  const listText = readFileSync(listFile, 'utf8');
+
+  // Both modules declare their paths in the startup plan.
+  expect(await fetchModule(server, '/src/App.tsx')).toContain('watchlist.root');
+  expect(await fetchModule(server, '/src/Watchlist.tsx')).toContain('watchlist.list');
+
+  // A releases watchlist.list: its record has to be replaced, not appended.
+  writeFileSync(listFile, listText.split('watchlist.list').join('watchlist.extra'));
+  const movedAway = await waitForModuleText(server, '/src/Watchlist.tsx', 'watchlist.extra');
+  expect(movedAway).not.toContain("'watchlist.list'");
+
+  // B now takes the freed path. A stale record for the OLD text of A would be
+  // reported as the other declaration and this request would answer 500.
+  writeFileSync(appFile, appText.split('watchlist.root').join('watchlist.list'));
+  const deadline = Date.now() + 10_000;
+  let response = await server.request('/src/App.tsx');
+  let body = await response.text();
+  while ((response.status !== 200 || !body.includes('watchlist.list')) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    response = await server.request('/src/App.tsx');
+    body = await response.text();
+  }
+  expect(response.status, body).toBe(200);
+  expect(body).toContain('watchlist.list');
+  expect(body).not.toContain('DUPLICATE_PATH');
+
+  // The other module still transforms, and the old path is gone from both.
+  const watchlist = await waitForModuleText(server, '/src/Watchlist.tsx', 'watchlist.extra');
+  expect(watchlist).not.toContain("'watchlist.list'");
+
+  writeFileSync(appFile, appText);
+  writeFileSync(listFile, listText);
+});

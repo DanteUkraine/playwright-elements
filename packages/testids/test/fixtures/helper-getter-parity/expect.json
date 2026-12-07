@@ -1,0 +1,21 @@
+{
+  "title": "a reserved-key getter runs in both lanes, so the same component renders the same text and ordinary props survive",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": {
+      "p": "After",
+      "main": "After"
+    },
+    "attributes": {
+      "main > div": "getter-marker"
+    },
+    "parity": {
+      "main": {
+        "title": "safe"
+      }
+    },
+    "forbiddenInProd": ["getter-root", "pe1."]
+  }
+}

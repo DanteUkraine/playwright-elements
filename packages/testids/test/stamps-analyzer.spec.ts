@@ -95,6 +95,17 @@ test.describe('a key must be initialized when the stamp runs', () => {
     expect(codes(`export function C({ keys }: { keys: string[] }) { for (const rowId of keys) { void rowId; } return <div {...testIdProps("a.b", rowId)}>x</div>; }`)).toEqual(['MACRO_KEY_BINDING']);
   });
 
+  test('the right-hand side of for-of runs before the binding exists', () => {
+    // The stamp sits in the iterable expression, which is evaluated BEFORE the
+    // first iteration binding: the text says "inside the loop", control flow
+    // says "before rowId exists" (the browser throws at render time).
+    const header = `export function App() { for (const rowId of ([<b {...testIdProps("watchlist.row", rowId)} />], ["AAPL"])) { return <main>{rowId}</main>; } return null; }`;
+    expect(codes(header)).toEqual(['MACRO_KEY_BINDING']);
+    // The same stamp in the body is the supported form.
+    const body = `export function App2({ keys }: { keys: string[] }) { const rows: unknown[] = []; for (const rowId of keys) { rows.push(<b {...testIdProps("watchlist.row", rowId)} />); } return rows; }`;
+    expect(codes(body)).toEqual([]);
+  });
+
   test('a template-literal key type is a string', () => {
     expect(codes('type RowId = `bk-${string}`;\nexport function A({ rowId }: { rowId: RowId }) { return <div {...testIdProps("a.b", rowId)}>x</div>; }')).toEqual([]);
   });
@@ -250,5 +261,41 @@ export const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`;
     // A const key the checker can read is the attribute: still refused.
     expect(codes(`const KEY = 'data-testid';
 export const A = () => <main {...{ [KEY]: 'old' }} {...testIdProps("a.root")}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
+  });
+
+  test('a write into a spread object after its declaration decides what renders', () => {
+    // Through an alias, under a key built at runtime: the literal the object
+    // started as is not evidence of what the element spreads.
+    const alias = `const props: Record<string, string> = { title: "safe" };
+const alias = props;
+alias[["data", "testid"].join("-")] = "via-alias";
+export const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+    expect(codes(alias)).toEqual(['UNSAFE_SPREAD']);
+    expect(analyze(alias).diagnostics[0].message).toMatch(/writes into an object/);
+    // A statically named ordinary key cannot introduce the policed attribute.
+    expect(codes(`const props = { title: 'safe' };
+props.title = 'changed';
+export const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual([]);
+    // A statically named reserved key does, in any case spelling.
+    expect(codes(`const props: Record<string, string> = { title: 'safe' };
+props['DATA-TESTID'] = 'old';
+export const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
+    // Object.assign cannot be read key by key, so it is not provable.
+    expect(codes(`const props = { title: 'safe' };
+Object.assign(props, { title: 'x' });
+export const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('only the one-argument forwarding helper is the verified spread', () => {
+    const helper = (args: string) => `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';
+export const A = (p: object) => <main {...omitTestIdAttribute(${args})} {...testIdProps("a.root")}>x</main>;`;
+    expect(codes(helper('p'))).toEqual([]);
+    // An explicit attribute or strip argument is not rewritten by the adapter,
+    // so it can keep the attribute in production: refused, not trusted.
+    expect(codes(helper('p, undefined, false'))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(helper(`p, 'data-testid'`))).toEqual(['UNSAFE_SPREAD']);
+    // The documented one-argument form nested in a readable literal is fine.
+    expect(codes(`import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';
+export const A = (p: object) => <main {...{ title: 'safe', ...omitTestIdAttribute(p) }} {...testIdProps("a.root")}>x</main>;`)).toEqual([]);
   });
 });

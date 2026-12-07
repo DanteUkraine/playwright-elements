@@ -1,0 +1,9 @@
+{
+  "title": "a spread object written through an alias under a computed key is refused in the stripping build",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE", "UNSAFE_SPREAD"] },
+    "e2e": { "build": "ok" },
+    "oracle": "build"
+  }
+}

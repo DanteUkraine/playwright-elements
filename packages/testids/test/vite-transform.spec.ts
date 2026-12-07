@@ -1452,3 +1452,80 @@ test.describe('a library entry publishes what it exports', () => {
     assertParses(code);
   });
 });
+
+test.describe('the forwarding helper: the binding and the argument form decide', () => {
+  test('a nested call is pinned at every level and the text still parses', async () => {
+    const code = await rewritten(
+      {
+        'src/App.tsx': "import { omitTestIdAttribute } from '@playwright-elements/testids';\n\nexport const Card = (rest: Record<string, unknown>) => <article {...omitTestIdAttribute(omitTestIdAttribute(rest))}>x</article>;\n",
+      },
+      'src/App.tsx',
+    );
+    // Replacing the outer call's whole range used to swallow the inner edit and
+    // emit `…true)void 0, true))`, which no JSX parser accepts.
+    expect(code).toContain('omitTestIdAttribute(omitTestIdAttribute(rest, void 0, true), void 0, true)');
+    assertParses(code);
+  });
+
+  test('a local parameter that spells the imported alias is never rewritten', async () => {
+    const code = await rewritten(
+      {
+        'src/App.tsx': [
+          "import { omitTestIdAttribute as forward } from '@playwright-elements/testids';",
+          "export function label(forward: (...args: unknown[]) => string) { return forward({}); }",
+          "export const text = label((...args) => String(args.length) + ':' + String(args[2]));",
+          "export const Card = (rest: Record<string, unknown>) => <article {...forward(rest)}>x</article>;",
+          '',
+        ].join('\n'),
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain('forward(rest, void 0, true)');
+    expect(code).toContain('return forward({});');
+    expect(code).toContain("String(args.length) + ':' + String(args[2])");
+    assertParses(code);
+  });
+
+  test('an explicit strip argument on a DOM element is refused instead of trusted', async () => {
+    const lines = await refusal({
+      'src/App.tsx': "import { omitTestIdAttribute } from '@playwright-elements/testids';\n\nexport const Card = (rest: Record<string, unknown>) => <article {...omitTestIdAttribute(rest, undefined, false)}>x</article>;\n",
+    });
+    expect(diagnostics(lines).join('\n')).toContain('UNSAFE_SPREAD');
+  });
+
+  test('a write through an alias after the declaration is refused on the spread', async () => {
+    const lines = await refusal({
+      'src/App.tsx': [
+        "import { testIdProps } from '@playwright-elements/testids';",
+        "const props: Record<string, string> = { title: 'safe' };",
+        'const alias = props;',
+        `alias[['data', 'testid'].join('-')] = 'via-alias';`,
+        `export const App = () => <main {...props} {...testIdProps('app.root')}>x</main>;`,
+        '',
+      ].join('\n'),
+    });
+    const reported = diagnostics(lines).join('\n');
+    // The strict lane names the write itself; the macro lane refuses it as an
+    // unprovable spread. Both refuse the build instead of trusting the literal.
+    expect(reported).toContain('RAW_ATTRIBUTE');
+    expect(reported).toContain('writes into an object');
+    expect(reported).toContain('alias[');
+  });
+
+  test('a statically named ordinary write keeps the spread legal', async () => {
+    const code = await rewritten(
+      {
+        'src/App.tsx': [
+          "import { testIdProps } from '@playwright-elements/testids';",
+          "const props: Record<string, string> = { title: 'safe' };",
+          "props.title = 'changed';",
+          `export const App = () => <main {...props} {...testIdProps('app.root')}>x</main>;`,
+          '',
+        ].join('\n'),
+      },
+      'src/App.tsx',
+    );
+    expect(code).toContain('{...props}');
+    assertParses(code);
+  });
+});

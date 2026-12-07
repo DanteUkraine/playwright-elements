@@ -403,4 +403,108 @@ test.describe('real builds: macro mode judges the whole project in BOTH lanes', 
       app.cleanup();
     }
   });
+
+  test('an out-of-project TSX module with a computed spread fails BOTH lanes', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      // `include: ["src"]` leaves `extra/` outside the program; the module is
+      // still bundled, and the stamp-only branch used to skip the rest of the
+      // analyzer's diagnostics. The attributed key only exists at render time.
+      mkdirSync(join(app.dir, 'extra'), { recursive: true });
+      writeFileSync(
+        join(app.dir, 'extra/View.tsx'),
+        `const attr = ['data', 'testid'].join(document.documentElement.dataset.separator ?? '-');\n` +
+          `const props = { [attr]: 'outside-raw', title: 'Outside' };\n` +
+          `export default function View() { return <aside {...props}>Outside</aside>; }\n`,
+      );
+      const mainFile = join(app.dir, 'src/main.tsx');
+      const main = readFileSync(mainFile, 'utf8');
+      writeFileSync(
+        mainFile,
+        `import View from '../extra/View';\n${main.replace('render(<App />)', 'render(<><App /><View /></>)')}`,
+      );
+      for (const [out, env] of [['dist-prod', {}], ['dist-e2e', { PE_TESTIDS: 'on' }]] as const) {
+        const build = buildLane(app.dir, out, env);
+        expect(build.status, build.output).not.toBe(0);
+        expect(build.output).toContain('RAW_ATTRIBUTE');
+        expect(build.output).toContain('extra/View.tsx');
+        expect(build.output).toMatch(/computed at runtime/);
+      }
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('a dynamic import of the test runtime fails production; a type-only import builds', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      const mainFile = join(app.dir, 'src/main.tsx');
+      const main = readFileSync(mainFile, 'utf8');
+      // A type-only import exists only for typing and is erased by the build.
+      writeFileSync(
+        join(app.dir, 'src/typed.ts'),
+        `import type { TestId } from '@playwright-elements/testids/builder';\n` +
+          `export type Row = TestId<'watchlist.root'>;\n` +
+          `export const typed = 'typed';\n`,
+      );
+      writeFileSync(mainFile, `import { typed } from './typed';\nvoid typed;\n${main}`);
+      const typed = buildLane(app.dir, 'dist-typed', {});
+      // `import type` is erased: the build accepts a module whose only package
+      // reference exists for the compiler.
+      expect(typed.status, typed.output).toBe(0);
+
+      // The dynamic import loads the same runtime in its own chunk.
+      writeFileSync(
+        join(app.dir, 'src/dynamic.ts'),
+        `export async function start() {\n` +
+          `  const { stampId } = await import('@playwright-elements/testids/stamp');\n` +
+          `  return stampId('review.extra');\n` +
+          `}\n`,
+      );
+      writeFileSync(mainFile, `import { start } from './dynamic';\nvoid start();\n${main}`);
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).not.toBe(0);
+      expect(prod.output).toContain('MACRO_RUNTIME_IMPORT');
+      expect(prod.output).toContain('src/dynamic.ts');
+      // The E2E lane may load the stamp runtime: that is what it tests.
+      const e2e = buildLane(app.dir, 'dist-e2e', { PE_TESTIDS: 'on' });
+      expect(e2e.status, e2e.output).toBe(0);
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('an explicit helper argument on a DOM element fails BOTH lanes', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      // `omitTestIdAttribute(props, undefined, false)` keeps the attribute
+      // unless the adapter rewrites THAT call; it rewrites only the one-argument
+      // form, so the spread is refused instead of trusted.
+      writeFileSync(
+        join(app.dir, 'src/Own.tsx'),
+        `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\n` +
+          `export function Own({ rest }: { rest: Record<string, unknown> }) {\n` +
+          `  return <article {...omitTestIdAttribute(rest, undefined, false)}>Own</article>;\n` +
+          `}\n`,
+      );
+      const mainFile = join(app.dir, 'src/main.tsx');
+      const main = readFileSync(mainFile, 'utf8');
+      writeFileSync(
+        mainFile,
+        `import { Own } from './Own';\n${main.replace('render(<App />)', 'render(<><App /><Own rest={{}} /></>)')}`,
+      );
+      for (const [out, env] of [['dist-prod', {}], ['dist-e2e', { PE_TESTIDS: 'on' }]] as const) {
+        const build = buildLane(app.dir, out, env);
+        expect(build.status, build.output).not.toBe(0);
+        expect(build.output).toContain('UNSAFE_SPREAD');
+        expect(build.output).toContain('one-argument form');
+        expect(build.output).toContain('src/Own.tsx');
+      }
+    } finally {
+      app.cleanup();
+    }
+  });
 });

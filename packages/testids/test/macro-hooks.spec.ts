@@ -117,18 +117,28 @@ test.describe('macro transform: the forwarding helper is pinned to the lane', ()
     expect(result.code).toContain('omitTestIdAttribute(rest, void 0, false)');
   });
 
-  test('a namespace import is the same helper; two arguments are left alone', async () => {
+  test('a namespace import is the same helper; an explicit argument form is refused', async () => {
     const code = [
       `import * as ids from '@playwright-elements/testids/strippable';`,
       `export const Card = ({ rest }: { rest: object }) => <div {...ids.omitTestIdAttribute(rest)} />;`,
-      `export const Own = ({ rest }: { rest: object }) => <div {...ids.omitTestIdAttribute(rest, 'data-qa')} />;`,
       ``,
     ].join('\n');
     const root = project({ 'src/Card.tsx': code });
     const plugin = await start(root);
     const result = await transform(plugin, join(root, 'src/Card.tsx'), code);
-    expect(result.code).toContain("omitTestIdAttribute(rest, void 0, true)");
-    expect(result.code).toContain("omitTestIdAttribute(rest, 'data-qa')");
+    expect(result.code).toContain('omitTestIdAttribute(rest, void 0, true)');
+
+    // An explicit attribute or strip argument is the caller's own decision: the
+    // adapter pins only the one-argument form, so the call could keep the
+    // policed attribute in production. It is refused on a DOM element instead
+    // of being trusted (the old build left the call alone and shipped it).
+    const explicit = [
+      `import * as ids from '@playwright-elements/testids/strippable';`,
+      `export const Own = ({ rest }: { rest: object }) => <div {...ids.omitTestIdAttribute(rest, undefined, false)} />;`,
+      ``,
+    ].join('\n');
+    const explicitRoot = project({ 'src/Card.tsx': explicit });
+    await expect(start(explicitRoot)).rejects.toThrow(/UNSAFE_SPREAD[\s\S]*one-argument form/);
   });
 
   test('a plain .ts module that calls the helper is pinned too', async () => {
@@ -238,6 +248,34 @@ test.describe('macro buildEnd: the production graph may not depend on the test r
     await transform(plugin, join(root, 'src/RegistryUser.tsx'), registryUser);
     expect(await runBuildEnd(root, [join(root, 'src/RegistryUser.tsx')], plugin)).toBeUndefined();
   });
+
+  test('a dynamic import of the test runtime fails; type-only imports do not', async () => {
+    const dynamic = `export async function start() {\n  const { stampId } = await import('@playwright-elements/testids/stamp');\n  return stampId('review.extra');\n}\n`;
+    const types = [
+      `import type { TestId } from '@playwright-elements/testids/builder';`,
+      `export type Runtime = typeof import('@playwright-elements/testids/stamp');`,
+      `export const typed: TestId<'review.extra'> = 'review-extra';`,
+      ``,
+    ].join('\n');
+    const root = project({
+      'src/App.tsx': `export const App = () => <div {...testIdProps('app.root')}>x</div>;\n`,
+      'src/dynamic.ts': dynamic,
+      'src/types.ts': types,
+    });
+    const plugin = await start(root);
+    await transform(plugin, join(root, 'src/dynamic.ts'), dynamic);
+    await transform(plugin, join(root, 'src/types.ts'), types);
+    const message = await runBuildEnd(
+      root,
+      [join(root, 'src/dynamic.ts'), join(root, 'src/types.ts')],
+      plugin,
+    );
+    // The dynamic import loads the same runtime in its own chunk; `import type`
+    // and `typeof import(...)` exist only for typing and never reach the bundle.
+    expect(message).toContain('MACRO_RUNTIME_IMPORT');
+    expect(message).toContain('src/dynamic.ts:2:');
+    expect(message).not.toContain('src/types.ts');
+  });
 });
 
 test.describe('generateBundle: residue is a CALL, not a spelling', () => {
@@ -293,5 +331,91 @@ test.describe('generateBundle: residue is a CALL, not a spelling', () => {
     expect(runBundle(plugin, raw)).toBeUndefined();
     const attribute = { 'assets/main.js': { fileName: 'assets/main.js', code: `const props = { "data-testid": "raw" };\n` } };
     expect(runBundle(plugin, attribute)).toContain('RETAINED_ATTRIBUTE');
+  });
+});
+
+test.describe('macro transform: a bundled module is judged by the analyzer itself', () => {
+  test('an out-of-project TSX module still fails on a computed spread and keeps a readable one', async () => {
+    const root = project({ 'src/App.tsx': `export const App = () => <div {...testIdProps('app.root')}>x</div>;\n` });
+    const plugin = await start(root);
+    mkdirSync(join(root, 'extra'), { recursive: true });
+
+    // No tsconfig includes this file, but Vite really bundles it: the stamp
+    // branch used to return before the spread verdict, so the attribute shipped.
+    const computed = `const attr = ['data', 'testid'].join('-');\nconst props = { [attr]: 'outside-raw', title: 'Outside' };\nexport const View = () => <aside {...props}>Outside</aside>;\n`;
+    writeFileSync(join(root, 'extra/View.tsx'), computed);
+    const refused = await transform(plugin, join(root, 'extra/View.tsx'), computed);
+    expect(refused.error).toContain('RAW_ATTRIBUTE');
+    expect(refused.error).toContain('computed at runtime');
+    expect(refused.error).toContain('extra/View.tsx:2:');
+
+    // A readable literal with ordinary keys stays legal outside the project too.
+    const safe = `const props = { title: 'safe' };\nexport const Safe = () => <aside {...props}>Safe</aside>;\n`;
+    writeFileSync(join(root, 'extra/Safe.tsx'), safe);
+    const accepted = await transform(plugin, join(root, 'extra/Safe.tsx'), safe);
+    expect(accepted.error).toBeUndefined();
+  });
+
+  test('the helper is matched by binding, never by the imported alias text', async () => {
+    const code = [
+      `import { omitTestIdAttribute as forward } from '@playwright-elements/testids/strippable';`,
+      `export function label(forward: (...args: unknown[]) => string) { return forward({}); }`,
+      `export const text = label((...args) => String(args.length) + ':' + String(args[2]));`,
+      `export const Card = (rest: { title: string }) => <article {...forward(rest)}>x</article>;`,
+      ``,
+    ].join('\n');
+    const root = project({ 'src/Card.tsx': code });
+    const plugin = await start(root);
+    const result = await transform(plugin, join(root, 'src/Card.tsx'), code);
+    expect(result.error).toBeUndefined();
+    // The import binding at the JSX spread is pinned ...
+    expect(result.code).toContain('forward(rest, void 0, true)');
+    // ... and the local parameter that merely spells the alias is untouched.
+    expect(result.code).toContain('return forward({});');
+    expect(result.code).toContain('String(args.length) + \':\' + String(args[2])');
+  });
+
+  test('a plain module whose only helper is shadowed is not rewritten', async () => {
+    const code = [
+      `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';`,
+      `export function own(omitTestIdAttribute: (props: object) => object, props: object) {`,
+      `  return omitTestIdAttribute(props);`,
+      `}`,
+      ``,
+    ].join('\n');
+    const root = project({ 'src/App.tsx': `export const App = () => <div {...testIdProps('app.root')}>x</div>;\n`, 'src/own.ts': code });
+    const plugin = await start(root);
+    const result = await transform(plugin, join(root, 'src/own.ts'), code);
+    expect(result.code).toBeNull();
+  });
+});
+
+test.describe('macro dev: a module replaces its records whole', () => {
+  test('a path moved between two files is not reported against stale text', async () => {
+    const view = (path: string) => `export const A = () => <div {...testIdProps('${path}')}>a</div>;\n`;
+    const root = project({
+      'src/A.tsx': view('watchlist.root'),
+      'src/B.tsx': view('watchlist.extra'),
+    });
+    const plugin = await start(root);
+    const a = join(root, 'src/A.tsx');
+    const b = join(root, 'src/B.tsx');
+    expect((await transform(plugin, a, view('watchlist.root'))).error).toBeUndefined();
+    expect((await transform(plugin, b, view('watchlist.extra'))).error).toBeUndefined();
+
+    // A releases watchlist.root.
+    writeFileSync(a, view('watchlist.renamed'));
+    expect((await transform(plugin, a, view('watchlist.renamed'))).error).toBeUndefined();
+
+    // B takes the freed path: A's stale record must not be the "other location".
+    writeFileSync(b, view('watchlist.root'));
+    const moved = await transform(plugin, b, view('watchlist.root'));
+    expect(moved.error).toBeUndefined();
+
+    // Deleting A frees watchlist.renamed for B without a restart.
+    rmSync(a);
+    writeFileSync(b, view('watchlist.renamed'));
+    const afterDelete = await transform(plugin, b, view('watchlist.renamed'));
+    expect(afterDelete.error).toBeUndefined();
   });
 });
