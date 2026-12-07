@@ -299,3 +299,262 @@ export const A = (p: object) => <main {...omitTestIdAttribute(${args})} {...test
 export const A = (p: object) => <main {...{ title: 'safe', ...omitTestIdAttribute(p) }} {...testIdProps("a.root")}>x</main>;`)).toEqual([]);
   });
 });
+
+/**
+ * Round-8 reproductions. Each one is the exact shape that shipped a test
+ * attribute into a production DOM in the release candidate, kept in-process
+ * here so the analyzer's verdict (and its code) is pinned without a build.
+ */
+test.describe('the spread is judged when it runs, not when the literal was written', () => {
+  const spread = (body: string): string => `${body}
+export const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+
+  test('a mutator whose key the analysis cannot read is a write, not a miss', () => {
+    const reflect = spread(`const attr = ["data", "testid"].join(document.documentElement.dataset.separator ?? "-");
+const props: Record<string, string> = { title: "safe" };
+Reflect.set(props, attr, "reflect-marker");`);
+    expect(codes(reflect)).toEqual(['UNSAFE_SPREAD']);
+    expect(analyze(reflect).diagnostics[0].message).toMatch(/writes into an object/);
+    // The same mutator with a readable, ordinary key stays legal.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+Reflect.set(props, "title", "updated");`))).toEqual([]);
+    // `delete`/`defineProperty` with an unreadable key are the same write.
+    expect(codes(spread(`const attr = ["data", "testid"].join("-");
+const props: Record<string, string> = { title: "safe" };
+Object.defineProperty(props, attr, { enumerable: true, value: "defined" });`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a call that receives the object is a write into it, at any binding depth', () => {
+    const decorate = spread(`const attr = ["data", "testid"].join(document.documentElement.dataset.separator ?? "-");
+const props: Record<string, string> = { title: "safe" };
+function decorate(obj: Record<string, string>, name: string) { obj[name] = "through-call"; }
+decorate(props, attr);`);
+    expect(codes(decorate)).toEqual(['UNSAFE_SPREAD']);
+    expect(analyze(decorate).diagnostics[0].message).toMatch(/writes into an object/);
+    // A method call on the object can mutate its own receiver too.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+props.assign("data-testid", "method-marker");`))).toEqual(['UNSAFE_SPREAD']);
+    // Reading is not writing: a helper that only reads keeps the spread provable.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function read(obj: Record<string, string>): string { return obj.title ?? ""; }
+read(props);`))).toEqual([]);
+    // The callee's own writes are followed one call deep, with the argument
+    // mapping: a safe key inside a safe key stays provable…
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function inner(target: Record<string, string>) { target.title = "x"; }
+function decorate(first: Record<string, string>) { inner(first); }
+decorate(props);`))).toEqual([]);
+    // …while an unreadable key carried through the same chain is a write.
+    expect(codes(spread(`const attr = ["data", "testid"].join("-");
+const props: Record<string, string> = { title: "safe" };
+function inner(target: Record<string, string>, name: string) { target[name] = "x"; }
+function decorate(first: Record<string, string>, name: string) { inner(first, name); }
+decorate(props, attr);`))).toEqual(['UNSAFE_SPREAD']);
+    // A rest parameter maps a static element index onto the ARGUMENT: `items[1]`
+    // writes the second argument, so the first spread stays provable…
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const other: Record<string, string> = { title: "other" };
+const key = ["data", "testid"].join("-");
+function decorate(...items: Record<string, string>[]) { items[1][key] = "x"; }
+decorate(props, other);`))).toEqual([]);
+    // …and writing the first one is refused.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const other: Record<string, string> = { title: "other" };
+const key = ["data", "testid"].join("-");
+function decorate(...items: Record<string, string>[]) { items[0][key] = "x"; }
+decorate(props, other);`))).toEqual(['UNSAFE_SPREAD']);
+    // A runtime element index can hit any argument from the rest position on.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const key = ["data", "testid"].join("-");
+function decorate(...items: Record<string, string>[]) { items[key.length][key] = "x"; }
+decorate(props);`))).toEqual(['UNSAFE_SPREAD']);
+    // Handing the object OUT of the callee is a handoff, not a read: through a
+    // return, an alias the body creates, a member store, or `arguments`.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function identity(o: Record<string, string>) { return o; }
+identity(props);`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const key = ["data", "testid"].join("-");
+function alias(o: Record<string, string>) { const a = o; a[key] = "x"; }
+alias(props);`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function store(o: Record<string, string>) { (globalThis as unknown as { held: object }).held = o; }
+store(props);`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function sneaky() { return arguments.length; }
+sneaky(props);`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a key is what it holds at the write, not what its initializer said', () => {
+    const reassigned = spread(`const attr = ["data", "testid"].join(document.documentElement.dataset.separator ?? "-");
+const props: Record<string, string> = { title: "safe" };
+let name = "title";
+name = attr;
+props[name] = "changed-key";`);
+    expect(codes(reassigned)).toEqual(['UNSAFE_SPREAD']);
+    // A `const` key is one value, so the static read still holds.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const name = "title";
+props[name] = "updated";`))).toEqual([]);
+  });
+
+  test('the positive control stays green', () => {
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+props.title = "updated";`))).toEqual([]);
+  });
+});
+
+test.describe('without a checker a name must mean one thing', () => {
+  /** The plugin parses a module outside every tsconfig with setParentNodes. */
+  const analyzeParsed = (code: string): ReturnType<typeof analyzeStamps> => {
+    const file = '/virtual/App.tsx';
+    const sourceFile = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    return analyzeStamps(ts, sourceFile, undefined, file, 'data-testid');
+  };
+  const parsedCodes = (code: string): string[] => analyzeParsed(code).diagnostics.map((diagnostic) => diagnostic.code);
+
+  test('a const shadowed by a same-name parameter is opaque, not read through the const', () => {
+    const shadowed = `const props = { title: "ordinary" };
+function View(props: Record<string, string>) {
+  return <aside {...props}>Outside</aside>;
+}
+const attr = ["data", "testid"].join(document.documentElement.dataset.separator ?? "-");
+export const element = <View {...Object.fromEntries([[attr, "foreign-shadow"]])} />;
+`;
+    // Without a checker the single-name read judged `<aside {...props}>` by the
+    // module-level literal while the spread really read the parameter.
+    expect(parsedCodes(shadowed)).toEqual(['UNSAFE_SPREAD']);
+    expect(analyzeParsed(shadowed).diagnostics[0].message).toMatch(/opaque spread/);
+  });
+
+  test('the same module through a real checker reaches the same verdict', () => {
+    expect(codes(`const props = { title: "ordinary" };
+function View(props: Record<string, string>) {
+  return <aside {...props}>Outside</aside>;
+}
+export const element = <View {...Object.fromEntries([["data-testid", "foreign-shadow"]])} />;
+`)).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a name declared once is still read, and a computed key is still refused', () => {
+    expect(parsedCodes(`const props: Record<string, string> = { title: "safe" };
+props.title = "updated";
+export const A = () => <main {...props} {...testIdProps("watchlist.root")}>x</main>;`)).toEqual([]);
+    // Control kept from the previous review: the simple computed-key probe
+    // outside a tsconfig is refused.
+    expect(parsedCodes(`const attr = ["data", "testid"].join(document.documentElement.dataset.separator ?? "-");
+const props: Record<string, string> = { title: "safe" };
+const spread = { ...props, [attr]: "computed" };
+export const A = () => <main {...spread}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
+  });
+});
+
+test.describe('the forwarding helper form is matched against what the adapter rewrites', () => {
+  const helper = (call: string): string => `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';
+const attr = ["data", "testid"].join(document.documentElement.dataset.separator ?? "-");
+const props: Record<string, unknown> = { [attr]: "optional-marker" };
+export const A = () => <main {...${call}}>x</main>;`;
+
+  test('an optional call is refused: the adapter never pins its strip decision', () => {
+    const optional = helper('omitTestIdAttribute?.(props)');
+    expect(codes(optional)).toEqual(['UNSAFE_SPREAD']);
+    expect(analyze(optional).diagnostics[0].message).toMatch(/optional call/);
+  });
+
+  test('the plain one-argument call stays the verified form', () => {
+    expect(codes(helper('omitTestIdAttribute(props)'))).toEqual([]);
+    expect(codes(helper('omitTestIdAttribute(props, undefined, false)'))).toEqual(['UNSAFE_SPREAD']);
+  });
+});
+
+test.describe('the callee a call denotes decides the write', () => {
+  /** Analyzes App.tsx in a program that also holds sibling `files`. */
+  const analyzeWith = (code: string, files: Record<string, string>): ReturnType<typeof analyzeStamps> => {
+    const dir = mkdtempSync(join(tmpdir(), 'pe-analyzer-callee-'));
+    try {
+      const app = join(dir, 'App.tsx');
+      writeFileSync(app, code);
+      const roots = [app];
+      for (const [name, text] of Object.entries(files)) {
+        const file = join(dir, name);
+        writeFileSync(file, text);
+        roots.push(file);
+      }
+      const program = ts.createProgram(roots, {
+        jsx: ts.JsxEmit.ReactJSX,
+        strict: true,
+        skipLibCheck: true,
+        noEmit: true,
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+      });
+      return analyzeStamps(ts, program.getSourceFile(app)!, program.getTypeChecker(), app, 'data-testid');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const withFiles = (code: string, files: Record<string, string>): string[] =>
+    analyzeWith(code, files).diagnostics.map((diagnostic) => diagnostic.code);
+
+  test('a helper reached through a barrel is the same function, with the same writes', () => {
+    const app = `import { decorate } from './barrel';
+const attr = ['data', 'testid'].join(document.documentElement.dataset.separator ?? '-');
+const props: Record<string, string> = { title: 'safe' };
+decorate(props, attr);
+export const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;
+`;
+    const files = {
+      'barrel.ts': `export { decorate } from './impl';\n`,
+      'impl.ts': `export function decorate(target: Record<string, string>, name: string) { target[name] = 'x'; }\n`,
+    };
+    expect(withFiles(app, files)).toEqual(['UNSAFE_SPREAD']);
+    // The same barrel over a read-only helper keeps the spread provable.
+    const readOnly = app.replace("decorate(props, attr);", "read(props);").replace("import { decorate } from './barrel';", "import { read } from './barrel';");
+    expect(
+      withFiles(readOnly, {
+        'barrel.ts': `export { read } from './impl';\n`,
+        'impl.ts': `export function read(target: Record<string, string>) { return target.title ?? ''; }\n`,
+      }),
+    ).toEqual([]);
+  });
+
+  test('an arrow const, a method and an unresolvable target are read as calls', () => {
+    const wrap = (body: string): string => `${body}
+export const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+    // An arrow const is a function this program declares.
+    expect(codes(wrap(`const attr = ['data', 'testid'].join('-');
+const props: Record<string, string> = { title: 'safe' };
+const decorate = (obj: Record<string, string>, name: string) => { obj[name] = 'x'; };
+decorate(props, attr);`))).toEqual(['UNSAFE_SPREAD']);
+    // A builtin method is a declaration with no body to read: a handoff.
+    expect(codes(wrap(`const props: Record<string, string> = { title: 'safe' };
+Object.keys(props);`))).toEqual(['UNSAFE_SPREAD']);
+    // A method call on the OBJECT can write its own receiver: the callee has no
+    // readable body either, so it stays unproven.
+    expect(codes(wrap(`const props: Record<string, string> = { title: 'safe' };
+props.assign('data-testid', 'method-marker');`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('delete, in the owner and inside the callee, is a write', () => {
+    const wrap = (body: string): string => `${body}
+export const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+    expect(codes(wrap(`const key = ['data', 'testid'].join('-');
+const props: Record<string, string> = { title: 'safe' };
+delete props[key];`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(wrap(`const key = ['data', 'testid'].join('-');
+const props: Record<string, string> = { title: 'safe' };
+function drop(o: Record<string, string>) { delete o[key]; }
+drop(props);`))).toEqual(['UNSAFE_SPREAD']);
+    // Deleting a spelled, ordinary key cannot introduce the attribute.
+    expect(codes(wrap(`const props: Record<string, string> = { title: 'safe' };
+delete props.title;`))).toEqual([]);
+  });
+
+  test('a method on a parameter inside the callee is a write into that argument', () => {
+    const wrap = (body: string): string => `${body}
+export const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+    expect(codes(wrap(`const props: Record<string, string> = { title: 'safe' };
+function touch(o: Record<string, string>) { o.hydrate('data-testid'); }
+touch(props);`))).toEqual(['UNSAFE_SPREAD']);
+  });
+});
