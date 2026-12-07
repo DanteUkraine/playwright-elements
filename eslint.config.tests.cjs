@@ -28,6 +28,19 @@ module.exports = [
     ],
   },
 
+  // CI guard scripts are plain ESM node scripts, not tests: no Playwright rules,
+  // but they do need the node globals (they run under node, like the shell guards).
+  {
+    files: ['test/ci/**/*.mjs'],
+    languageOptions: {
+      ecmaVersion: 'latest',
+      sourceType: 'module',
+      globals: {
+        ...globals.node,
+      },
+    },
+  },
+
   // Test files config - relaxed rules with Playwright plugin
   {
     files: [

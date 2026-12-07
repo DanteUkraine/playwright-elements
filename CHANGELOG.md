@@ -105,6 +105,14 @@ purpose. The migration block at the end says what to adjust.
 - **The dev server never serves a stale module.** The plugin answered with the
   plan it built at startup, so a request after an edit returned the old text; the
   content on disk decides now.
+- **The coverage gate measures the run that happened.** The package suite spawns
+  the CLI hundreds of times, so a run leaves ~1000 V8 dumps; merging them in one
+  `c8 report` call silently dropped executed ranges and reported the CLI group
+  ~2.4 points low — two runs of the same tree produced the same wrong number and
+  failed CI at 94.59% while `migrate`-only runs covered the very lines the merge
+  called unreachable. The dumps are now merged in batches
+  (`test/ci/check-coverage.mjs`): the same tree reports 97.06% on Node 22 and
+  97.2% on Node 24 against the 95% ratchet.
 
 ### Added
 

@@ -25,6 +25,7 @@ npm run build               # builds packages/testids then the root package
 npm run lint                # eslint over src (pre-commit hook runs it too)
 npm run lint:tests          # eslint over test suites (playwright ruleset)
 npm run ci:check-all        # entry points, subpath purity, readme fences, docs coverage
+npm run ci:check-coverage   # package suite under V8 coverage + per-group ratchets
 npm run test:types          # tsc type tests
 npm run test:unit           # root unit suite (playwright runner)
 npm run test:unit --workspace @playwright-elements/testids   # testids package suite
@@ -68,6 +69,12 @@ npm run integration:test    # needs `npm run integration:server` running on :345
 - `test/eslint-suppressions.json` is a ratchet: it records the pre-existing
   violations in the legacy suites so the tests can be linted today. Counts may
   only go down — lower one when you fix a file, never raise one for new code.
+- `test/ci/check-coverage.sh` delegates its report to
+  `test/ci/check-coverage.mjs`, which merges the V8 dumps in batches. A single
+  `c8 report` call over the whole dump directory (~1000 dumps: the suite spawns
+  the CLI hundreds of times) silently loses executed ranges and reports a lower
+  number for the same tree. Never replace the chunked merge with one call, and
+  never lower a `coverage` min to clear a red gate.
 - Nothing under `test/` is generated output. `generateIndexFile` runs only
   against temp directories (`test/index.generator.spec.playwright.ts`,
   `test/index.generator.cli.spec.playwright.ts`), and the types spec asserts its
