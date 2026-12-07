@@ -50,16 +50,17 @@
  */
 
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { makeHelperResolver, unwrapped } from '../cli/resolve';
 import { DECLARATION_MODULES, GENERATOR_HEADER } from '../cli/model';
 import { resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { encodeStampValue, STAMP_VALUE_PREFIX } from '../stamp';
-import { analyzeStamps, dedupeStamps, validateStamps, type StampRecord } from '../cli/stamps';
+import { analyzeProject } from '../cli/analyze';
+import { analyzeStamps, dedupeStamps, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
 import type { Diagnostic } from '../cli/diagnostics';
-import { isMacroModuleId, parseJsxModule, transformMacroModule } from './macro';
+import { forceHelperModule, isMacroModuleId, isMacroScriptId, parseJsxModule, parseModule, transformMacroModule } from './macro';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
 import { expandBuildTimeImports } from './expand';
 import { findHtmlAttribute, scanHtmlScripts } from './html';
@@ -96,6 +97,16 @@ export interface TestIdsPluginOptions {
    * when a literal collision with your own data cannot be renamed.
    */
   readonly verify?: 'artifacts' | 'off';
+  /**
+   * Macro mode only: path of the registry `generate-registry --macro` writes,
+   * relative to the Vite root (default `src/testIds/registry.generated.ts`).
+   *
+   * The generated registry is the typed mirror of the stamps, not a runtime
+   * dependency of the application: in macro mode a module that imports it fails
+   * the production build, because the import ships the codec and the path table
+   * into the artifact and renders an ID that production is supposed to strip.
+   */
+  readonly registry?: string;
 }
 
 interface ViteConfigLike {
@@ -209,6 +220,14 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   >();
   /** Every stamp declared in the project, deduplicated by declaration site. */
   let macroProjectStamps: StampRecord[] = [];
+  /**
+   * Imports written in modules Vite really transformed, with their coordinates:
+   * the production graph must not depend on the generated registry or on the
+   * test runtime, and only the graph (not the tsconfig) knows what ships.
+   */
+  const macroImports = new Map<string, { specifier: string; line: number; column: number }[]>();
+  /** Modules already re-read once because `buildStart` had not seen them. */
+  const macroUnknownModules = new Set<string>();
   /** Stamps of modules Vite really transformed (they may live outside the tsconfig). */
   const macroBundledStamps = new Map<string, StampRecord>();
   const macroAnalyzed = new Set<string>();
@@ -222,6 +241,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   };
 
   let root = process.cwd();
+  /** Absolute path of the registry `generate-registry --macro` writes. */
+  const registryFile = (): string => pathKey(resolve(root, options.registry ?? 'src/testIds/registry.generated.ts'));
   /** The TS module cached by the last analysis; `buildEnd` reuses it for the structural marker scan. */
   let tsModule: Ts | undefined;
   let results = new Map<string, FileResult>();
@@ -2466,6 +2487,8 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     }
     const diagnostics: Diagnostic[] = [];
     const records: StampRecord[] = [];
+    /** A legacy declaration anywhere in the program: the CLI refuses it, the graph must too. */
+    const legacy: string[] = [];
     for (const sub of project.projects) {
       if (!sub.files.length) continue;
       let program: import('typescript').Program;
@@ -2473,6 +2496,21 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         program = tsModule.createProgram({ rootNames: [...sub.files], options: sub.options as never });
       } catch {
         continue;
+      }
+      // The generated registry is the OUTPUT of the CLI, not a source of
+      // declarations: it legitimately holds defineTestId calls, so it is judged
+      // by the import audit (a module may not import it) instead.
+      const registry = registryFile();
+      const scannable = sub.files.filter((f) => pathKey(f) !== registry);
+      try {
+        const declarations = analyzeProject(tsModule, program, root, scannable, new Set());
+        diagnostics.push(...declarations.diagnostics);
+        if (declarations.entries.length || declarations.scopes.length) {
+          const first = declarations.entries[0] ?? declarations.scopes[0];
+          legacy.push(first.location);
+        }
+      } catch {
+        /* a subproject the declaration analysis cannot read is not a stamp problem */
       }
       const checker = program.getTypeChecker();
       for (const file of sub.files) {
@@ -2489,6 +2527,14 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       }
     }
     macroProjectStamps = dedupeStamps(records);
+    if (legacy.length) {
+      diagnostics.push({
+        code: 'LEGACY_DECLARATION',
+        location: legacy[0],
+        message:
+          'macro mode treats the testIdProps JSX stamp as the single source of test ID declaration, but defineTestId/defineTestIdScope declarations were also found in the scanned sources; migrate them to JSX stamps first (generate-registry migrate converts a legacy handwritten registry)',
+      });
+    }
     return diagnostics;
   };
 
@@ -2501,27 +2547,119 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       .map((d) => `  ${d.location} [${d.code}] ${d.message}${d.related ? ` (see ${d.related})` : ''}`)
       .join('\n');
 
+  /**
+   * Records the imports written in a module Vite really transformed. The
+   * production graph, not the tsconfig, decides what ships: a module that
+   * imports the generated registry or the test runtime puts the codec and the
+   * path table into the artifact, and only the graph knows it.
+   */
+  const recordMacroImports = (file: string, sourceFile: import('typescript').SourceFile): void => {
+    if (!tsModule) return;
+    const records: { specifier: string; line: number; column: number }[] = [];
+    const visit = (node: import('typescript').Node): void => {
+      const check = (specifier: import('typescript').Node | undefined): void => {
+        if (!specifier || !tsModule!.isStringLiteral(specifier)) return;
+        const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+        records.push({ specifier: specifier.text, line: line + 1, column: character + 1 });
+      };
+      if (tsModule!.isImportDeclaration(node) || tsModule!.isExportDeclaration(node)) check(node.moduleSpecifier);
+      tsModule!.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+    if (records.length) macroImports.set(file, records);
+  };
+
+  /** True when `specifier` — relative or aliased — denotes the generated registry. */
+  const importsRegistry = (specifier: string, file: string): boolean => {
+    const registry = registryFile();
+    const candidates = [specifier, applyAlias(specifier, resolvedConfig)].filter(
+      (candidate): candidate is string => typeof candidate === 'string',
+    );
+    for (const candidate of candidates) {
+      if (!candidate.startsWith('.') && !isAbsolute(candidate)) continue;
+      if (isAbsolute(candidate) && pathKey(candidate) === registry) return true;
+      const resolved = resolveRelativeFile(candidate, file);
+      if (resolved !== undefined && resolved === registry) return true;
+    }
+    return false;
+  };
+
+  /**
+   * What a macro-mode PRODUCTION module may import from the package: the strip
+   * helper and the read-only selectors. Everything else there is the test
+   * runtime - the package root re-exports the codec, the registry API and
+   * `testIdProps`, and a CJS entry ships all of it into the artifact.
+   */
+  const MACRO_PRODUCTION_ALLOWED = /^(?:@playwright-elements|playwright-elements)\/test[iI]ds\/(?:strippable|selectors)$/;
+  /** Any other specifier of this package (root included, subpaths included). */
+  const PACKAGE_SPECIFIER = /^(?:@playwright-elements\/testids|playwright-elements(?:\/test[iI]ds)?)(?:\/[\w./-]+)?$/;
+
   /** transform() body for macro mode: validate + inject (dev/E2E) or strip (production). */
   const macroTransform = (ctx: HookContext, code: string, id: string): TransformResult | null => {
-    if (!tsModule || !isMacroModuleId(id)) return null;
+    if (!tsModule) return null;
+    const jsx = isMacroModuleId(id);
+    if (!jsx && !isMacroScriptId(id)) return null;
     const file = pathKey(id.split('?')[0]);
+    const strip = macroStrip();
+    if (!jsx) {
+      // A plain module holds no stamp, but it can call the forwarding helper or
+      // import the registry/test runtime. Modules that mention neither cost a
+      // string test, not a parse.
+      const registryName = registryFile().split('/').pop() ?? '';
+      const interesting =
+        code.includes(FORWARD_HELPER_NAME) ||
+        code.includes('playwright-elements') ||
+        (registryName !== '' && code.includes(registryName));
+      if (!interesting) return null;
+      // Its runtime default cannot see the lane, so the plugin writes the
+      // decision into the helper call here as well.
+      const sourceFile = parseModule(tsModule, file, code);
+      recordMacroImports(file, sourceFile);
+      const forced = forceHelperModule(tsModule, file, code, attribute, strip);
+      return forced === null ? null : { code: forced, map: null };
+    }
     let entry = macroFiles.get(file);
     if (entry && entry.sourceFile.text !== code) {
       // Dev: the module changed after `buildStart`, so the project analysis (and
       // with it every checker) has to reflect the current text.
       analyzeMacroProject();
       entry = macroFiles.get(file);
+    } else if (!entry) {
+      // A module created after `buildStart` is not in the program yet: the
+      // project has to be re-read before it can be called out-of-project. One
+      // attempt per (file, text shape), so a genuinely foreign module does not
+      // rebuild the project on every request.
+      const attempt = `${file}|${code.length}`;
+      if (!macroUnknownModules.has(attempt)) {
+        macroUnknownModules.add(attempt);
+        analyzeMacroProject();
+        entry = macroFiles.get(file);
+      }
     }
     const current = entry && entry.sourceFile.text === code ? entry : undefined;
     const sourceFile = current ? current.sourceFile : parseJsxModule(tsModule, file, code);
+    recordMacroImports(file, sourceFile);
     // Without the owning subproject's checker a keyed stamp fails MACRO_ANALYSIS
-    // — an unverified key is never accepted silently.
+    // — an unverified key is never accepted silently — and a stamp in a file no
+    // tsconfig includes cannot be in the registry at all.
     const checker = current?.checker;
-    const strip = macroStrip();
-    const result = transformMacroModule(tsModule, code, file, attribute, strip, sourceFile, checker);
+    const result = transformMacroModule(tsModule, code, file, attribute, strip, sourceFile, checker, current !== undefined);
     macroAnalyzed.add(file);
     if (result.errors.length) {
       ctx.error('[playwright-elements/testids] macro build failed:\n' + formatMacroDiagnostics(result.errors));
+    }
+    // Cross-file uniqueness has to be judged against the CURRENT text: in dev a
+    // duplicate added after `buildStart` must fail on the next request, and
+    // removing it must clear the failure without a restart.
+    const own = `${file}:`;
+    const others = [...macroProjectStamps, ...macroBundledStamps.values()].filter((stamp) => !stamp.location.startsWith(own));
+    const duplicates = validateStamps(dedupeStamps([...others, ...result.stamps]));
+    if (duplicates.length) {
+      ctx.error(
+        '[playwright-elements/testids] macro build failed:\n' +
+          formatMacroDiagnostics(duplicates) +
+          '\n  One semantic path has exactly one declaration site in the whole project; this verdict reflects the module as it is now.',
+      );
     }
     for (const stamp of result.stamps) {
       macroTokens.add(stamp.dynamic ? `${STAMP_VALUE_PREFIX}${stamp.path}@` : encodeStampValue(stamp.path));
@@ -2529,6 +2667,37 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     }
     if (result.code === null) return null;
     return { code: result.code, map: null };
+  };
+
+  /**
+   * True when the artifact really CALLS the stamp.
+   *
+   * A visible label that spells `testIdProps(example)` is a string literal, and
+   * a `?raw` copy of a source file is text data: neither is a call, and the old
+   * textual regex failed the production build on both. Only an identifier or a
+   * property access actually invoked counts.
+   */
+  const macroCallSurvives = (text: string): boolean => {
+    if (!text.includes('testIdProps')) return false;
+    if (tsModule === undefined) return /\btestIdProps\s*\(/.test(text);
+    const sf = tsModule.createSourceFile('chunk.js', text, tsModule.ScriptTarget.Latest, true, tsModule.ScriptKind.JS);
+    let called = false;
+    const visit = (node: import('typescript').Node): void => {
+      if (called) return;
+      if (tsModule!.isCallExpression(node)) {
+        const callee = node.expression;
+        if (
+          (tsModule!.isIdentifier(callee) && callee.text === 'testIdProps') ||
+          (tsModule!.isPropertyAccessExpression(callee) && callee.name.text === 'testIdProps')
+        ) {
+          called = true;
+          return;
+        }
+      }
+      tsModule!.forEachChild(node, visit);
+    };
+    visit(sf);
+    return called;
   };
 
   /** Scans one bundle in a stripping (production) macro build and sanitizes its maps. */
@@ -2563,7 +2732,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         for (const token of macroTokens) {
           if (text.includes(token)) hits.push(`  RETAINED_TEST_ID: "${token}" survives in ${name}`);
         }
-        if (/\btestIdProps\s*\(/.test(text)) {
+        if (macroCallSurvives(text)) {
           hits.push(`  UNSTRIPPED_MACRO: a testIdProps(...) call survives in ${name}; the module was not transformed (unanalyzed import or query copy)`);
         }
       }
@@ -2635,6 +2804,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     async buildStart() {
       lastBundles.clear();
       if (macro) {
+        macroUnknownModules.clear();
         macroAnalyzed.clear();
         macroTokens.clear();
         macroBundledStamps.clear();
@@ -2689,6 +2859,33 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         const crossFile = macroProjectDiagnostics();
         if (crossFile.length) {
           this.error('[playwright-elements/testids] macro build failed:\n' + formatMacroDiagnostics(crossFile));
+        }
+        // The production graph may not depend on the generated registry or on
+        // the test runtime: either import keeps the codec and the path table in
+        // the artifact and renders an ID production is meant to strip.
+        if (macroStrip()) {
+          const dependencies: string[] = [];
+          for (const [file, imports] of macroImports) {
+            for (const record of imports) {
+              const at = `${file}:${record.line}:${record.column}`;
+              if (PACKAGE_SPECIFIER.test(record.specifier) && !MACRO_PRODUCTION_ALLOWED.test(record.specifier)) {
+                dependencies.push(
+                  `  ${at} [MACRO_RUNTIME_IMPORT] ${JSON.stringify(record.specifier)} keeps the test runtime in the production graph; import "@playwright-elements/testids/strippable" for omitTestIdAttribute (the only package runtime a production module needs) and keep the stamp, the registry and the builders in the test lane`,
+                );
+              } else if (importsRegistry(record.specifier, file)) {
+                dependencies.push(
+                  `  ${at} [MACRO_REGISTRY_IMPORT] the generated registry is imported here, so the codec and the path table ship and an ID is rendered at runtime; the registry is the typed mirror of the JSX stamps, not an application dependency - import it in tests only`,
+                );
+              }
+            }
+          }
+          if (dependencies.length) {
+            this.error(
+              '[playwright-elements/testids] macro production build failed:\n' +
+                dependencies.join('\n') +
+                '\n  Production emits no test IDs; the registry and the test runtime belong to the test lane.',
+            );
+          }
         }
         if (typeof this.getModuleIds !== 'function') return;
         const orphans: string[] = [];
@@ -2797,7 +2994,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
             for (const token of macroTokens) {
               if (text.includes(token)) hits.push(`  RETAINED_TEST_ID: "${token}" reaches the emitted ${chunk.fileName}`);
             }
-            if (/\btestIdProps\s*\(/.test(text)) hits.push(`  UNSTRIPPED_MACRO: a testIdProps(...) call reaches the emitted ${chunk.fileName}`);
+            if (macroCallSurvives(text)) hits.push(`  UNSTRIPPED_MACRO: a testIdProps(...) call reaches the emitted ${chunk.fileName}`);
           }
           if (hits.length) {
             this.error(`[playwright-elements/testids] macro production build failed:\n${[...new Set(hits)].join('\n')}`);

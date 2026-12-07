@@ -16,12 +16,21 @@
  * positions, several stamps on one element, an explicit `data-testid` — is a
  * diagnostic with `file:line:col`.
  *
+ * Every OTHER spread on a DOM element is held to the strict lane's rule, because
+ * in production the stamp is gone and the spread is the only thing left that
+ * could write the attribute: a spread the analysis can read key by key must not
+ * name the attribute (any case spelling, and a runtime-computed key cannot be
+ * excluded at all), and an opaque spread is refused outright unless it is the
+ * verified `omitTestIdAttribute(props)` helper — which the transformer forces
+ * to strip, since `process.env` is absent in a browser bundle. On a component an
+ * opaque spread stays ordinary prop forwarding.
+ *
  * The first argument must be a string literal obeying the path grammar. The
  * optional second argument must be a simple identifier resolving (through the
- * TS checker, not just the AST shape) to a `string`-typed parameter of the
- * current function or a local `const` initialized before the stamp; `any`,
- * potentially uninitialized values, property reads, calls, templates,
- * assignments, conditionals and wrappers are rejected.
+ * TS checker, not just the AST shape) to a `string`-compatible parameter of the
+ * current function or a local `const`/loop binding that is initialized on every
+ * path reaching the stamp; `any`, potentially uninitialized values, property
+ * reads, calls, templates, assignments, conditionals and wrappers are rejected.
  */
 
 import { DEFAULT_TEST_ID_ATTRIBUTE } from '../attribute';
@@ -78,15 +87,103 @@ const unwrapExpression = (ts: TsApi, expression: import('typescript').Expression
   }
 };
 
-/** The name of an object-literal property or JSX attribute when it is statically known. */
-const staticPropertyName = (ts: TsApi, name: import('typescript').Node): string | undefined => {
+/**
+ * The name of an object-literal property or JSX attribute when it is statically
+ * known: a plain name, a string/numeric literal, or a computed name whose
+ * expression is a literal or a `const` bound to one. A computed name built at
+ * runtime (`.join()`, a call, a template) is undefined - the caller decides
+ * whether that is a refusal or ordinary data.
+ */
+const staticPropertyName = (
+  ts: TsApi,
+  checker: TypeChecker | undefined,
+  name: import('typescript').Node,
+): string | undefined => {
   if (ts.isIdentifier(name)) return name.text;
   if (ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return name.text;
   if (ts.isComputedPropertyName(name)) {
     const inner = unwrapParens(ts, name.expression);
-    return ts.isStringLiteral(inner) || ts.isNumericLiteral(inner) ? inner.text : undefined;
+    if (ts.isStringLiteral(inner) || ts.isNumericLiteral(inner)) return inner.text;
+    if (ts.isIdentifier(inner) && checker) {
+      const symbol = checker.getSymbolAtLocation(inner);
+      const declaration = symbol?.declarations?.[0] ?? symbol?.valueDeclaration;
+      if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
+        const init = unwrapParens(ts, declaration.initializer);
+        if (ts.isStringLiteral(init) || ts.isNumericLiteral(init)) return init.text;
+      }
+    }
+    return undefined;
   }
   return undefined;
+};
+
+/**
+ * Modules whose `omitTestIdAttribute` export is the verified forwarding helper.
+ * A local function that merely spells the name is NOT it: the diagnostics and
+ * the transform both key off the import, never off the identifier text.
+ */
+export const FORWARD_HELPER_NAME = 'omitTestIdAttribute';
+
+export const FORWARD_HELPER_MODULES: ReadonlySet<string> = new Set([
+  '@playwright-elements/testids',
+  '@playwright-elements/testids/strippable',
+  'playwright-elements',
+  'playwright-elements/testids',
+]);
+
+/** The module specifier of an import specifier/namespace/default import. */
+const importModuleOf = (ts: TsApi, declaration: import('typescript').Node): string | undefined => {
+  if (!ts.isImportSpecifier(declaration) && !ts.isNamespaceImport(declaration) && !ts.isImportClause(declaration)) {
+    return undefined;
+  }
+  let current: import('typescript').Node | undefined = declaration;
+  while (current && !ts.isImportDeclaration(current)) current = current.parent;
+  const importDeclaration = current;
+  return importDeclaration && ts.isImportDeclaration(importDeclaration) && ts.isStringLiteral(importDeclaration.moduleSpecifier)
+    ? importDeclaration.moduleSpecifier.text
+    : undefined;
+};
+
+/** True when the callee is the package's `omitTestIdAttribute`, resolved by symbol. */
+const isForwardHelper = (
+  ts: TsApi,
+  checker: TypeChecker | undefined,
+  callee: import('typescript').Expression,
+): boolean => {
+  if (!checker) return false;
+  const target = unwrapExpression(ts, callee);
+  if (ts.isIdentifier(target)) {
+    const symbol = checker.getSymbolAtLocation(target);
+    if (!symbol) return false;
+    for (const declaration of symbol.declarations ?? []) {
+      if (!ts.isImportSpecifier(declaration)) continue;
+      const module = importModuleOf(ts, declaration);
+      const imported = (declaration.propertyName ?? declaration.name).text;
+      if (module !== undefined && FORWARD_HELPER_MODULES.has(module) && imported === FORWARD_HELPER_NAME) return true;
+    }
+    // An import of the package export through a supported re-export chain: the
+    // alias target's declaration lives in the installed package.
+    try {
+      const aliased = checker.getAliasedSymbol(symbol);
+      for (const declaration of aliased.declarations ?? []) {
+        if (/playwright-elements[\\/]testids[\\/](?:lib[\\/])?(?:index|strippable)\.[cm]?[jt]s$/.test(declaration.getSourceFile().fileName.replace(/\\/g, '/'))) {
+          return aliased.getName() === FORWARD_HELPER_NAME;
+        }
+      }
+    } catch {
+      /* an unresolved alias is simply not the helper */
+    }
+    return false;
+  }
+  if (ts.isPropertyAccessExpression(target) && !target.questionDotToken && target.name.text === FORWARD_HELPER_NAME) {
+    const symbol = checker.getSymbolAtLocation(target.expression);
+    for (const declaration of symbol?.declarations ?? []) {
+      if (!ts.isNamespaceImport(declaration)) continue;
+      const module = importModuleOf(ts, declaration);
+      if (module !== undefined && FORWARD_HELPER_MODULES.has(module)) return true;
+    }
+  }
+  return false;
 };
 
 /** The call expression when `node` is the callee of a macro call, else undefined. */
@@ -146,6 +243,73 @@ const isInside = (node: Node, ancestor: Node): boolean => {
   return false;
 };
 
+/** The statement a declaration belongs to, for the statement-list walk. */
+const owningStatement = (ts: TsApi, declaration: Node): Node | undefined => {
+  let current: Node | undefined = declaration;
+  while (current) {
+    const parent: Node | undefined = current.parent;
+    if (!parent) return undefined;
+    if (
+      ts.isSourceFile(parent) ||
+      ts.isBlock(parent) ||
+      ts.isModuleBlock(parent) ||
+      ts.isCaseClause(parent) ||
+      ts.isDefaultClause(parent)
+    ) {
+      return current;
+    }
+    // `for (const row of keys)` / `for (const i = 0; …)`: the loop governs it.
+    if (
+      (ts.isForStatement(parent) || ts.isForOfStatement(parent) || ts.isForInStatement(parent)) &&
+      (parent as unknown as { initializer?: Node }).initializer === current
+    ) {
+      return parent;
+    }
+    current = parent;
+  }
+  return undefined;
+};
+
+/**
+ * True when `declaration` is guaranteed initialized every time `use` runs.
+ *
+ * Being earlier in the file is not enough: a `const` in `case 0:` has finished
+ * its initializer by the time a stamp in `case 1:` is reached in the text, yet
+ * the path that reaches the stamp never ran it - tsc reports TS2454 for the
+ * same shape and the browser throws at render time. The declaration must share
+ * the statement list with the statement that reaches the stamp and precede it,
+ * or sit in an enclosing block before that block's statement; a loop binding is
+ * live everywhere inside its own loop.
+ */
+const isLiveAt = (ts: TsApi, declaration: Node, use: Node): boolean => {
+  const owner = owningStatement(ts, declaration);
+  if (!owner) return false;
+  if (ts.isForStatement(owner) || ts.isForOfStatement(owner) || ts.isForInStatement(owner)) {
+    return isInside(use, owner);
+  }
+  let child: Node = use;
+  let parent: Node | undefined = use.parent;
+  while (parent) {
+    if (
+      ts.isBlock(parent) ||
+      ts.isSourceFile(parent) ||
+      ts.isModuleBlock(parent) ||
+      ts.isCaseClause(parent) ||
+      ts.isDefaultClause(parent)
+    ) {
+      const statements = (parent as unknown as { statements?: readonly Node[] }).statements ?? [];
+      const ownerIndex = statements.indexOf(owner);
+      if (ownerIndex >= 0) {
+        const childIndex = statements.indexOf(child);
+        return childIndex >= 0 && ownerIndex < childIndex;
+      }
+    }
+    child = parent;
+    parent = parent.parent;
+  }
+  return false;
+};
+
 /** A binding occurrence of an identifier (its declaration name), not a reference. */
 const isBindingName = (ts: TsApi, ident: import('typescript').Identifier): boolean => {
   const parent = ident.parent;
@@ -177,7 +341,7 @@ const isBindingName = (ts: TsApi, ident: import('typescript').Identifier): boole
  */
 const isStringLike = (ts: TsApi, type: Type): boolean => {
   if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
-  if (type.flags & (ts.TypeFlags.String | ts.TypeFlags.StringLiteral)) return true;
+  if (type.flags & (ts.TypeFlags.String | ts.TypeFlags.StringLiteral | ts.TypeFlags.TemplateLiteral)) return true;
   const parts = (type as unknown as { types?: Type[] }).types;
   if (!parts || !(type.flags & (ts.TypeFlags.Union | ts.TypeFlags.Intersection))) return false;
   if (type.flags & ts.TypeFlags.Union) return parts.every((part) => isStringLike(ts, part));
@@ -269,12 +433,12 @@ export function analyzeStamps(
         variable &&
         ts.isVariableDeclarationList(variable.parent) &&
         (variable.parent.flags & ts.NodeFlags.Const) !== 0 &&
-        variable.initializer !== undefined &&
         isInside(variable, fn) &&
-        // The initializer must have FINISHED before the stamp runs: a stamp
-        // inside that very initializer reads the binding in its dead zone
-        // (`const view = <div {...testIdProps('a.b', view)} />`).
-        variable.initializer.getEnd() <= call.getStart(sourceFile)
+        // The binding must be initialized on EVERY path that reaches the stamp:
+        // a stamp inside that very initializer reads it in its dead zone
+        // (`const view = <div {...testIdProps('a.b', view)} />`), and a `const`
+        // in another `switch` branch is never initialized on this path.
+        isLiveAt(ts, variable, call)
       ) {
         bound = true;
       }
@@ -284,7 +448,7 @@ export function analyzeStamps(
       error(
         'MACRO_KEY_BINDING',
         keyIdent,
-        `the instance key ${JSON.stringify(keyIdent.text)} must resolve to a parameter of the current function or a local const initialized before the stamp in this function (found ${what}); a const declared after the stamp, a let, an import or a module-level binding is not accepted`,
+        `the instance key ${JSON.stringify(keyIdent.text)} must resolve to a parameter of the current function, a local const or a loop binding that is initialized on every path reaching the stamp (found ${what}); a const declared after the stamp, one declared in another branch (a different switch case, an if-block), a let, an import or a module-level binding is not accepted`,
       );
       return;
     }
@@ -363,49 +527,103 @@ export function analyzeStamps(
 
   /**
    * The object literal a spread expression statically denotes, if any: an inline
-   * literal, or one reached through a `const` binding (aliases included). A
-   * runtime-computed spread stays unresolved — the artifact scan is its net.
+   * literal, or one reached through a `const` binding (aliases included), plus
+   * the declaration that owns it so a `let` can be refused. A runtime-computed
+   * spread stays unresolved.
    */
   const objectLiteralOf = (
     expression: import('typescript').Expression,
     depth = 0,
-  ): import('typescript').ObjectLiteralExpression | undefined => {
+  ): { literal: import('typescript').ObjectLiteralExpression; declaration?: import('typescript').VariableDeclaration } | undefined => {
     if (depth > 4) return undefined;
     const inner = unwrapExpression(ts, expression);
-    if (ts.isObjectLiteralExpression(inner)) return inner;
+    if (ts.isObjectLiteralExpression(inner)) return { literal: inner };
     if (!ts.isIdentifier(inner)) return undefined;
     const symbol = checker?.getSymbolAtLocation(inner);
     const declaration = symbol?.declarations?.[0] ?? symbol?.valueDeclaration;
     if (!declaration || !ts.isVariableDeclaration(declaration)) return undefined;
     if (!ts.isVariableDeclarationList(declaration.parent) || (declaration.parent.flags & ts.NodeFlags.Const) === 0) return undefined;
     if (!declaration.initializer) return undefined;
-    return objectLiteralOf(declaration.initializer, depth + 1);
+    const resolved = objectLiteralOf(declaration.initializer, depth + 1);
+    return resolved && { ...resolved, declaration };
   };
 
-  /** Reports every statically readable property of `literal` that names the policed attribute. */
-  const scanSpreadLiteral = (
+  /**
+   * One JSX spread on a DOM element, judged the way the strict lane judges it:
+   * a spread can carry the reserved attribute under a runtime-computed key, and
+   * no artifact scan can see a name built at render time, so only a spread the
+   * analysis can read key by key - or the verified forwarding helper - is
+   * accepted there. On a component an opaque spread stays ordinary forwarding;
+   * a key the analysis CAN read must still not be the attribute.
+   */
+  type SpreadVerdict =
+    | { readonly kind: 'ok' }
+    | { readonly kind: 'raw'; readonly node: Node }
+    | { readonly kind: 'computed'; readonly node: Node }
+    | { readonly kind: 'opaque'; readonly node: Node };
+
+  const classifyLiteral = (
     literal: import('typescript').ObjectLiteralExpression,
-    spread: import('typescript').JsxSpreadAttribute,
-    depth = 0,
-  ): void => {
-    if (depth > 4) return;
+    dom: boolean,
+    depth: number,
+  ): SpreadVerdict => {
     for (const property of literal.properties) {
       if (ts.isSpreadAssignment(property)) {
-        const nested = objectLiteralOf(property.expression);
-        if (nested) scanSpreadLiteral(nested, spread, depth + 1);
+        const inner = classifySpread(property.expression, dom, depth + 1);
+        if (inner.kind !== 'ok') return inner;
         continue;
       }
       const name = ts.isPropertyAssignment(property) || ts.isMethodDeclaration(property) || ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property)
         ? property.name
         : undefined;
-      const text = name === undefined ? undefined : staticPropertyName(ts, name);
-      if (text !== undefined && text.toLowerCase() === attribute.toLowerCase()) {
-        error(
-          'RAW_ATTRIBUTE',
-          property,
-          `a spread on this element statically carries ${JSON.stringify(text)}, the test ID attribute, and macro mode refuses it in any case spelling ('${attribute.toUpperCase()}' included) because the HTML parser lowercases attribute names; remove the key from the spread object, or forward it through omitTestIdAttribute(props)`,
-        );
+      if (name === undefined) continue;
+      const text = staticPropertyName(ts, checker, name);
+      if (text === undefined) {
+        if (ts.isComputedPropertyName(name)) return { kind: 'computed', node: name };
+        continue;
       }
+      if (text.toLowerCase() === attribute.toLowerCase()) return { kind: 'raw', node: name };
+    }
+    return { kind: 'ok' };
+  };
+
+  const classifySpread = (
+    expression: import('typescript').Expression,
+    dom: boolean,
+    depth = 0,
+  ): SpreadVerdict => {
+    if (depth > 4) return dom ? { kind: 'opaque', node: expression } : { kind: 'ok' };
+    const node = unwrapExpression(ts, expression);
+    if (ts.isCallExpression(node) && isForwardHelper(ts, checker, node.expression)) return { kind: 'ok' };
+    if (ts.isObjectLiteralExpression(node)) return classifyLiteral(node, dom, depth);
+    const resolved = objectLiteralOf(node);
+    if (resolved) return classifyLiteral(resolved.literal, dom, depth);
+    return dom ? { kind: 'opaque', node } : { kind: 'ok' };
+  };
+
+  const reportSpread = (verdict: SpreadVerdict): void => {
+    if (verdict.kind === 'raw') {
+      error(
+        'RAW_ATTRIBUTE',
+        verdict.node,
+        `a spread on this element statically carries ${JSON.stringify(verdict.node.getText(sourceFile))}, the test ID attribute, and macro mode refuses it in any case spelling ('${attribute.toUpperCase()}' included) because the HTML parser lowercases attribute names; remove the key from the spread object, or forward it through omitTestIdAttribute(props)`,
+      );
+      return;
+    }
+    if (verdict.kind === 'computed') {
+      error(
+        'RAW_ATTRIBUTE',
+        verdict.node,
+        `the key of ${JSON.stringify(verdict.node.getText(sourceFile))} inside a JSX spread is computed at runtime, so macro mode cannot exclude ${attribute} from this spread; pass a statically named object, or strip the reserved key with {...omitTestIdAttribute(props)}`,
+      );
+      return;
+    }
+    if (verdict.kind === 'opaque') {
+      error(
+        'UNSAFE_SPREAD',
+        verdict.node,
+        `an opaque spread here can carry ${JSON.stringify(attribute)} under a runtime-computed key, and macro mode cannot exclude it (HTML lowercases attribute names, so binding out one case variant is not enough); enumerate the props explicitly ({...{ id: props.id }}), strip the reserved key with the verified helper ({...omitTestIdAttribute(props)} - the adapter forces it to remove the attribute in production), or forward through a component`,
+      );
     }
   };
 
@@ -414,7 +632,7 @@ export function analyzeStamps(
   ): void => {
     for (const property of opening.attributes.properties) {
       if (ts.isJsxAttribute(property)) {
-        const text = ts.isIdentifier(property.name) ? property.name.text : staticPropertyName(ts, property.name);
+        const text = ts.isIdentifier(property.name) ? property.name.text : staticPropertyName(ts, checker, property.name);
         if (text !== undefined && text.toLowerCase() === attribute.toLowerCase()) {
           error(
             'RAW_ATTRIBUTE',
@@ -435,13 +653,16 @@ export function analyzeStamps(
     if (stampSpreads.length > 1) {
       error('MACRO_MULTIPLE', opening, `at most one ${TEST_ID_MACRO_NAME} stamp is allowed per element, found ${stampSpreads.length}`);
     }
-    // An ordinary spread may stay opaque (forwarding through props is
-    // legitimate), but a key the analysis CAN read must not be the attribute:
-    // in production the stamp is gone, so such a key ships to the DOM.
+    // In production the stamp is gone, so any other spread on the element is
+    // the only thing that could still write the attribute: on a DOM element it
+    // must be readable key by key or be the verified helper (see
+    // classifySpread); on a component only a key the analysis CAN read is
+    // refused, because opaque forwarding there lands on the component's own DOM
+    // element, which this rule covers when that element is reached.
+    const dom = isDomTag(ts, opening.tagName);
     for (const property of opening.attributes.properties) {
       if (!ts.isJsxSpreadAttribute(property) || stampSpreads.includes(property)) continue;
-      const literal = objectLiteralOf(property.expression);
-      if (literal) scanSpreadLiteral(literal, property);
+      reportSpread(classifySpread(property.expression, dom));
     }
     for (const spread of stampSpreads.slice(0, 1)) {
       const expression = unwrapParens(ts, spread.expression) as import('typescript').CallExpression;
