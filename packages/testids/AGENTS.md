@@ -147,6 +147,20 @@ and the plugin, so generator and transformer always agree):
   `MACRO_KEY_BINDING`, `MACRO_KEY_TYPE`, `MACRO_ANALYSIS` (keyed stamp without a
   checker — never a silent pass), `UNANALYZED_MODULE` (unanalyzed bundled TSX),
   `UNSTRIPPED_MACRO` / `RETAINED_TEST_ID` (artifact scan in a stripping build).
+- The object a non-stamp spread reads is judged AT THE SPREAD, in the macro lane
+  only: a mutator whose key the analysis cannot read
+  (`Reflect.set(props, attr, …)`, `Object.defineProperty(props, attr, …)`), a
+  `let` key that was reassigned (`let name = 'title'; name = attr;
+  props[name] = …`), and a CALL that receives the object are writes. A call is
+  decided by the callee's own parameter summary when the callee is a function the
+  program declares — a helper that only reads the object, or writes a key it
+  spells (`function touch(a) { a.title = … }`), cannot add the attribute and
+  keeps the spread provable, while one that writes a key it cannot read
+  (`function decorate(o, name) { o[name] = … }`), hands the object on (a return,
+  a store, `arguments`, an unresolved call), or is re-entered through a cycle
+  does not — and by the argument index otherwise, so a rest parameter maps
+  `items[1]` onto the SECOND argument. The strict lane keeps its own published
+  contract for calls (the artifact scan); see §5.
 - Path grammar (`validateStampPath`): dot-separated segments, each
   `[a-z][a-zA-Z0-9]*`; no empty segments; `constructor`/`prototype`/`__proto__`
   reserved; ≤32 segments, ≤256 chars. File name/line/scan order never matter.
@@ -187,7 +201,12 @@ and the plugin, so generator and transformer always agree):
   the project analysis when a module's text changes and judges the CURRENT text
   on every transform: a duplicate added after startup fails the next request
   (500 + `DUPLICATE_PATH`, the other location in `related`), removing it clears
-  the failure without a restart.
+  the failure without a restart. The verdict is the CURRENT set in EITHER request
+  order: a per-module record of a file the project analysis owns is dropped
+  before the uniqueness check, so after two files are saved at once
+  (`A: watchlist.root -> watchlist.renamed`, `B: watchlist.helper -> watchlist.root`)
+  asking B first answers 200 instead of reporting the path A had already
+  released; a real duplicate between the two files still fails.
   Rendered instances: `assertNoDuplicateStamps(document)`
   / `findDuplicateStamps(root?)` detect a repeated static stamp or (path,key)
   pair and name the value; they do NOT pierce shadow DOM/iframes — pass each
@@ -218,7 +237,16 @@ and the plugin, so generator and transformer always agree):
   in its own chunk); `import type`, all-type-only named imports and
   `typeof import(...)` exist only for typing and are ignored.
   `/strippable` and `/selectors` are the only package runtime a production
-  module may import. The plugin option
+  module may import. The audit matches the RESOLVED target, not the spelling: a
+  `resolve.alias` entry (`'@stampRuntime' ->
+  '@playwright-elements/testids/stamp'`) and an alias pointing straight into the
+  installed package are both `MACRO_RUNTIME_IMPORT`, and the diagnostic names the
+  alias and its target. A verbatim query copy is judged too: a `?raw`/`?url`/
+  `?inline` import of a module carrying test metadata fails a stripping build
+  with `UNANALYZED_MODULE` at the IMPORT site — the macro callee is an ambient
+  global, so a CALL to `testIdProps(...)` is the marker, while a visible label
+  spelling `Example testIdProps(example)` is a JSX text node and a `?raw` copy of
+  a marker-free module keeps Vite's semantics. The plugin option
   `registry` (default `src/testIds/registry.generated.ts`) names the generated
   file: it is excluded from the legacy scan and is the path the audit matches.
 - Legacy `defineTestId`/`defineTestIdScope` in any scanned source fails BOTH
@@ -271,7 +299,9 @@ and the plugin, so generator and transformer always agree):
   helper for DOM elements: `props` unchanged when test IDs are enabled (E2E
   lane); a shallow copy without the reserved attribute, compared
   CASE-INSENSITIVELY (HTML lowercases attribute names, so `DATA-TESTID` counts),
-  when stripping. The copy reads EVERY own enumerable value (the reserved one
+  when stripping. The copy is over own enumerable keys (`Reflect.ownKeys`), so a
+  symbol key and an own `__proto__` key survive it exactly as they survive the
+  E2E lane's untouched object. The copy reads EVERY own enumerable value (the reserved one
   included) before it filters, so a getter's side effect runs in BOTH lanes — a
   copy that skipped the reserved getter made the same component render
   different text in the two builds. Spread the ONE-argument form on a DOM
@@ -524,11 +554,21 @@ export default defineConfig({
   so it is refused there — and its stripping copy reads every own enumerable
   value before filtering, so a reserved-key getter runs in both lanes (fixtures
   `dom-spread-helper-uppercase`, `dom-spread-forward-control`,
-  `helper-getter-parity`). Prop order, getters, `ref`, handlers and ARIA are
+  `helper-getter-parity`). The copy carries the object's OWN enumerable
+  properties, symbol keys included (`Object.keys` reports none of them) and an
+  own `__proto__` key as a plain property (`Object.defineProperty`, not
+  `out[key] = …`, which would re-point the copy's prototype). An OPTIONAL call
+  (`omitTestIdAttribute?.(props)`) is `UNSAFE_SPREAD`: the adapter never pins a
+  call it does not rewrite. Prop order, getters, `ref`, handlers and ARIA are
   preserved. A write into a spread object after its declaration (directly, or
-  through an alias of it) is judged at the level of the key — the initial
-  literal is not what renders. Anything else on a DOM element fails with
-  `UNSAFE_SPREAD` and `file:line:col`. For
+  through an alias of it, including `Reflect.set`/`defineProperty` with a key
+  the analysis cannot read) is judged at the level of the key — the initial
+  literal is not what renders. The strict lane does NOT refuse a CALL that
+  receives the object statically: its published contract judges those shapes on
+  the emitted artifact (`RETAINED_ATTRIBUTE`, which sees a spelled attribute
+  name only), and a key composed at runtime therefore stays an open blocker
+  there. Macro mode closes it (see §2b). Anything else on a DOM element fails
+  with `UNSAFE_SPREAD` and `file:line:col`. For
   deliberate forwarding through a component, project the props. Do not rely on
   mutation-through-rest tricks: they are not analysed and predictably fail as
   `RAW_ATTRIBUTE` or `UNSAFE_SPREAD`.
@@ -689,7 +729,9 @@ export default defineConfig({
   expected stamps in the E2E lane, `a b c` → `b a c`).
 - DOM-only mode (default, no plugin) remains for other bundlers/frameworks.
   webpack/Babel adapter is a future addition — do not claim it works.
-- Tests: `test/vite-prove.spec.ts` (the proof rules), `test/vite-transform.spec.ts`
+- Tests: `test/macro-round8.spec.ts` (the round-8 reproductions repeated from a
+  freshly packed tarball: artifact, real Chromium DOM, both dev request orders),
+  `test/vite-prove.spec.ts` (the proof rules), `test/vite-transform.spec.ts`
   (through the adapter), `test/vite-plugin.spec.ts`, `test/vite-hooks.spec.ts`,
   `test/vite-analysis.spec.ts`, `test/vite-collect.spec.ts`,
   `test/vite-html-final.spec.ts` (both engines), and the `test/strict-lanes.spec.ts`

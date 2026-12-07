@@ -410,7 +410,10 @@ in code; the DOM check covers the instances actually rendered.
   transformer no longer disagrees with the generator about the macro contract.
 - `vite dev` re-judges the project against the CURRENT text on every module
   update: a duplicate added after startup fails the next request with
-  `DUPLICATE_PATH` and removing it clears the failure without a restart.
+  `DUPLICATE_PATH` and removing it clears the failure without a restart. After
+  two files are saved at once the verdict is the current set in EITHER request
+  order - the module that takes a path another file just released answers 200
+  even when it is asked first.
 - Every other spread on a DOM element is held to the strict lane's rule, because
   in production the stamp is gone and the spread is the only thing left that
   could write the attribute: a spread the analysis can read must not name the
@@ -419,18 +422,27 @@ in code; the DOM check covers the instances actually rendered.
   (`RAW_ATTRIBUTE`), and any other spread there is `UNSAFE_SPREAD`. The literal a
   spread starts as is not the evidence: a write into that object after its
   declaration - directly, through an alias, `delete`, `Object.assign` or a
-  `Reflect` mutator - is judged at the level of the key (`RAW_ATTRIBUTE` when it
-  names the attribute, `UNSAFE_SPREAD` when the key cannot be read). Ordinary
-  props and the order they are evaluated in are untouched. On a component an
-  opaque spread stays legal prop forwarding.
+  `Reflect` mutator whose key the analysis cannot read - is judged at the level
+  of the key (`RAW_ATTRIBUTE` when it names the attribute, `UNSAFE_SPREAD` when
+  the key cannot be read), and so is a `let` key that was reassigned. A CALL
+  that receives the object is judged by the callee's own parameter summary when
+  the callee is a function this program declares: a helper that only reads the
+  object, or writes a key it spells, keeps the spread provable, and one that
+  writes a key it cannot read (`function decorate(o, name) { o[name] = … }`) or
+  hands the object on does not. Ordinary props and the order they are evaluated
+  in are untouched. On a component an opaque spread stays legal prop forwarding.
 - The verified form is `{...omitTestIdAttribute(rest)}` with EXACTLY one
   argument, and the adapter writes the lane's verdict into the call
   (`rest, void 0, true` in a stripping build, `false` in the E2E lane): the
   helper's runtime default reads `process.env`, which a browser bundle never
   has, so trusting the flag left the attribute in production. A call with an
   explicit attribute or strip argument is not rewritten, so it is refused as
-  `UNSAFE_SPREAD` on a DOM element instead of being trusted. Import the helper
-  from `@playwright-elements/testids/strippable`.
+  `UNSAFE_SPREAD` on a DOM element instead of being trusted, and so is an
+  optional call (`omitTestIdAttribute?.(rest)`), which the adapter never pins to
+  the lane. Its stripping copy carries the object's own enumerable properties,
+  symbol keys and an own `__proto__` included, so `Object.hasOwn` answers the
+  same in both lanes. Import the helper from
+  `@playwright-elements/testids/strippable`.
 - The generator and the transformer share one analyzer
   (`testIdProps` symbol + form), so they always agree on what a valid stamp is.
 - Verified environments: Vite 8.4.1 + `@vitejs/plugin-react` 6.3.1 + React 19.3.1
@@ -1224,14 +1236,18 @@ shallow copy without the reserved attribute, compared **case-insensitively** -
 the HTML parser lowercases attribute names, so `DATA-TESTID` renders as
 `data-testid`. The copy reads every own enumerable value (the reserved one
 included) before it filters, so a getter's side effect runs in BOTH lanes
-instead of only where the object is handed to the renderer. Prop order, getters,
+instead of only where the object is handed to the renderer, and it carries the
+object's own enumerable keys as they are - symbol keys, and an own `__proto__`
+key defined as a plain property instead of re-pointing the copy's prototype - so
+`Object.hasOwn` answers the same in both lanes. Prop order, getters,
 `ref`, handlers and ARIA props are preserved. Both Vite lanes recognize this
 call by symbol and allow its spread on a DOM element - the ONE-argument form,
 which they rewrite with their own verdict (`props, void 0, true` while
 stripping, `false` in the E2E lane): the helper's runtime default reads
 `process.env`, which a browser bundle does not have, so the flag alone left the
-attribute in production. A call with an explicit attribute or strip argument is
-not rewritten and is `UNSAFE_SPREAD` on a DOM element; every other opaque or
+attribute in production. A call with an explicit attribute or strip argument,
+and an optional call (`omitTestIdAttribute?.(rest)`), are not rewritten and are
+`UNSAFE_SPREAD` on a DOM element; every other opaque or
 rest spread there is `UNSAFE_SPREAD` in strict mode and in macro mode alike. Import it from `@playwright-elements/testids/strippable` in macro mode -
 the package root re-exports the whole test runtime, which a production graph
 must not carry.

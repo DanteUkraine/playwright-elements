@@ -313,17 +313,29 @@ computed at runtime — `{ [["data", "testid"].join("-")]: "marker" }` — canno
 excluded at all (`RAW_ATTRIBUTE`); every other spread on a DOM element is
 `UNSAFE_SPREAD`. The literal a spread starts as is not the evidence: a write
 into that object after its declaration — directly, through an alias, `delete`,
-`Object.assign` or a `Reflect` mutator — is judged at the level of the key
-(`RAW_ATTRIBUTE` when it names the attribute, `UNSAFE_SPREAD` when the key
-cannot be read). Ordinary props and the order they are evaluated in are
-untouched, and on a component an opaque spread stays legal prop forwarding. The
+`Object.assign` or a `Reflect` mutator whose key the analysis cannot read — is
+judged at the level of the key (`RAW_ATTRIBUTE` when it names the attribute,
+`UNSAFE_SPREAD` when the key cannot be read), and so is a `let` key that was
+reassigned. A CALL that receives the object is decided by the callee's own
+parameter summary when the callee is a function this program declares: a helper
+that only reads the object, or writes a key it spells (`function touch(a) {
+a.title = … }`), cannot add the attribute and keeps the spread provable, while
+one that writes a key it cannot read (`function decorate(o, name) { o[name] =
+… }`) or hands the object on to code the analysis never sees is a write. A rest
+parameter maps a static element index onto the ARGUMENT, so `items[1][key]`
+writes the second argument. Ordinary props and the order they are evaluated in
+are untouched, and on a component an opaque spread stays legal prop forwarding. The
 verified form is the ONE-argument helper, and the adapter writes the lane's
 verdict into that call — `{...omitTestIdAttribute(rest)}` becomes
 `omitTestIdAttribute(rest, void 0, true)` while stripping and `..., false` in the
 E2E lane — because the helper's runtime default reads `process.env`, which a
 browser bundle never has. A call with an explicit attribute or strip argument is
 not rewritten (the adapter does not control that decision), so it is
-`UNSAFE_SPREAD` on a DOM element. Import it from
+`UNSAFE_SPREAD` on a DOM element — and an OPTIONAL call
+(`omitTestIdAttribute?.(rest)`) is refused for the same reason. The stripping
+copy carries the object's own enumerable properties, symbol keys included, and
+keeps an own `__proto__` key as a plain property, so `Object.hasOwn` answers the
+same in both lanes. Import it from
 `@playwright-elements/testids/strippable`.
 
 **Production dependencies.** The generated registry is the typed mirror of the
@@ -331,7 +343,10 @@ stamps, not an application dependency: a production module that imports it
 (relative, aliased, any form) fails the build with `MACRO_REGISTRY_IMPORT`, and
 one that imports the package root, the stamp runtime or the builders fails with
 `MACRO_RUNTIME_IMPORT` — the registry ships the codec and the path table and the
-CJS package entry ships the whole runtime. The only package runtime a production
+CJS package entry ships the whole runtime. The audit matches the RESOLVED
+target: a `resolve.alias` entry that renames the subpath
+(`'@stampRuntime' -> '@playwright-elements/testids/stamp'`) is refused like the
+literal specifier, and the diagnostic names the alias and its target. The only package runtime a production
 module may import is `/strippable` (the strip helper) or `/selectors`. Set the
 `registry` plugin option when the CLI writes the registry elsewhere (default
 `src/testIds/registry.generated.ts`); that file is excluded from the legacy scan
