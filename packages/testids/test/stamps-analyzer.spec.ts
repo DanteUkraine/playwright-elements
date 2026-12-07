@@ -72,6 +72,32 @@ test.describe('a key must be initialized when the stamp runs', () => {
     // A const that finished evaluating is fine.
     expect(codes(`export function A() { const key = "AAPL"; return <div {...testIdProps("a.b", key)}>x</div>; }`)).toEqual([]);
   });
+
+  test('a const in the same branch or an enclosing block is live', () => {
+    // Same `switch` clause, after the declaration: the initializer ran.
+    expect(codes(`export function A({ mode }: { mode: number }) { switch (mode) { case 0: { const rowId = String(mode); return <div {...testIdProps("a.b", rowId)}>x</div>; } } return null; }`)).toEqual([]);
+    // Enclosing block, before the statement that reaches the stamp.
+    expect(codes(`export function B({ flag }: { flag: boolean }) { const rowId = String(flag); if (flag) { return <div {...testIdProps("a.c", rowId)}>x</div>; } return null; }`)).toEqual([]);
+  });
+
+  test('a key from another switch branch is not initialized on this path', () => {
+    // The initializer of the `case 0` const ended earlier in the text, and the
+    // path that reaches the stamp never ran it: tsc reports TS2454 here.
+    const branched = `export function App({ mode }: { mode: number }) { switch (mode) { case 0: { const rowId = String(Date.now()); void rowId; break; } case 1: return <main {...testIdProps("watchlist.row", rowId)}>Hello</main>; } return null; }`;
+    expect(codes(branched)).toEqual(['MACRO_KEY_BINDING']);
+    // The same key without the branch: a statement-level const before the return.
+    expect(codes(`export function App2({ mode }: { mode: number }) { const rowId = String(mode); return <main {...testIdProps("watchlist.row", rowId)}>Hello</main>; }`)).toEqual([]);
+  });
+
+  test('a for-of binding is initialized by its own iteration only', () => {
+    expect(codes(`export function B({ keys }: { keys: string[] }) { const rows: unknown[] = []; for (const rowId of keys) { rows.push(<li {...testIdProps("a.row", rowId)}>{rowId}</li>); } return rows; }`)).toEqual([]);
+    // Outside its loop the binding does not exist at all.
+    expect(codes(`export function C({ keys }: { keys: string[] }) { for (const rowId of keys) { void rowId; } return <div {...testIdProps("a.b", rowId)}>x</div>; }`)).toEqual(['MACRO_KEY_BINDING']);
+  });
+
+  test('a template-literal key type is a string', () => {
+    expect(codes('type RowId = `bk-${string}`;\nexport function A({ rowId }: { rowId: RowId }) { return <div {...testIdProps("a.b", rowId)}>x</div>; }')).toEqual([]);
+  });
 });
 
 test.describe('valid string keys the analyzer used to reject', () => {
@@ -101,7 +127,7 @@ test.describe('the policed attribute is compared the way the DOM compares it', (
     expect(codes(`export const A = () => <b Data-TestId="old" {...testIdProps("a.b")}>x</b>;`)).toEqual(['RAW_ATTRIBUTE']);
   });
 
-  test('a statically readable spread key is RAW_ATTRIBUTE; opaque forwarding is not', () => {
+  test('a statically readable spread key is RAW_ATTRIBUTE; a DOM spread must be provable', () => {
     const constBound = `const props = { "data-testid": "old" };
 export const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`;
     expect(codes(constBound)).toEqual(['RAW_ATTRIBUTE']);
@@ -109,12 +135,47 @@ export const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`;
     // Nested spread inside the literal is followed too.
     expect(codes(`const inner = { 'data-testid': 'old' };
 export const A = () => <main {...{ title: 'safe', ...inner }} {...testIdProps("a.root")}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
-    // Ordinary spreads keep working: a safe literal and a component-forwarded object.
+    // A literal with only ordinary keys is provably safe and keeps working.
     expect(codes(`const props = { title: 'safe' };
 export const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual([]);
-    expect(codes(`export const A = (p: object) => <main {...p} {...testIdProps("a.root")}>x</main>;`)).toEqual([]);
+    // An opaque spread on a DOM element can carry the attribute under a key no
+    // scan can see, so it is refused there - and stays legal on a component.
+    expect(codes(`export const A = (p: object) => <main {...p} {...testIdProps("a.root")}>x</main>;`)).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(`const Card = (p: object) => null;
+export const A = (p: object) => <Card {...p} />;`)).toEqual([]);
   });
 });
+
+  test('transparent TS wrappers and nested helper spreads', () => {
+    // `as` / `!` wrappers are unwrapped before the spread is judged.
+    expect(codes(`export const A = (rest: object) => <article {...(rest as Record<string, unknown>)}>x</article>;`)).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(`export const A = (rest?: object) => <article {...rest!}>x</article>;`)).toEqual(['UNSAFE_SPREAD']);
+    // A computed key that is not even an identifier cannot be read.
+    expect(codes(`export const A = () => <article {...{ ['a' + 'b']: 'x', ...{ title: 't' } }}>x</article>;`)).toEqual(['RAW_ATTRIBUTE']);
+  });
+
+  test('a helper call nested in a spread literal is the verified form', () => {
+    expect(codes(`import { omitTestIdAttribute } from '@playwright-elements/testids';
+export const A = (rest: object) => <article {...{ title: 'safe', ...omitTestIdAttribute(rest) }}>x</article>;`)).toEqual([]);
+    // ... while a nested opaque hole in the same literal is not.
+    expect(codes(`export const A = (rest: object) => <article {...{ title: 'safe', ...rest }}>x</article>;`)).toEqual(['UNSAFE_SPREAD']);
+  });
+
+
+  test('the verified helper is recognized through an import, a namespace and an alias', () => {
+    // A named import from the package (the documented form).
+    expect(codes(`import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';
+export const A = (rest: object) => <article {...omitTestIdAttribute(rest)}>x</article>;`)).toEqual([]);
+    // A namespace import used as a property access.
+    expect(codes(`import * as ids from '@playwright-elements/testids';
+export const A = (rest: object) => <article {...ids.omitTestIdAttribute(rest)}>x</article>;`)).toEqual([]);
+    // An aliased named import.
+    expect(codes(`import { omitTestIdAttribute as strip } from '@playwright-elements/testids';
+export const A = (rest: object) => <article {...strip(rest)}>x</article>;`)).toEqual([]);
+    // A local function that merely spells the name is NOT the helper.
+    expect(codes(`function omitTestIdAttribute(p: object): object { return p; }
+export const A = (rest: object) => <article {...omitTestIdAttribute(rest)}>x</article>;`)).toEqual(['UNSAFE_SPREAD']);
+  });
 
 test.describe('dedupeStamps: one declaration site, however often it is analyzed', () => {
   test('collapses identical path+location records and keeps real duplicates', () => {
@@ -139,9 +200,9 @@ test.describe('the analyzer paths the gate measures in-process', () => {
   test('every rejected stamp position and argument form', () => {
     // Two stamps also mean the first one is not the last spread: both diagnostics fire.
     expect(codes(`export const A = () => <div {...testIdProps('a.one')} {...testIdProps('a.two')}>x</div>;`)).toContain('MACRO_MULTIPLE');
-    expect(codes(`const p = testIdProps;\nexport const A = () => <div {...p('a.b')}>x</div>;`)).toEqual(['MACRO_ALIAS']);
+    expect(codes(`const p = testIdProps;\nexport const A = () => <div {...p('a.b')}>x</div>;`)).toContain('MACRO_ALIAS');
     expect(codes(`export function A(testIdProps: unknown) { return <div {...testIdProps('a.b')}>x</div>; }`)).toContain('MACRO_SHADOWED');
-    expect(codes(`const p = testIdProps('a.b');\nexport const A = () => <div {...p}>x</div>;`)).toEqual(['MACRO_CALL_POSITION']);
+    expect(codes(`const p = testIdProps('a.b');\nexport const A = () => <div {...p}>x</div>;`)).toContain('MACRO_CALL_POSITION');
     expect(codes(`const Foo = (p: object) => null;\nexport const A = () => <Foo {...testIdProps('a.b')} />;`)).toEqual(['MACRO_NON_DOM']);
     expect(codes(`export const A = (p: object) => <div {...testIdProps('a.b')} {...p}>x</div>;`)).toContain('MACRO_NOT_LAST');
     expect(codes(`export const A = () => <div {...testIdProps()}>x</div>;`)).toEqual(['MACRO_NO_ARGUMENTS']);
@@ -172,9 +233,22 @@ test.describe('the analyzer paths the gate measures in-process', () => {
     expect(codes(`const props = { 'data-testid': 'old' } as const;\nexport const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
   });
 
-  test('spread keys the analysis cannot read stay legal (the artifact scan is their net)', () => {
-    expect(codes(`export const A = (attrs: object) => <main {...{ title: 'safe', ...attrs }} {...testIdProps("a.root")}>x</main>;`)).toEqual([]);
-    expect(codes(`let props = { 'data-testid': 'old' };\nexport const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual([]);
-    expect(codes(`export const A = ({ props }: { props: object }) => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual([]);
+  test('a DOM spread the analysis cannot prove is never a silent pass', () => {
+    // A nested opaque hole inside an otherwise readable literal.
+    expect(codes(`export const A = (attrs: object) => <main {...{ title: 'safe', ...attrs }} {...testIdProps("a.root")}>x</main>;`)).toEqual(['UNSAFE_SPREAD']);
+    // A `let` binding is not what the element renders.
+    expect(codes(`let props = { 'data-testid': 'old' };
+export const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual(['UNSAFE_SPREAD']);
+    // A parameter carrying props.
+    expect(codes(`export const A = ({ props }: { props: object }) => <main {...props} {...testIdProps("a.root")}>x</main>;`)).toEqual(['UNSAFE_SPREAD']);
+    // A key built at runtime: the name itself only exists at render time.
+    const computed = `const attr = ['data', 'testid'].join('-');
+const props = { [attr]: 'runtime-marker' };
+export const A = () => <main {...props} {...testIdProps("a.root")}>x</main>;`;
+    expect(codes(computed)).toEqual(['RAW_ATTRIBUTE']);
+    expect(analyze(computed).diagnostics[0].message).toMatch(/computed at runtime/);
+    // A const key the checker can read is the attribute: still refused.
+    expect(codes(`const KEY = 'data-testid';
+export const A = () => <main {...{ [KEY]: 'old' }} {...testIdProps("a.root")}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
   });
 });

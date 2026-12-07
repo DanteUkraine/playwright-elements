@@ -60,6 +60,10 @@ interface ScenarioResult {
   readonly stamped: number;
   readonly rootAttr: string | null;
   readonly rowAttrs: string[];
+  /** The forwarding component's element: the helper must decide its attributes. */
+  readonly cardAttr: string | null;
+  /** A visible label that spells a stamp call; it is text, not a call. */
+  readonly exampleText: string | null;
 }
 
 /** The one non-empty scenario: drive the button by role+name, read state by visible text. */
@@ -75,7 +79,9 @@ const runScenario = async (page: Page): Promise<ScenarioResult> => {
   const stamped = await page.evaluate(() => document.querySelectorAll('[data-testid]').length);
   const rootAttr = await page.evaluate(() => document.querySelector('section')?.getAttribute('data-testid') ?? null);
   const rowAttrs = await page.evaluate(() => [...document.querySelectorAll('li')].map((li) => li.getAttribute('data-testid') ?? ''));
-  return { errors, heading, counterText, stamped, rootAttr, rowAttrs };
+  const cardAttr = await page.evaluate(() => document.querySelector('article')?.getAttribute('data-testid') ?? null);
+  const exampleText = await page.evaluate(() => document.querySelector('article + p')?.textContent ?? null);
+  return { errors, heading, counterText, stamped, rootAttr, rowAttrs, cardAttr, exampleText };
 };
 
 test.describe('macro-app fixture: generate, tsc, two real builds, two browsers', () => {
@@ -172,8 +178,15 @@ test.describe('macro-app fixture: generate, tsc, two real builds, two browsers',
     expect(prod.stamped).toBe(0);
     expect(prod.rootAttr).toBeNull();
     expect(prod.rowAttrs.every((a) => a === '')).toBe(true);
+    // The forwarding helper stripped the runtime-built attribute, and the visible
+    // label that merely spells a stamp call rendered as text.
+    expect(prod.cardAttr).toBeNull();
+    expect(prod.exampleText).toBe('Example testIdProps(example)');
     // E2E: the expected values, matching the registry
-    expect(e2e.stamped).toBe(11);
+    expect(e2e.stamped).toBe(13);
+    // E2E keeps the forwarded attribute the helper stripped in production.
+    expect(e2e.cardAttr).toBe('legacy-forwarded');
+    expect(e2e.exampleText).toBe('Example testIdProps(example)');
     expect(e2e.rootAttr).toBe(registry.ids.watchlist.root);
     expect(e2e.rowAttrs.sort()).toEqual(
       [registry.ids.watchlist.row('tech/AAPL'), registry.ids.watchlist.row('tech/MSFT'), registry.ids.watchlist.row('meme/AAPL')].sort(),
@@ -234,9 +247,12 @@ test.describe('macro-app fixture: generate, tsc, two real builds, two browsers',
 
   test('production artifacts are clean: no test attributes, no macro residue, no registry, no test runtime, maps sanitized', () => {
     const text = distText(app.dir, 'dist-prod');
-    for (const token of ['pe1.', 'testIdProps', 'data-testid', 'registry.generated', 'stampProps', 'stampId', 'probe.html']) {
+    for (const token of ['pe1.', 'data-testid', 'registry.generated', 'stampProps', 'stampId', 'probe.html']) {
       expect(text.includes(token), `prod artifact contains ${token}`).toBe(false);
     }
+    // A visible label may spell a stamp call - that is text, not residue.
+    expect(text).toContain('Example testIdProps(example)');
+    expect(text.split('Example testIdProps(example)').join('').includes('testIdProps')).toBe(false);
     // sourcemaps are published by this build and are sanitized separately
     const assets = join(app.dir, 'dist-prod/assets');
     const maps = readdirSync(assets).filter((f) => f.endsWith('.map'));

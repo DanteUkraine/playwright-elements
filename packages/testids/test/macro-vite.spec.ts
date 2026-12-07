@@ -12,12 +12,14 @@
  */
 
 import { test, expect } from '@playwright/test';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { transformMacroModule, parseJsxModule, isMacroModuleId, STAMP_RUNTIME_MODULE } from '../lib/vite/macro';
+import { BIN } from './cli-fixture';
 import { buildLane, distText, namesDiagnostic } from './strict-lanes';
 import { prepareFixture } from './toolchain';
 import { testIdsPlugin } from '../lib/vite';
@@ -216,15 +218,131 @@ test.describe('the policed attribute in macro mode is case-insensitive and sprea
     });
   }
 
-  test('ordinary spreads keep working', () => {
-    const code = `const props = { title: 'safe' };\nexport const A = (p: object) => <main {...props} {...p} {...testIdProps("a.b")}>x</main>;`;
+  test('ordinary props and readable spreads keep working; an unprovable DOM spread does not', () => {
+    const code = `const props = { title: 'safe' };\nexport const A = () => <main {...props} {...testIdProps("a.b")}>x</main>;`;
     for (const strip of [false, true]) {
-      expect(runTransform(code, { strip, checker: true }).errors).toEqual([]);
+      const result = runTransform(code, { strip, checker: true });
+      expect(result.errors).toEqual([]);
+      // The ordinary spread and its position survive untouched.
+      expect(result.code).toContain("{...props}");
+    }
+    // A parameter spread on a DOM element can carry the attribute under a
+    // runtime-computed key, so BOTH lanes refuse it instead of shipping it.
+    const opaque = `export const A = (p: object) => <main {...p} {...testIdProps("a.b")}>x</main>;`;
+    for (const strip of [false, true]) {
+      const errors = runTransform(opaque, { strip, checker: true }).errors;
+      expect(errors.map((error) => error.code), `strip=${strip}`).toEqual(['UNSAFE_SPREAD']);
+      expect(errors[0].message).toMatch(/omitTestIdAttribute/);
+      expect(errors[0].location).toMatch(/:\d+:\d+$/);
+    }
+    // On a component the same spread is ordinary prop forwarding.
+    const component = `const Card = (p: object) => null;\nexport const A = (p: object) => <Card {...p} />;`;
+    for (const strip of [false, true]) {
+      expect(runTransform(component, { strip, checker: true }).errors).toEqual([]);
     }
   });
 });
 
 test.describe('real builds: macro mode judges the whole project in BOTH lanes', () => {
+  test('a spread key built at runtime fails BOTH lanes naming the key', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      // The attribute name only exists at render time, so no artifact scan can
+      // see it: the analysis has to refuse the spread itself.
+      writeFileSync(
+        join(app.dir, 'src/Computed.tsx'),
+        `const attr = ['data', 'testid'].join('-');\nconst props = { [attr]: 'runtime-marker' };\nexport const Computed = () => <main {...props} {...testIdProps('computed.root')}>x</main>;\n`,
+      );
+      for (const [out, env] of [['dist-prod', {}], ['dist-e2e', { PE_TESTIDS: 'on' }]] as const) {
+        const build = buildLane(app.dir, out, env);
+        expect(build.status, build.output).not.toBe(0);
+        expect(build.output).toContain('RAW_ATTRIBUTE');
+        expect(build.output).toContain('src/Computed.tsx');
+        expect(build.output).toMatch(/computed at runtime/);
+      }
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('a legacy defineTestId declaration fails BOTH lanes with the CLI diagnostic', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      writeFileSync(
+        join(app.dir, 'src/legacy.ts'),
+        `import { defineTestId } from '@playwright-elements/testids';\nexport const legacyTitle = defineTestId('legacy.title');\nexport const legacyLength = legacyTitle.length;\n`,
+      );
+      for (const [out, env] of [['dist-prod', {}], ['dist-e2e', { PE_TESTIDS: 'on' }]] as const) {
+        const build = buildLane(app.dir, out, env);
+        expect(build.status, build.output).not.toBe(0);
+        expect(build.output).toContain('LEGACY_DECLARATION');
+        expect(build.output).toContain('src/legacy.ts');
+      }
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('a production module importing the generated registry or the package root fails the production build', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      // The registry ships the codec and the path table, and the package root
+      // re-exports the whole test runtime (CJS, so nothing is tree-shaken).
+      const gen = spawnSync(process.execPath, [BIN, 'generate', '--macro'], { cwd: app.dir, encoding: 'utf8', timeout: 60_000 });
+      expect(gen.status, gen.stderr).toBe(0);
+      const mainFile = join(app.dir, 'src/main.tsx');
+      const main = readFileSync(mainFile, 'utf8');
+      writeFileSync(
+        join(app.dir, 'src/RegistryUser.tsx'),
+        `import { ids } from './testIds/registry.generated';\nimport { testIds } from '@playwright-elements/testids';\nexport const RegistryUser = () => <b title={testIds.anySelector()}>{ids.watchlist.root}</b>;\n`,
+      );
+      writeFileSync(mainFile, `import { RegistryUser } from './RegistryUser';\n${main.replace('render(<App />)', 'render(<><App /><RegistryUser /></>)')}`);
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).not.toBe(0);
+      expect(prod.output).toContain('MACRO_REGISTRY_IMPORT');
+      expect(prod.output).toContain('src/RegistryUser.tsx');
+      expect(prod.output).toContain('MACRO_RUNTIME_IMPORT');
+      // The E2E lane may import the registry: it is the typed oracle of the test build.
+      const e2e = buildLane(app.dir, 'dist-e2e', { PE_TESTIDS: 'on' });
+      expect(e2e.status, e2e.output).toBe(0);
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('a stamp in a file no tsconfig includes fails the build with the coordinates and how to include it', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      // tsconfig has include: ["src"], so `extra/` is outside the program: the
+      // CLI never sees it, hence the typed registry cannot contain its path.
+      mkdirSync(join(app.dir, 'extra'), { recursive: true });
+      writeFileSync(
+        join(app.dir, 'extra/View.tsx'),
+        `export default function View() { return <div {...testIdProps('watchlist.extra')}>extra</div>; }\n`,
+      );
+      const mainFile = join(app.dir, 'src/main.tsx');
+      const main = readFileSync(mainFile, 'utf8');
+      writeFileSync(
+        mainFile,
+        `import View from '../extra/View';\n${main.replace('render(<App />)', 'render(<><App /><View /></>)')}`,
+      );
+      for (const [out, env] of [['dist-prod', {}], ['dist-e2e', { PE_TESTIDS: 'on' }]] as const) {
+        const build = buildLane(app.dir, out, env);
+        expect(build.status, build.output).not.toBe(0);
+        expect(build.output).toContain('MACRO_OUT_OF_PROJECT');
+        expect(build.output).toContain('extra/View.tsx');
+        expect(build.output).toContain('watchlist.extra');
+        expect(build.output).toMatch(/include/);
+      }
+    } finally {
+      app.cleanup();
+    }
+  });
+
   test('a duplicate stamp in a file the bundle never imports fails production and the E2E lane', () => {
     test.setTimeout(240_000);
     const app = prepareFixture('macro-app');

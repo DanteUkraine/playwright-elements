@@ -186,3 +186,41 @@ test('PE_TESTIDS=on leaves the stamp untouched in dev and reflects a changed id'
   expect(afterStamp).toContain('app-hero-2');
   expect(afterStamp).not.toMatch(/['"]app-hero['"]/);
 });
+
+test('macro dev: a duplicate added after startup fails the next request and removing it clears the failure', async () => {
+  test.setTimeout(120_000);
+  app = prepareFixture('macro-app');
+  server = await startDev(app.dir, 'on');
+  const watchlist = join(app.dir, 'src', 'Watchlist.tsx');
+  const original = readFileSync(watchlist, 'utf8');
+
+  // Baseline: the module transforms and its stamp reaches the browser.
+  const before = await fetchModule(server, '/src/Watchlist.tsx');
+  expect(before).toContain('__peStampProps');
+  expect(before).toContain('watchlist.list');
+
+  // A second declaration of a path App.tsx already declares. `buildStart` ran
+  // at startup, so a dev server that answers from the startup plan serves this
+  // duplicate happily while the next `vite build` refuses it.
+  writeFileSync(watchlist, original.replace("testIdProps('watchlist.list', listId)", "testIdProps('watchlist.root', listId)"));
+  // Vite serves the last transform until its watcher invalidates the module, so
+  // the request is polled exactly like the edit tests above.
+  const deadline = Date.now() + 10_000;
+  let duplicate = await server.request('/src/Watchlist.tsx');
+  let body = await duplicate.text();
+  while (duplicate.status === 200 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    duplicate = await server.request('/src/Watchlist.tsx');
+    body = await duplicate.text();
+  }
+  expect(duplicate.status, body).toBe(500);
+  expect(body).toContain('DUPLICATE_PATH');
+  expect(body).toContain('watchlist.root');
+  expect(body).toContain('src/App.tsx');
+
+  // Removing the duplicate restores the module without restarting the server.
+  writeFileSync(watchlist, original);
+  const restored = await waitForModuleText(server, '/src/Watchlist.tsx', 'watchlist.list');
+  expect(restored).toContain('watchlist.list');
+  expect(restored).not.toContain('watchlist.root');
+});

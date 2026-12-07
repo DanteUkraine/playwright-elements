@@ -354,6 +354,30 @@ test.describe('generate --macro: a key must be initialized when the stamp runs',
     expect(fx.read('src/testIds/registry.generated.ts')).toContain('default: (key: string): TestId<"k.default">');
   });
 
+  test('a key from another switch branch is refused, even though its initializer ended earlier in the text', () => {
+    fx.write(
+      'src/Branch.tsx',
+      `export function Branch({ mode }: { mode: number }) {
+  switch (mode) {
+    case 0:
+      const rowId = String(Date.now());
+      void rowId;
+      break;
+    case 1:
+      return <main {...testIdProps('k.branch', rowId)}>Hello</main>;
+  }
+  return null;
+}
+`,
+    );
+    const result = fx.runJson('generate', '--macro');
+    expect(result.status).toBe(2);
+    const diagnostic = result.diagnostics.find((d) => d.code === 'MACRO_KEY_BINDING');
+    expect(diagnostic).toBeDefined();
+    expect(diagnostic!.location).toContain('src/Branch.tsx');
+    expect(diagnostic!.location).toMatch(/:\d+:\d+$/);
+  });
+
   test('a stamp inside its own initializer is refused', () => {
     fx.write(
       'src/Bad.tsx',
@@ -366,6 +390,47 @@ test.describe('generate --macro: a key must be initialized when the stamp runs',
     const result = fx.runJson('generate', '--macro');
     expect(result.status).toBe(2);
     expect(result.diagnostics.map((d) => d.code)).toContain('MACRO_KEY_BINDING');
+  });
+});
+
+test.describe('generate --macro: loop and template-literal keys', () => {
+  let fx: Fixture;
+
+  test.beforeEach(() => {
+    fx = makeFixture(withApp());
+  });
+
+  test.afterEach(() => fx.cleanup());
+
+  test('a for-of binding and a template-literal type generate', () => {
+    fx.write(
+      'src/Loop.tsx',
+      `type RowId = \`bk-\${string}\`;
+
+export function Loop({ keys, rowId }: { keys: string[]; rowId: RowId }) {
+  return (
+    <ul>
+      {[...keys].map((key) => <li key={key} {...testIdProps('loop.row', key)}>{key}</li>)}
+      {keys.map((key) => <li key={key} {...testIdProps('loop.alias', key)}>{key}</li>)}
+      <li {...testIdProps('loop.branded', rowId)}>{rowId}</li>
+    </ul>
+  );
+}
+
+export function ForOf({ keys }: { keys: string[] }) {
+  const rows = [];
+  for (const rowId of keys) {
+    rows.push(<li key={rowId} {...testIdProps('loop.forEach', rowId)}>{rowId}</li>);
+  }
+  return <ul>{rows}</ul>;
+}
+`,
+    );
+    const result = fx.run('generate', '--macro');
+    expect(result.status, result.stderr).toBe(0);
+    const registry = fx.read('src/testIds/registry.generated.ts');
+    expect(registry).toContain('forEach: (key: string): TestId<"loop.forEach">');
+    expect(registry).toContain('branded: (key: string): TestId<"loop.branded">');
   });
 });
 
@@ -400,6 +465,126 @@ export function Rows({ row, rowId }: { row: { id: string }; rowId: RowId }) {
     const registry = fx.read('src/testIds/registry.generated.ts');
     expect(registry).toContain('destructured: (key: string): TestId<"keys.destructured">');
     expect(registry).toContain('branded: (key: string): TestId<"keys.branded">');
+  });
+});
+
+test.describe('generate --macro: DOM spreads, judged like the strict lane', () => {
+  let fx: Fixture;
+
+  test.beforeEach(() => {
+    fx = makeFixture(withApp());
+  });
+
+  test.afterEach(() => fx.cleanup());
+
+  test('the verified helper is accepted through every import form, a shadow is not', () => {
+    const cases: [string, string | null][] = [
+      ['named', `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nexport const Card = (rest: object) => <article {...omitTestIdAttribute(rest)}>x</article>;`],
+      ['namespace', `import * as ids from '@playwright-elements/testids';\nexport const Card = (rest: object) => <article {...ids.omitTestIdAttribute(rest)}>x</article>;`],
+      ['alias', `import { omitTestIdAttribute as strip } from '@playwright-elements/testids';\nexport const Card = (rest: object) => <article {...strip(rest)}>x</article>;`],
+      ['nested', `import { omitTestIdAttribute } from '@playwright-elements/testids';\nexport const Card = (rest: object) => <article {...{ title: 't', ...omitTestIdAttribute(rest) }}>x</article>;`],
+    ];
+    for (const [, code] of cases) {
+      fx.write('src/Card.tsx', code);
+      const result = fx.run('generate', '--macro');
+      expect(result.status, result.stderr).toBe(0);
+    }
+    // A local function that merely spells the name is not the helper.
+    fx.write('src/Card.tsx', `function omitTestIdAttribute(p: object): object { return p; }\nexport const Card = (rest: object) => <article {...omitTestIdAttribute(rest)}>x</article>;`);
+    const shadowed = fx.runJson('generate', '--macro');
+    expect(shadowed.status).toBe(2);
+    expect(shadowed.diagnostics.map((d) => d.code)).toContain('UNSAFE_SPREAD');
+  });
+
+  test('every live-key shape the CLI accepts, and the attribute key it reads', () => {
+    // Same `switch` clause after the declaration, and an enclosing block.
+    fx.write('src/Live.tsx', `export function Same({ mode }: { mode: number }) {
+  switch (mode) {
+    case 0: {
+      const rowId = String(mode);
+      return <div {...testIdProps('live.same', rowId)}>x</div>;
+    }
+  }
+  return null;
+}
+
+export function Enclosing({ flag }: { flag: boolean }) {
+  const rowId = String(flag);
+  if (flag) {
+    return <div {...testIdProps('live.block', rowId)}>x</div>;
+  }
+  return null;
+}
+`);
+    const accepted = fx.run('generate', '--macro');
+    expect(accepted.status, accepted.stderr).toBe(0);
+    const registry = fx.read('src/testIds/registry.generated.ts');
+    expect(registry).toContain('same: (key: string): TestId<"live.same">');
+    expect(registry).toContain('block: (key: string): TestId<"live.block">');
+  });
+
+  test('the attribute key is read from a literal, a const and a getter', () => {
+    const expectRaw = (code: string) => {
+      fx.write('src/Card.tsx', code);
+      const result = fx.runJson('generate', '--macro');
+      expect(result.status).toBe(2);
+      expect(result.diagnostics.map((d) => d.code)).toContain('RAW_ATTRIBUTE');
+    };
+    expectRaw(`export const Card = () => <article {...{ ['data-testid']: 'x' }}>x</article>;`);
+    expectRaw(`export const Card = () => <article {...{ get 'data-testid'() { return 'x'; } }}>x</article>;`);
+    expectRaw(`const props = { 'data-testid': 'x' } as const;\nexport const Card = () => <article {...props}>x</article>;`);
+  });
+
+  test('deep spread chains, loop bindings and a re-exported helper are judged', () => {
+    // A chain deeper than the analysis follows stays opaque: refused on a DOM element.
+    fx.write('src/Deep.tsx', [
+      `const l1 = { title: 't' };`,
+      `const l2 = l1;`,
+      `const l3 = l2;`,
+      `const l4 = l3;`,
+      `const l5 = l4;`,
+      `const l6 = l5;`,
+      `export const Deep = () => <article {...l6}>x</article>;`,
+      ``,
+    ].join('\n'));
+    const deep = fx.runJson('generate', '--macro');
+    expect(deep.status).toBe(2);
+    expect(deep.diagnostics.map((d) => d.code)).toContain('UNSAFE_SPREAD');
+
+    fx.write('src/Deep.tsx', '');
+    // A `for...in` binding is initialized by its own loop, like `for...of`.
+    fx.write('src/Loop.tsx', `export function Loop({ all }: { all: Record<string, string> }) { const rows = []; for (const key in all) { rows.push(<li {...testIdProps('loop.in', key)}>{key}</li>); } return <ul>{rows}</ul>; }\n`);
+    const loop = fx.run('generate', '--macro');
+    expect(loop.status, loop.stderr).toBe(0);
+    expect(fx.read('src/testIds/registry.generated.ts')).toContain('in: (key: string): TestId<"loop.in">');
+
+    // A helper reached through a local barrel is not the package export: the
+    // build cannot prove it strips, so the spread is refused.
+    fx.write('src/Loop.tsx', '');
+    fx.write('src/barrel.ts', `export { omitTestIdAttribute as strip } from '@playwright-elements/testids/strippable';\n`);
+    fx.write('src/Card.tsx', `import { strip } from './barrel';\nexport const Card = (rest: object) => <article {...strip(rest)}>x</article>;`);
+    const barrel = fx.runJson('generate', '--macro');
+    expect(barrel.status).toBe(2);
+    expect(barrel.diagnostics.map((d) => d.code)).toContain('UNSAFE_SPREAD');
+  });
+
+  test('transparent wrappers, a nested opaque hole and a runtime key all fail or pass as designed', () => {
+    const expectCode = (code: string, expected: string) => {
+      fx.write('src/Card.tsx', code);
+      const result = fx.runJson('generate', '--macro');
+      expect(result.status, `${code}\n${JSON.stringify(result.diagnostics)}`).toBe(2);
+      expect(result.diagnostics.map((d) => d.code)).toContain(expected);
+    };
+    // `as` / `!` are unwrapped before the spread is judged.
+    expectCode(`export const Card = (rest: object) => <article {...(rest as Record<string, unknown>)}>x</article>;`, 'UNSAFE_SPREAD');
+    expectCode(`export const Card = (rest?: object) => <article {...rest!}>x</article>;`, 'UNSAFE_SPREAD');
+    // A key that only exists at render time cannot be excluded.
+    expectCode(`export const Card = () => { const key = ['data', 'testid'].join('-'); const props = { [key]: 'x' }; return <article {...props}>x</article>; };`, 'RAW_ATTRIBUTE');
+    // A computed key the checker can read is the attribute.
+    expectCode(`const KEY = 'data-testid';\nexport const Card = () => <article {...{ [KEY]: 'x' }}>x</article>;`, 'RAW_ATTRIBUTE');
+    // A safe literal still passes, nested spreads included.
+    fx.write('src/Card.tsx', `export const Card = () => <article {...{ title: 'safe', ...{ role: 'note' } }}>x</article>;`);
+    expect(fx.run('generate', '--macro').status).toBe(0);
   });
 });
 
@@ -495,7 +680,7 @@ test.describe('generate --macro: statically readable spread keys', () => {
 
   test.afterEach(() => fx.cleanup());
 
-  test('a spread key the analysis can read is RAW_ATTRIBUTE; an opaque spread passes', () => {
+  test('a spread key the analysis can read is RAW_ATTRIBUTE; an unprovable DOM spread is refused', () => {
     const expectDiagnostic = (file: string, code: string) => {
       const result = fx.runJson('generate', '--macro');
       expect(result.status).toBe(2);
@@ -521,9 +706,13 @@ test.describe('generate --macro: statically readable spread keys', () => {
     fx.write('src/Spread.tsx', `export const Spread = () => <b DATA-TESTID="old">x</b>;`);
     expect(expectDiagnostic('src/Spread.tsx', 'RAW_ATTRIBUTE').code).toBeDefined();
 
-    // An ordinary spread stays legal: forwarding is the product's call, and the
-    // production artifact scan is the net for whatever it carries.
+    // A spread the analysis cannot read is UNSAFE_SPREAD on a DOM element: the
+    // name may be built at render time, and the artifact scan cannot see that.
     fx.write('src/Spread.tsx', `export const Spread = (p: object) => <main {...p} {...testIdProps('spread.root')}>x</main>;`);
+    expect(expectDiagnostic('src/Spread.tsx', 'UNSAFE_SPREAD').code).toBeDefined();
+
+    // On a component the same object is ordinary prop forwarding.
+    fx.write('src/Spread.tsx', `const Card = (p: object) => null;\nexport const Spread = (p: object) => <Card {...p} />;`);
     expect(fx.run('generate', '--macro').status).toBe(0);
   });
 });

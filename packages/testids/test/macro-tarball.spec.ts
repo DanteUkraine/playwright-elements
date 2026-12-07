@@ -103,9 +103,12 @@ test('the packed release candidate works end to end in a clean consumer', async 
         expect(() => req.resolve(`@playwright-elements/testids${subpath === '.' ? '' : subpath.slice(1)}`), `resolve ${subpath}`).not.toThrow();
       }
     }
-    // types: a consumer file that imports every subpath + the ambient macro reference compiles
+    // types: a consumer file that imports every subpath + the ambient macro reference compiles.
+    // It is a `.spec.ts` on purpose: macro mode refuses a legacy defineTestId/defineTestIdScope
+    // declaration anywhere the project scans, exactly like `generate-registry --macro`, and test
+    // files are excluded from that scan in both (this file only has to typecheck).
     writeFileSync(
-      join(consumer, 'src/consumer-types.ts'),
+      join(consumer, 'src/consumer-types.spec.ts'),
       [
         `/// <reference types="@playwright-elements/testids/macro" />`,
         `import { stampId, stampProps, stampSelector, assertNoDuplicateStamps } from '@playwright-elements/testids/stamp';`,
@@ -139,9 +142,12 @@ test('the packed release candidate works end to end in a clean consumer', async 
     const e2e = buildLane(consumer, 'dist-e2e', { PE_TESTIDS: 'on' });
     expect(e2e.status, `e2e build failed:\n${e2e.output}`).toBe(0);
     const prodText = distText(consumer, 'dist-prod');
-    for (const token of ['pe1.', 'testIdProps', 'data-testid', 'stampProps']) {
+    for (const token of ['pe1.', 'data-testid', 'stampProps']) {
       expect(prodText.includes(token), `prod artifact contains ${token}`).toBe(false);
     }
+    // The app renders a visible label that spells a stamp call: text, not residue.
+    expect(prodText).toContain('Example testIdProps(example)');
+    expect(prodText.split('Example testIdProps(example)').join('').includes('testIdProps')).toBe(false);
 
     // 6. browser smoke from the tarball-built lanes
     const browser: Browser = await chromium.launch();
@@ -161,7 +167,7 @@ test('the packed release candidate works end to end in a clean consumer', async 
         await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
         return { server, port: (server.address() as { port: number }).port };
       };
-      for (const [lane, expectedStamped] of [['dist-prod', 0], ['dist-e2e', 11]] as const) {
+      for (const [lane, expectedStamped] of [['dist-prod', 0], ['dist-e2e', 13]] as const) {
         const { server, port } = await serve(join(consumer, lane));
         const page = await browser.newPage();
         const errors: string[] = [];
