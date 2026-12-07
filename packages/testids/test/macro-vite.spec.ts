@@ -828,3 +828,107 @@ export default defineConfig({
     }
   });
 });
+
+/**
+ * Round-11: the raw audit followed the Vite root but not the two other places
+ * verbatim text really comes from — an explicitly imported file of an installed
+ * dependency (`@demo/shared-widget/Fixture.tsx?raw`), and a source file in
+ * `public/`, which Vite copies into the output directory. Both shipped a stamp
+ * call and its path into a production build that finished with status 0.
+ */
+test.describe('the raw audit covers what Vite copies, wherever it lives', () => {
+  /** A real package inside the fixture's node_modules, with the given files. */
+  const installWidget = (dir: string, files: Readonly<Record<string, string>>): void => {
+    const root = join(dir, 'node_modules/@demo/shared-widget');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(
+      join(root, 'package.json'),
+      JSON.stringify({
+        name: '@demo/shared-widget',
+        version: '1.0.0',
+        exports: { './Fixture.tsx': './Fixture.tsx', './Plain.ts': './Plain.ts' },
+      }),
+    );
+    for (const [name, source] of Object.entries(files)) writeFileSync(join(root, name), source);
+  };
+
+  test('a `?raw` copy of an installed dependency file cannot ship its stamp', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      installWidget(app.dir, {
+        'Fixture.tsx': `export const Fixture = () => <aside {...testIdProps('review.packageSecret')}>Shared</aside>;\n`,
+        'Plain.ts': `export const plain = 'Example testIdProps(example)';\n`,
+      });
+      writeFileSync(
+        join(app.dir, 'src/main.tsx'),
+        `import { createRoot } from 'react-dom/client';
+import App from './App';
+import raw from '@demo/shared-widget/Fixture.tsx?raw';
+
+createRoot(document.getElementById('root')!).render(<><App /><pre>{raw}</pre></>);
+`,
+      );
+
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).not.toBe(0);
+      expect(namesDiagnostic(prod.output, ['UNANALYZED_MODULE'])).toBe(true);
+      // The diagnostic names the dependency file that ships, and the import.
+      expect(prod.output).toContain('node_modules/@demo/shared-widget/Fixture.tsx?raw');
+      expect(prod.output).toContain('src/main.tsx:3');
+      const artifacts = distText(app.dir, 'dist-prod');
+      expect(artifacts).not.toContain('review.packageSecret');
+      expect(artifacts).not.toContain('testIdProps');
+
+      // The E2E lane keeps Vite's `?raw` semantics: the text really is data there.
+      const e2e = buildLane(app.dir, 'dist-e2e', { PE_TESTIDS: 'on' });
+      expect(e2e.status, e2e.output).toBe(0);
+      expect(distText(app.dir, 'dist-e2e')).toContain('review.packageSecret');
+
+      // The control: the same package, a file with no test-ID markers.
+      writeFileSync(
+        join(app.dir, 'src/main.tsx'),
+        `import { createRoot } from 'react-dom/client';
+import App from './App';
+import plain from '@demo/shared-widget/Plain.ts?raw';
+
+createRoot(document.getElementById('root')!).render(<><App /><pre>{plain}</pre></>);
+`,
+      );
+      const plain = buildLane(app.dir, 'dist-plain', {});
+      expect(plain.status, plain.output).toBe(0);
+      expect(distText(app.dir, 'dist-plain')).toContain('Example testIdProps(example)');
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('a stamped source file in public/ is refused instead of copied', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      mkdirSync(join(app.dir, 'public'), { recursive: true });
+      writeFileSync(
+        join(app.dir, 'public/fixture.tsx'),
+        `export const Fixture = () => <b {...testIdProps('review.publicSecret')}>Public</b>;\n`,
+      );
+      writeFileSync(join(app.dir, 'public/helper.js'), `export const helper = (value) => value;\n`);
+
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).not.toBe(0);
+      expect(namesDiagnostic(prod.output, ['UNANALYZED_MODULE'])).toBe(true);
+      expect(prod.output).toContain('public/fixture.tsx');
+      // The build stopped before Vite copied the directory.
+      const artifacts = distText(app.dir, 'dist-prod');
+      expect(artifacts).not.toContain('review.publicSecret');
+
+      // A public source file WITHOUT test-ID markers is ordinary static data.
+      writeFileSync(join(app.dir, 'public/fixture.tsx'), `export const value = 1;\n`);
+      const plain = buildLane(app.dir, 'dist-plain', {});
+      expect(plain.status, plain.output).toBe(0);
+      expect(distText(app.dir, 'dist-plain')).toContain('value = 1');
+    } finally {
+      app.cleanup();
+    }
+  });
+});

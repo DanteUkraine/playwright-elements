@@ -50,6 +50,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { makeHelperResolver, unwrapped } from '../cli/resolve';
@@ -353,6 +354,20 @@ const MARKER_PACKAGE_MODULES: ReadonlySet<string> = new Set([...DECLARATION_MODU
 
 /** Per-plugin cache: file -> (name visible in that file -> package helper name). */
 const helperNamesCache = new Map<string, Map<string, string>>();
+
+/**
+ * Resolves a package specifier to a file on disk through Node's own resolver:
+ * an installed dependency's `?raw` copy ships that file's TEXT, so the location
+ * the author needs to see is the import, and the file it resolves to.
+ */
+const resolvePackageFile = (specifier: string, containingFile: string): string | undefined => {
+  try {
+    const resolved = createRequire(containingFile).resolve(specifier);
+    return SOURCE_RE.test(resolved) ? pathKey(resolved) : undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 /** Resolves a relative specifier to a source file on disk, like the import walk. */
 const resolveRelativeFile = (specifier: string, containingFile: string): string | undefined => {
@@ -2358,11 +2373,13 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
 
   /**
    * Vite copies `public/` into the output directory verbatim and after
-   * `generateBundle`, so an HTML file there never reaches the bundle asset
-   * scan - yet the browser serves it with the attribute written in it. The
-   * public directory itself is scanned instead, with source coordinates.
+   * `generateBundle`, so a file there never reaches the bundle asset scan - yet
+   * the browser serves it with the attribute written in it, or with the source
+   * of a stamp the build exists to strip. The public directory itself is
+   * scanned instead: HTML/SVG for the attribute (with source coordinates) and
+   * source files for test-ID markers.
    */
-  const scanPublicHtml = (lane: 'strict' | 'macro' = 'strict'): void => {
+  const scanPublicDir = (lane: 'strict' | 'macro' = 'strict'): void => {
     const configured = resolvedConfig?.publicDir;
     // `copyPublicDir: false` means Vite copies nothing, so there is nothing to scan.
     if (resolvedConfig?.build?.copyPublicDir === false) return;
@@ -2400,18 +2417,36 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           continue;
         }
         if (!stat.isFile()) continue;
+        const rel = relative(root, full).split('\\').join('/');
         // SVG is copied verbatim too and served as image/svg+xml, so the same
         // production contract applies to it.
-        if (!/\.(?:html?|svg)$/i.test(entry.name)) continue;
-        const text = readFileSync(full, 'utf8');
-        const found = findHtmlAttribute(text, attribute);
-        if (!found) continue;
-        const before = text.slice(0, found.index);
-        const line = before.split('\n').length;
-        const column = found.index - before.lastIndexOf('\n');
-        const rel = relative(root, full).split('\\').join('/');
+        if (/\.(?:html?|svg)$/i.test(entry.name)) {
+          const text = readFileSync(full, 'utf8');
+          const found = findHtmlAttribute(text, attribute);
+          if (!found) continue;
+          const before = text.slice(0, found.index);
+          const line = before.split('\n').length;
+          const column = found.index - before.lastIndexOf('\n');
+          hits.push(
+            `  ${rel}:${line}:${column} RETAINED_ATTRIBUTE: "${found.spelling}" is written in a public file Vite copies verbatim, and ${lane === 'macro' ? 'a macro production build' : 'a strict build'} serves no test attributes; remove it there, or set it from a stamp that the build strips`,
+          );
+          continue;
+        }
+        // A SOURCE file in `public/` is copied verbatim like any other, so a
+        // stamp call in it ships its own source and path into the output
+        // directory - the browser serves it, and no transform ever saw it. The
+        // attribute scan above cannot see a call, so the file is judged by its
+        // test-ID markers instead.
+        if (!SOURCE_RE.test(entry.name) || /\.d\.[cm]?ts$/.test(entry.name) || tsModule === undefined) continue;
+        let sourceText = '';
+        try {
+          sourceText = readFileSync(full, 'utf8');
+        } catch {
+          continue;
+        }
+        if (!hasTestIdMarkers(tsModule, full, sourceText, attribute, lane === 'macro')) continue;
         hits.push(
-          `  ${rel}:${line}:${column} RETAINED_ATTRIBUTE: "${found.spelling}" is written in a public file Vite copies verbatim, and ${lane === 'macro' ? 'a macro production build' : 'a strict build'} serves no test attributes; remove it there, or set it from a stamp that the build strips`,
+          `  ${rel} UNANALYZED_MODULE: the file sits in the public directory Vite copies verbatim, and it declares a test ID (a stamp call, a test-ID helper import or the attribute name); production serves no test IDs, so move it out of public/ and import it normally, or remove the stamp`,
         );
       }
     };
@@ -2609,7 +2644,9 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           ? pathKey(base)
           : base.startsWith('.')
             ? resolveRelativeFile(base, importer)
-            : undefined;
+            : // A query import of an installed package (`pkg/Fixture.tsx?raw`)
+              // goes through the package's own exports, exactly like Node.
+              resolvePackageFile(base, importer);
         if (resolved !== target) continue;
         return `${importer}:${record.line}:${record.column}`;
       }
@@ -3177,11 +3214,11 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
               '\n  The macro analyzer judges the whole project (every referenced tsconfig), exactly like `generate-registry --macro`.',
           );
         }
-        if (macroStrip() && verifyArtifacts) scanPublicHtml('macro');
+        if (macroStrip() && verifyArtifacts) scanPublicDir('macro');
         return;
       }
       await analyzeAll(root);
-      if (strict && verifyArtifacts) scanPublicHtml();
+      if (strict && verifyArtifacts) scanPublicDir();
     },
     /**
      * The plan must reflect the file as it is now. In dev a module changes
@@ -3264,11 +3301,14 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           for (const id of this.getModuleIds()) {
             if (!SPECIAL_QUERY_RE.test(id)) continue;
             const file = pathKey(id.split('?')[0]);
-            if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
+            if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file)) continue;
             // A module OUTSIDE the Vite root is still part of the artifact when
             // it is imported with `?raw` (`../../shared/Stamped.tsx?raw`): the
             // copy ships verbatim like any other, so the root is not the
-            // boundary of what this build must refuse.
+            // boundary of what this build must refuse. Neither is an installed
+            // package: `import '@demo/shared-widget/Fixture.tsx?raw'` puts that
+            // dependency's source - stamp call and path included - in the
+            // bundle, and the graph walk never reads it as a module.
             if (!existsSync(file)) continue;
             let text = '';
             try {
@@ -3315,9 +3355,11 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       for (const id of this.getModuleIds()) {
         if (SPECIAL_QUERY_RE.test(id)) {
           const file = pathKey(id.split('?')[0]);
-          if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
+          if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file)) continue;
           // A `?raw` copy of a module OUTSIDE the root still ships its source,
-          // so the root is not the boundary of the verbatim check.
+          // so the root is not the boundary of the verbatim check - and neither
+          // is an installed package: the query copies its text verbatim even
+          // though the dependency is bundled by design.
           if (!existsSync(file)) continue;
           // A verbatim query copy (`?raw`, `?url`, `?inline`, `?worker`) ships
           // unstripped, so it is refused only when the file itself carries
