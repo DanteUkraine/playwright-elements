@@ -12,7 +12,7 @@
  */
 
 import { test, expect } from '@playwright/test';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync } from 'node:fs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -701,6 +701,125 @@ export default defineConfig({
       expect(prod.status, prod.output).toBe(0);
       const artifacts = distText(app.dir, 'dist-prod');
       // The label is data: it reaches the artifact as text, and no stamp does.
+      expect(artifacts).toContain('Example testIdProps(example)');
+      expect(artifacts).not.toContain('data-testid');
+      expect(artifacts).not.toContain('pe1.');
+    } finally {
+      app.cleanup();
+    }
+  });
+});
+
+/**
+ * Round-10 reproductions: the two modules the production audit could not see,
+ * each of which shipped the test runtime or the stamp SOURCE into the artifact
+ * while the build stayed green.
+ */
+test.describe('the production audit judges every module the bundle really holds', () => {
+  test('a second installed copy of the package is the same runtime', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      // `npm install pe-copy@file:…tgz` puts a physically different copy of this
+      // package under a folder that is not its name. Both copies declare the
+      // same manifest name, so the directory of the copy the plugin was loaded
+      // from is not what decides what belongs to the package.
+      cpSync(
+        join(app.dir, 'node_modules/@playwright-elements/testids'),
+        join(app.dir, 'node_modules/pe-copy'),
+        { recursive: true, dereference: true },
+      );
+      const manifest = JSON.parse(readFileSync(join(app.dir, 'node_modules/pe-copy/package.json'), 'utf8')) as {
+        name: string;
+      };
+      expect(manifest.name, 'the copy keeps the published name').toBe('@playwright-elements/testids');
+      writeFileSync(join(app.dir, 'src/Extra.ts'), `export { stampId } from 'pe-copy/stamp';\n`);
+      writeFileSync(
+        join(app.dir, 'src/main.tsx'),
+        `import { createRoot } from 'react-dom/client';\nimport App from './App';\nimport { stampId } from './Extra';\n\ncreateRoot(document.getElementById('root')!).render(<><App /><span>{stampId('review.extra')}</span></>);\n`,
+      );
+
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).not.toBe(0);
+      expect(namesDiagnostic(prod.output, ['MACRO_RUNTIME_IMPORT'])).toBe(true);
+      // The diagnostic names the copy the author installed, not the plugin's own.
+      expect(prod.output).toContain('node_modules/pe-copy/');
+      expect(prod.output).toContain('pe-copy/stamp');
+      expect(distText(app.dir, 'dist-prod')).not.toContain('review.extra');
+
+      // The E2E lane keeps the runtime, so the copy resolves and renders there.
+      const e2e = buildLane(app.dir, 'dist-e2e', { PE_TESTIDS: 'on' });
+      expect(e2e.status, e2e.output).toBe(0);
+      expect(distText(app.dir, 'dist-e2e')).toContain('review.extra');
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  /** A real app whose Vite root is `src/`, with `shared/` as a sibling directory. */
+  const outsideRoot = (app: { dir: string }): void => {
+    writeFileSync(
+      join(app.dir, 'vite.config.ts'),
+      `import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+
+export default defineConfig({
+  root: 'src',
+  plugins: [testIdsPlugin({ macro: true }), react()],
+  build: { sourcemap: true },
+});
+`,
+    );
+    writeFileSync(
+      join(app.dir, 'src/index.html'),
+      '<!doctype html>\n<html>\n  <head><meta charset="utf-8" /><title>outside</title></head>\n  <body><div id="root"></div><script type="module" src="/main.tsx"></script></body>\n</html>\n',
+    );
+    mkdirSync(join(app.dir, 'shared'), { recursive: true });
+  };
+
+  test('a `?raw` copy of a module OUTSIDE the Vite root ships its stamp source', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      outsideRoot(app);
+      // The root is `src/`; Vite happily reads a sibling file and ships its TEXT.
+      writeFileSync(
+        join(app.dir, 'shared/Stamped.tsx'),
+        `export const Stamped = () => <b {...testIdProps('review.sharedSecret')}>Shared</b>;\n`,
+      );
+      writeFileSync(
+        join(app.dir, 'src/main.tsx'),
+        `import { createRoot } from 'react-dom/client';\nimport App from './App';\nimport raw from '../shared/Stamped.tsx?raw';\n\ncreateRoot(document.getElementById('root')!).render(<><App /><pre>{raw}</pre></>);\n`,
+      );
+
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).not.toBe(0);
+      expect(namesDiagnostic(prod.output, ['UNANALYZED_MODULE'])).toBe(true);
+      expect(prod.output).toContain('shared/Stamped.tsx?raw');
+      expect(prod.output, 'the coordinate is the import, not the query id').toContain('src/main.tsx:3');
+      const artifacts = distText(app.dir, 'src/dist-prod');
+      expect(artifacts).not.toContain('review.sharedSecret');
+      expect(artifacts).not.toContain('testIdProps');
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('a marker-free module outside the root keeps its ?raw semantics', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      outsideRoot(app);
+      writeFileSync(join(app.dir, 'shared/Plain.ts'), `export const plain = 'Example testIdProps(example)';\n`);
+      writeFileSync(
+        join(app.dir, 'src/main.tsx'),
+        `import { createRoot } from 'react-dom/client';\nimport App from './App';\nimport plain from '../shared/Plain.ts?raw';\n\ncreateRoot(document.getElementById('root')!).render(<><App /><pre>{plain}</pre></>);\n`,
+      );
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).toBe(0);
+      const artifacts = distText(app.dir, 'src/dist-prod');
+      // A label that merely spells the macro name is data, not a stamp.
       expect(artifacts).toContain('Example testIdProps(example)');
       expect(artifacts).not.toContain('data-testid');
       expect(artifacts).not.toContain('pe1.');

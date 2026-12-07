@@ -2645,6 +2645,56 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   /** This package's own directory, canonical (`lib/vite` -> package root). */
   const ownPackageRoot = `${pathKey(resolve(__dirname, '..', '..'))}/`;
 
+  /** The published name: a copy can be installed under ANY directory name. */
+  const PACKAGE_MANIFEST_NAME = '@playwright-elements/testids';
+
+  /** Manifests already read, by directory: the module graph asks per module. */
+  const packageRoots = new Map<string, string | null>();
+
+  /**
+   * The package directory a module belongs to, for EVERY installed copy.
+   *
+   * `npm install pe-copy@file:…tgz` installs a second, physically different copy
+   * of this package under a folder called `pe-copy`; it has the same manifest
+   * name and ships the same codec, so `pe-copy/stamp` is the test runtime the
+   * production build has to refuse. Matching the directory of the copy the
+   * plugin was loaded from let that copy ship with a green build, so the
+   * manifest's own `name` decides what belongs to the package.
+   */
+  const packageRootOf = (file: string): string | undefined => {
+    const chain: string[] = [];
+    let dir = dirname(file);
+    let found: string | null = null;
+    for (;;) {
+      const known = packageRoots.get(dir);
+      if (known !== undefined) {
+        found = known;
+        break;
+      }
+      chain.push(dir);
+      const manifest = join(dir, 'package.json');
+      if (existsSync(manifest)) {
+        try {
+          const parsed = JSON.parse(readFileSync(manifest, 'utf8')) as { name?: unknown };
+          found = parsed.name === PACKAGE_MANIFEST_NAME ? dir : null;
+        } catch {
+          found = null;
+        }
+        break;
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    // Every directory below the manifest resolves to the same package.
+    for (const entry of chain) packageRoots.set(entry, found);
+    return found ?? undefined;
+  };
+
+  /** The module name `file` has inside its own copy of the package. */
+  const moduleNameIn = (root: string, file: string): string =>
+    file.slice(root.length).replace(/^[\\/]/, '').replace(/^lib\//, '').replace(/\.[cm]?[jt]s$/, '');
+
   /**
    * The package runtime a specifier RESOLVES to, through Vite's `resolve.alias`
    * and the filesystem - not the spelling it was written with. An alias may
@@ -2670,8 +2720,9 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           : undefined;
       if (looked === undefined) continue;
       const resolved = pathKey(looked);
-      if (!resolved.startsWith(ownPackageRoot)) continue;
-      const module = resolved.slice(ownPackageRoot.length).replace(/^lib\//, '').replace(/\.[cm]?[jt]s$/, '');
+      const root = packageRootOf(resolved);
+      if (root === undefined) continue;
+      const module = moduleNameIn(root, resolved);
       return { target: candidate, allowed: module === 'strippable' || module === 'selectors' };
     }
     return undefined;
@@ -2708,11 +2759,29 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   /** The file a graph module id denotes, canonical (`\0` and query stripped). */
   const graphFile = (id: string): string => pathKey((id.startsWith('\0') ? id.slice(1) : id).split('?')[0]);
 
-  /** The module name a graph id denotes INSIDE this package (`…/lib/stamp.js` -> `stamp`). */
+  /**
+   * The path a diagnostic shows for a module: relative to the Vite root when it
+   * is inside it (`src/App.tsx`), and to the nearest shared ancestor when it is
+   * not (`../shared/Stamped.tsx`). A module outside the root is still the
+   * bundle's business - `?raw` ships its text all the same - so it needs a name
+   * the author can open, not a silently missing line.
+   */
+  const sourceLabel = (file: string): string => {
+    const fromRoot = relative(root, file);
+    if (fromRoot === '' || isAbsolute(fromRoot)) return file.split('\\').join('/');
+    return fromRoot.split('\\').join('/');
+  };
+
+  /**
+   * The module name a graph id denotes INSIDE this package (`…/lib/stamp.js` ->
+   * `stamp`), in whichever installed copy the module lives.
+   */
   const ownModuleName = (id: string): string | undefined => {
     const file = graphFile(id);
-    if (!file.startsWith(ownPackageRoot)) return undefined;
-    return file.slice(ownPackageRoot.length).replace(/^lib\//, '').replace(/\.[cm]?[jt]s$/, '');
+    const root = packageRootOf(file);
+    if (root === undefined) return undefined;
+    const name = moduleNameIn(root, file);
+    return name === '' ? undefined : name;
   };
 
   /**
@@ -2818,7 +2887,15 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       // several interop ids.
       if (!SOURCE_RE.test(file) || allowed.has(file) || seen.has(file)) continue;
       seen.add(file);
-      const rel = relative(ownPackageRoot, file).split('\\').join('/');
+      // The path the author can recognise: relative to the Vite root when the
+      // module is on the same drive (a second copy is
+      // `node_modules/pe-copy/lib/stamp.js`), and to the package root otherwise.
+      const fromRoot = relative(root, file);
+      const rel = (
+        fromRoot === '' || isAbsolute(fromRoot) ? relative(packageRootOf(file) ?? ownPackageRoot.slice(0, -1), file) : fromRoot
+      )
+        .split('\\')
+        .join('/');
       const site = await importCoordinateOf(context, id);
       if (site) {
         // The specifier audit already spoke for this import: one site, one line.
@@ -3188,8 +3265,10 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
             if (!SPECIAL_QUERY_RE.test(id)) continue;
             const file = pathKey(id.split('?')[0]);
             if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
-            const rel = relative(root, file);
-            if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
+            // A module OUTSIDE the Vite root is still part of the artifact when
+            // it is imported with `?raw` (`../../shared/Stamped.tsx?raw`): the
+            // copy ships verbatim like any other, so the root is not the
+            // boundary of what this build must refuse.
             if (!existsSync(file)) continue;
             let text = '';
             try {
@@ -3201,7 +3280,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
               const query = id.slice(id.indexOf('?'));
               const sight = queryImportLocation(file);
               verbatim.push(
-                `  ${sight ? `${sight} ` : ''}[UNANALYZED_MODULE] ${rel.split('\\').join('/')}${query} ships verbatim, so its stamp source and path reach the artifact; import the module normally, or drop the query`,
+                `  ${sight ? `${sight} ` : ''}[UNANALYZED_MODULE] ${sourceLabel(file)}${query} ships verbatim, so its stamp source and path reach the artifact; import the module normally, or drop the query`,
               );
             }
           }
@@ -3237,8 +3316,8 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         if (SPECIAL_QUERY_RE.test(id)) {
           const file = pathKey(id.split('?')[0]);
           if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
-          const rel = relative(root, file);
-          if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
+          // A `?raw` copy of a module OUTSIDE the root still ships its source,
+          // so the root is not the boundary of the verbatim check.
           if (!existsSync(file)) continue;
           // A verbatim query copy (`?raw`, `?url`, `?inline`, `?worker`) ships
           // unstripped, so it is refused only when the file itself carries
@@ -3251,7 +3330,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
             text = '';
           }
           if (tsModule && hasTestIdMarkers(tsModule, file, text, attribute)) {
-            orphans.add(`${rel.split('\\').join('/')} (imported with ${id.slice(id.indexOf('?'))})`);
+            orphans.add(`${sourceLabel(file)} (imported with ${id.slice(id.indexOf('?'))})`);
           }
           continue;
         }
