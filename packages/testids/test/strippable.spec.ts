@@ -189,6 +189,40 @@ test.describe('omitTestIdAttribute (verified forwarding helper)', () => {
     expect(out).toEqual({ title: 'a' });
   });
 
+  test('own symbol keys and an own `__proto__` key survive the copy', () => {
+    // `Object.fromEntries` creates REAL own properties, `__proto__` included -
+    // the E2E lane hands the object over untouched, so the stripping copy has to
+    // carry the same own enumerable keys.
+    const marker = Symbol('own-marker');
+    const props: Record<PropertyKey, string> = Object.fromEntries([
+      ['title', 'kept'],
+      ['__proto__', 'proto-marker'],
+      ['data-testid', 'removed'],
+    ]);
+    props[marker] = 'symbol-marker';
+    const out = omitTestIdAttribute(props, 'data-testid', true) as Record<PropertyKey, string>;
+
+    expect(Object.hasOwn(out, marker)).toBe(true);
+    expect(out[marker]).toBe('symbol-marker');
+    expect(Object.hasOwn(out, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(out, '__proto__')?.value).toBe('proto-marker');
+    // The copy keeps an ordinary prototype: `__proto__` is a plain own key, not
+    // a re-pointed prototype.
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+    expect(Object.hasOwn(out, 'title')).toBe(true);
+    expect(Object.hasOwn(out, 'data-testid')).toBe(false);
+    expect(Object.getOwnPropertyNames(out).sort()).toEqual(['__proto__', 'title']);
+  });
+
+  test('the copied keys stay enumerable, writable and configurable like the source', () => {
+    const out = omitTestIdAttribute({ title: 'a', n: 1 }, 'data-testid', true) as Record<string, unknown>;
+    const descriptor = Object.getOwnPropertyDescriptor(out, 'title');
+    expect(descriptor).toEqual({ value: 'a', enumerable: true, writable: true, configurable: true });
+    // A non-enumerable own key is not copied, exactly as a spread would skip it.
+    const hidden = Object.defineProperty({ title: 'a' }, 'secret', { value: 1, enumerable: false });
+    expect(Object.hasOwn(omitTestIdAttribute(hidden, 'data-testid', true), 'secret')).toBe(false);
+  });
+
   test('getters are read once, like a spread would, and ref/handlers/ARIA pass through', () => {
     let reads = 0;
     const props = { get label() { reads++; return 'L'; }, ref: () => undefined, onClick: () => undefined, 'aria-label': 'x' };

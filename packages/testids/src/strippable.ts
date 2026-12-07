@@ -214,7 +214,10 @@ export const testIds = createStrippableAttribute(DEFAULT_TEST_ID_ATTRIBUTE);
  * is dropped, so a getter's side effect runs in BOTH lanes: the E2E lane hands
  * the object to the renderer, which reads every prop, and a copy that skipped
  * the reserved getter made the same component render differently in the two
- * builds.
+ * builds. The copy carries the object's OWN ENUMERABLE properties — symbol keys
+ * included (`Object.keys` reports none of them) — and defines each one with
+ * `Object.defineProperty`, so a props object holding an own `__proto__` key
+ * keeps it as a plain property instead of re-pointing the copy's prototype.
  *
  * @param props - The props object to forward
  * @param attribute - The reserved attribute name (defaults to `data-testid`)
@@ -230,14 +233,26 @@ export const omitTestIdAttribute = <P extends object>(
   if (!strip) return props;
   const reserved = attribute.toLowerCase();
   const out: Record<string, unknown> = {};
-  for (const key of Object.keys(props)) {
+  // OWN keys, not `Object.keys`: a props object may carry an own enumerable
+  // SYMBOL key, and `Object.keys` never reports one. The copy dropped it while
+  // the E2E lane handed the same object over untouched, so `Object.hasOwn`
+  // disagreed between the two builds.
+  for (const key of Reflect.ownKeys(props)) {
+    const descriptor = Object.getOwnPropertyDescriptor(props, key);
+    if (!descriptor || !descriptor.enumerable) continue;
     // Read EVERY own enumerable value, the reserved key included, before
     // deciding: the E2E lane hands the object to React, which reads every prop,
     // so a getter's side effect runs there. Copying only the forwarded keys
     // skipped the reserved getter and the same component rendered different
     // text in the two builds. A shallow copy reads the same values exactly once.
-    const value = (props as Record<string, unknown>)[key];
-    if (key.toLowerCase() !== reserved) out[key] = value;
+    const value = (props as Record<PropertyKey, unknown>)[key];
+    // A symbol key can never be the reserved (string) attribute name.
+    if (typeof key === 'string' && key.toLowerCase() === reserved) continue;
+    // `defineProperty`, not `out[key] = value`: assigning `__proto__` runs the
+    // inherited `Object.prototype` setter and REPLACES the copy's prototype
+    // instead of creating the own property, so a props object built with
+    // `Object.fromEntries([['__proto__', …]])` lost that key in production only.
+    Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
   }
   return out as P;
 };
