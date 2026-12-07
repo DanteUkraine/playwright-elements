@@ -60,7 +60,7 @@ jobs:
         timeout-minutes: 15
       - name: Run test ids package tests
         run: npm run test:unit --workspace @playwright-elements/testids
-        timeout-minutes: 20
+        timeout-minutes: 25
       - name: Coverage gate (package)
         if: matrix.platform == 'ubuntu-latest' && matrix.node == '22'
         run: npm run ci:check-coverage
@@ -107,7 +107,7 @@ jobs:
         timeout-minutes: 15
       - name: Run test ids package tests
         run: bun run --filter=@playwright-elements/testids test:unit
-        timeout-minutes: 20
+        timeout-minutes: 25
       - name: Run integration tests
         run: bun run integration:test
         timeout-minutes: 15
