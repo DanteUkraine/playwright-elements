@@ -508,3 +508,115 @@ test.describe('real builds: macro mode judges the whole project in BOTH lanes', 
     }
   });
 });
+
+test.describe('the production graph audit resolves what a specifier really reaches', () => {
+  const aliasConfig = (target: string): string =>
+    `import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+
+export default defineConfig({
+  plugins: [testIdsPlugin({ macro: true }), react()],
+  resolve: { alias: { '@stampRuntime': '${target}' } },
+  build: { sourcemap: true },
+});
+`;
+
+  test('the package runtime reached through a Vite alias is refused in production only', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      // The specifier says nothing: only its RESOLVED target is the package
+      // runtime, and the literal-text audit saw neither.
+      writeFileSync(join(app.dir, 'vite.config.ts'), aliasConfig('@playwright-elements/testids/stamp'));
+      writeFileSync(
+        join(app.dir, 'src/Extra.ts'),
+        `import { stampId } from '@stampRuntime';\nexport const extra = stampId('review.extra');\n`,
+      );
+      const mainFile = join(app.dir, 'src/main.tsx');
+      writeFileSync(
+        mainFile,
+        `import { createRoot } from 'react-dom/client';\nimport App from './App';\nimport { extra } from './Extra';\n\ncreateRoot(document.getElementById('root')!).render(<><App /><span>{extra}</span></>);\n`,
+      );
+
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).not.toBe(0);
+      expect(namesDiagnostic(prod.output, ['MACRO_RUNTIME_IMPORT'])).toBe(true);
+      expect(prod.output).toContain('@stampRuntime');
+      expect(prod.output).toMatch(/aliased to/);
+      expect(prod.output).toContain('src/Extra.ts');
+
+      // The E2E lane keeps the runtime, and the alias resolves to the codec.
+      const e2e = buildLane(app.dir, 'dist-e2e', { PE_TESTIDS: 'on' });
+      expect(e2e.status, e2e.output).toBe(0);
+      expect(distText(app.dir, 'dist-e2e')).toContain('review.extra');
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('an alias that resolves to the allowed strip module is not a runtime import', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      writeFileSync(join(app.dir, 'vite.config.ts'), aliasConfig('@playwright-elements/testids/strippable'));
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      // The app never imports the alias: the audit must not refuse a specifier
+      // it never saw, and the fixture builds as usual.
+      expect(prod.status, prod.output).toBe(0);
+      expect(distText(app.dir, 'dist-prod')).not.toContain('data-testid');
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('a `?raw` copy of a module carrying a stamp fails the production build', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      writeFileSync(
+        join(app.dir, 'src/Raw.tsx'),
+        `export const Raw = () => <b {...testIdProps('watchlist.rawSecret')}>Fixture</b>;\n`,
+      );
+      // A marker-free module: the visible label spells a stamp call as TEXT, and
+      // a `?raw` copy of it must keep Vite's semantics.
+      writeFileSync(join(app.dir, 'src/Plain.ts'), `export const plain = 'Example testIdProps(example)';\n`);
+      const mainFile = join(app.dir, 'src/main.tsx');
+      writeFileSync(
+        mainFile,
+        `import { createRoot } from 'react-dom/client';\nimport App from './App';\nimport raw from './Raw.tsx?raw';\nimport plain from './Plain.ts?raw';\n\ncreateRoot(document.getElementById('root')!).render(<><App /><pre>{raw}{plain}</pre></>);\n`,
+      );
+
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).not.toBe(0);
+      expect(namesDiagnostic(prod.output, ['UNANALYZED_MODULE'])).toBe(true);
+      expect(prod.output).toContain('src/Raw.tsx?raw');
+      // The safe copy is not the reason for the failure.
+      expect(prod.output).not.toContain('Plain.ts?raw');
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  test('a marker-free module keeps its ?raw semantics and the visible text still ships', () => {
+    test.setTimeout(240_000);
+    const app = prepareFixture('macro-app');
+    try {
+      writeFileSync(join(app.dir, 'src/Plain.ts'), `export const plain = 'Example testIdProps(example)';\n`);
+      const mainFile = join(app.dir, 'src/main.tsx');
+      writeFileSync(
+        mainFile,
+        `import { createRoot } from 'react-dom/client';\nimport App from './App';\nimport plain from './Plain.ts?raw';\n\ncreateRoot(document.getElementById('root')!).render(<><App /><pre>{plain}</pre></>);\n`,
+      );
+      const prod = buildLane(app.dir, 'dist-prod', {});
+      expect(prod.status, prod.output).toBe(0);
+      const artifacts = distText(app.dir, 'dist-prod');
+      // The label is data: it reaches the artifact as text, and no stamp does.
+      expect(artifacts).toContain('Example testIdProps(example)');
+      expect(artifacts).not.toContain('data-testid');
+      expect(artifacts).not.toContain('pe1.');
+    } finally {
+      app.cleanup();
+    }
+  });
+});

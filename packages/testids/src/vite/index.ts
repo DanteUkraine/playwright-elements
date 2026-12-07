@@ -56,7 +56,7 @@ import { makeHelperResolver, unwrapped } from '../cli/resolve';
 import { DECLARATION_MODULES, GENERATOR_HEADER } from '../cli/model';
 import { resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
-import { encodeStampValue, STAMP_VALUE_PREFIX } from '../stamp';
+import { encodeStampValue, STAMP_VALUE_PREFIX, TEST_ID_MACRO_NAME } from '../stamp';
 import { analyzeProject } from '../cli/analyze';
 import { analyzeStamps, dedupeStamps, findSpreadMutation, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
 import type { Diagnostic } from '../cli/diagnostics';
@@ -419,7 +419,7 @@ const packageHelperNamesIn = (ts: Ts, fileName: string, code: string, seen: Set<
   return map;
 };
 
-const hasTestIdMarkers = (ts: Ts, fileName: string, code: string, attribute: string): boolean => {
+const hasTestIdMarkers = (ts: Ts, fileName: string, code: string, attribute: string, macros = false): boolean => {
   const kind = /\.(tsx|jsx)$/.test(fileName) ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const sf = ts.createSourceFile(fileName, code, ts.ScriptTarget.Latest, true, kind);
   // Package-origin helper names in THIS file, through direct imports and
@@ -445,6 +445,19 @@ const hasTestIdMarkers = (ts: Ts, fileName: string, code: string, attribute: str
   let marker = false;
   const visit = (n: import('typescript').Node): void => {
     if (marker) return;
+    // In macro mode the stamp callee is an ambient global, not an import: a
+    // CALL to it is the marker (a visible label that merely spells
+    // `testIdProps(example)` is a JSX text node, and a string literal is data,
+    // so neither reaches this branch).
+    if (
+      macros &&
+      ts.isCallExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      n.expression.text === TEST_ID_MACRO_NAME
+    ) {
+      marker = true;
+      return;
+    }
     if (ts.isIdentifier(n) && localHelpers.has(n.text)) {
       const parent = n.parent;
       // The import binding itself is not a use; any other reference is.
@@ -2572,6 +2585,30 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     if (records.length) macroImports.set(file, records);
   };
 
+  /**
+   * Where a module is imported through a verbatim query (`?raw`, `?url`, …), as
+   * `file:line:col`: the copy is not a module of its own, so the coordinate that
+   * means something to the author is the import, not the query id.
+   */
+  const queryImportLocation = (file: string): string | undefined => {
+    const target = pathKey(file);
+    for (const [importer, records] of macroImports) {
+      for (const record of records) {
+        const at = record.specifier.indexOf('?');
+        if (at < 0 || !SPECIAL_QUERY_RE.test(record.specifier.slice(at))) continue;
+        const base = record.specifier.slice(0, at);
+        const resolved = isAbsolute(base)
+          ? pathKey(base)
+          : base.startsWith('.')
+            ? resolveRelativeFile(base, importer)
+            : undefined;
+        if (resolved !== target) continue;
+        return `${importer}:${record.line}:${record.column}`;
+      }
+    }
+    return undefined;
+  };
+
   /** True when `specifier` — relative or aliased — denotes the generated registry. */
   const importsRegistry = (specifier: string, file: string): boolean => {
     const registry = registryFile();
@@ -2597,6 +2634,57 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   /** Any other specifier of this package (root included, subpaths included). */
   const PACKAGE_SPECIFIER = /^(?:@playwright-elements\/testids|playwright-elements(?:\/test[iI]ds)?)(?:\/[\w./-]+)?$/;
 
+  /** This package's own directory, canonical (`lib/vite` -> package root). */
+  const ownPackageRoot = `${pathKey(resolve(__dirname, '..', '..'))}/`;
+
+  /**
+   * The package runtime a specifier RESOLVES to, through Vite's `resolve.alias`
+   * and the filesystem - not the spelling it was written with. An alias may
+   * rename the subpath (`'@stampRuntime' -> '@playwright-elements/testids/stamp'`)
+   * or point straight at a file inside the installed package; either way the
+   * codec and the path table ship, and matching only the literal text let the
+   * production artifact carry the runtime it is supposed to strip.
+   */
+  const packageRuntimeOf = (
+    specifier: string,
+    file: string,
+  ): { readonly target: string; readonly allowed: boolean } | undefined => {
+    const aliased = applyAlias(specifier, resolvedConfig);
+    const candidates = aliased === undefined || aliased === specifier ? [specifier] : [specifier, aliased];
+    for (const candidate of candidates) {
+      if (PACKAGE_SPECIFIER.test(candidate)) {
+        return { target: candidate, allowed: MACRO_PRODUCTION_ALLOWED.test(candidate) };
+      }
+      const looked = isAbsolute(candidate)
+        ? candidate
+        : candidate.startsWith('.')
+          ? resolveRelativeFile(candidate, file)
+          : undefined;
+      if (looked === undefined) continue;
+      const resolved = pathKey(looked);
+      if (!resolved.startsWith(ownPackageRoot)) continue;
+      const module = resolved.slice(ownPackageRoot.length).replace(/^lib\//, '').replace(/\.[cm]?[jt]s$/, '');
+      return { target: candidate, allowed: module === 'strippable' || module === 'selectors' };
+    }
+    return undefined;
+  };
+
+  /**
+   * Alias `find` strings whose replacement lands in this package's runtime.
+   * A plain module is only parsed when it looks interesting, and a module that
+   * reaches the codec as `@stampRuntime` mentions neither `playwright-elements`
+   * nor the registry: the alias itself is the only hint that the text carries a
+   * package import, so the hint is collected from the resolved config.
+   */
+  const packageAliasFinds = (): string[] => {
+    const finds: string[] = [];
+    for (const rule of aliasRulesOf(resolvedConfig)) {
+      if (typeof rule.find !== 'string') continue;
+      if (packageRuntimeOf(rule.find, root) !== undefined) finds.push(rule.find);
+    }
+    return finds;
+  };
+
   /** transform() body for macro mode: validate + inject (dev/E2E) or strip (production). */
   const macroTransform = (ctx: HookContext, code: string, id: string): TransformResult | null => {
     if (!tsModule) return null;
@@ -2612,7 +2700,9 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       const interesting =
         code.includes(FORWARD_HELPER_NAME) ||
         code.includes('playwright-elements') ||
-        (registryName !== '' && code.includes(registryName));
+        (registryName !== '' && code.includes(registryName)) ||
+        // A specifier may say nothing: only its alias knows it is the runtime.
+        packageAliasFinds().some((find) => code.includes(find));
       if (!interesting) return null;
       // Its runtime default cannot see the lane, so the plugin writes the
       // decision into the helper call here as well. The rewrite uses the
@@ -2666,8 +2756,14 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     const own = `${file}:`;
     // A module DELETED in dev is never transformed again: its records would
     // otherwise keep declaring a path that another file is now free to take.
+    // A module the PROJECT analysis owns is re-read on every edit, so its
+    // bundled record is the PREVIOUS text: after two files are edited at once
+    // and the second one is requested first, that stale copy was reported as
+    // the other declaration of the path the file had just released (a
+    // DUPLICATE_PATH pointing at text the file no longer contains).
     for (const [key, stamp] of macroBundledStamps) {
-      if (!existsSync(stamp.location.replace(/:\d+:\d+$/, ''))) macroBundledStamps.delete(key);
+      const owner = stamp.location.replace(/:\d+:\d+$/, '');
+      if (!existsSync(owner) || macroFiles.has(pathKey(owner))) macroBundledStamps.delete(key);
     }
     const others = [...macroProjectStamps, ...macroBundledStamps.values()].filter((stamp) => !stamp.location.startsWith(own));
     const duplicates = validateStamps(dedupeStamps([...others, ...result.stamps]));
@@ -2896,9 +2992,11 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           for (const [file, imports] of macroImports) {
             for (const record of imports) {
               const at = `${file}:${record.line}:${record.column}`;
-              if (PACKAGE_SPECIFIER.test(record.specifier) && !MACRO_PRODUCTION_ALLOWED.test(record.specifier)) {
+              const runtime = packageRuntimeOf(record.specifier, file);
+              const resolved = runtime && runtime.target !== record.specifier ? ` (aliased to ${JSON.stringify(runtime.target)})` : '';
+              if (runtime && !runtime.allowed) {
                 dependencies.push(
-                  `  ${at} [MACRO_RUNTIME_IMPORT] ${JSON.stringify(record.specifier)} keeps the test runtime in the production graph; import "@playwright-elements/testids/strippable" for omitTestIdAttribute (the only package runtime a production module needs) and keep the stamp, the registry and the builders in the test lane`,
+                  `  ${at} [MACRO_RUNTIME_IMPORT] ${JSON.stringify(record.specifier)}${resolved} keeps the test runtime in the production graph; import "@playwright-elements/testids/strippable" for omitTestIdAttribute (the only package runtime a production module needs) and keep the stamp, the registry and the builders in the test lane`,
                 );
               } else if (importsRegistry(record.specifier, file)) {
                 dependencies.push(
@@ -2912,6 +3010,44 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
               '[playwright-elements/testids] macro production build failed:\n' +
                 dependencies.join('\n') +
                 '\n  Production emits no test IDs; the registry and the test runtime belong to the test lane.',
+            );
+          }
+        }
+        // A query copy (`?raw`, `?url`, …) ships the module TEXT, so a stamp in
+        // it is data: the artifact carries the source and the path the build
+        // exists to strip, and no transform ever saw it. The macro callee is an
+        // ambient global with no import to trace, so a CALL to it is the marker
+        // here - a visible label that spells `testIdProps(example)` is text, not
+        // a call, and passes; a `?raw` copy of a marker-free module keeps Vite's
+        // semantics.
+        if (macroStrip() && verifyArtifacts && typeof this.getModuleIds === 'function') {
+          const verbatim: string[] = [];
+          for (const id of this.getModuleIds()) {
+            if (!SPECIAL_QUERY_RE.test(id)) continue;
+            const file = pathKey(id.split('?')[0]);
+            if (!SOURCE_RE.test(file) || /\.d\.[cm]?ts$/.test(file) || file.includes('node_modules')) continue;
+            const rel = relative(root, file);
+            if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
+            if (!existsSync(file)) continue;
+            let text = '';
+            try {
+              text = readFileSync(file, 'utf8');
+            } catch {
+              continue;
+            }
+            if (tsModule && hasTestIdMarkers(tsModule, file, text, attribute, true)) {
+              const query = id.slice(id.indexOf('?'));
+              const sight = queryImportLocation(file);
+              verbatim.push(
+                `  ${sight ? `${sight} ` : ''}[UNANALYZED_MODULE] ${rel.split('\\').join('/')}${query} ships verbatim, so its stamp source and path reach the artifact; import the module normally, or drop the query`,
+              );
+            }
+          }
+          if (verbatim.length) {
+            this.error(
+              '[playwright-elements/testids] macro production build failed:\n' +
+                [...new Set(verbatim)].sort().join('\n') +
+                '\n  UNANALYZED_MODULE: a ?raw/?url/?inline copy is never transformed, so a module that declares a stamp cannot be shipped as text.',
             );
           }
         }

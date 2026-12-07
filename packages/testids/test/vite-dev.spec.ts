@@ -265,3 +265,78 @@ test('macro dev: a path moved between two files is judged on the current text', 
   writeFileSync(appFile, appText);
   writeFileSync(listFile, listText);
 });
+
+test('macro dev: two edited files are judged on the current set, in BOTH request orders', async () => {
+  test.setTimeout(180_000);
+  app = prepareFixture('macro-app');
+  server = await startDev(app.dir, 'on');
+  const appFile = join(app.dir, 'src', 'App.tsx');
+  const listFile = join(app.dir, 'src', 'Watchlist.tsx');
+  const appText = readFileSync(appFile, 'utf8');
+  const listText = readFileSync(listFile, 'utf8');
+
+  /** Both files are saved before anything is requested, as an editor would. */
+  const save = (appPath: string, listPath: string): void => {
+    writeFileSync(appFile, appText.split('watchlist.root').join(appPath));
+    writeFileSync(listFile, listText.split('watchlist.list').join(listPath));
+  };
+  /** Polls until the module reflects the edit, or the server refuses it. */
+  const poll = async (path: string, needle: string): Promise<{ status: number; body: string }> => {
+    const deadline = Date.now() + 15_000;
+    let response = await server!.request(path);
+    let body = await response.text();
+    while (!body.includes(needle) && response.status === 200 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      response = await server!.request(path);
+      body = await response.text();
+    }
+    return { status: response.status, body };
+  };
+
+  // The startup plan holds one path per file.
+  expect(await fetchModule(server, '/src/App.tsx')).toContain('watchlist.root');
+  expect(await fetchModule(server, '/src/Watchlist.tsx')).toContain('watchlist.list');
+
+  // Order 1: App.tsx releases `watchlist.root`, Watchlist.tsx takes it, and the
+  // TAKER is requested first. Its verdict used to be compared against the
+  // previous text of App.tsx (a record nothing had replaced yet), so the module
+  // answered 500 DUPLICATE_PATH pointing at a declaration App.tsx no longer had.
+  save('watchlist.renamed', 'watchlist.root');
+  const taker = await poll('/src/Watchlist.tsx', 'watchlist.root');
+  expect(taker.status, taker.body).toBe(200);
+  expect(taker.body).not.toContain('DUPLICATE_PATH');
+  const releaser = await poll('/src/App.tsx', 'watchlist.renamed');
+  expect(releaser.status, releaser.body).toBe(200);
+  expect(releaser.body).not.toContain('watchlist.root');
+
+  // Order 2: the roles swap - Watchlist.tsx releases the path, App.tsx takes it
+  // back, and again the taker is requested first.
+  save('watchlist.root', 'watchlist.extra');
+  const takerAgain = await poll('/src/App.tsx', 'watchlist.root');
+  expect(takerAgain.status, takerAgain.body).toBe(200);
+  expect(takerAgain.body).not.toContain('DUPLICATE_PATH');
+  const releaserAgain = await poll('/src/Watchlist.tsx', 'watchlist.extra');
+  expect(releaserAgain.status, releaserAgain.body).toBe(200);
+  expect(releaserAgain.body).not.toContain("'watchlist.root'");
+
+  // Order 3: the RELEASING file is requested first, and the taker afterwards.
+  save('watchlist.third', 'watchlist.root');
+  const firstReleaser = await poll('/src/App.tsx', 'watchlist.third');
+  expect(firstReleaser.status, firstReleaser.body).toBe(200);
+  const laterTaker = await poll('/src/Watchlist.tsx', 'watchlist.root');
+  expect(laterTaker.status, laterTaker.body).toBe(200);
+  expect(laterTaker.body).not.toContain('DUPLICATE_PATH');
+
+  // A REAL duplicate across the two files still fails, so the pruning did not
+  // blind the check: both now declare the same path.
+  save('watchlist.third', 'watchlist.third');
+  const duplicate = await poll('/src/Watchlist.tsx', 'DUPLICATE_PATH');
+  expect(duplicate.status, duplicate.body).toBe(500);
+  expect(duplicate.body).toContain('DUPLICATE_PATH');
+  expect(duplicate.body).toContain('src/App.tsx');
+
+  writeFileSync(appFile, appText);
+  writeFileSync(listFile, listText);
+  const restored = await waitForModuleText(server, '/src/App.tsx', 'watchlist.root');
+  expect(restored).toContain('watchlist.root');
+});
