@@ -133,10 +133,15 @@ and the plugin, so generator and transformer always agree):
   value), `MACRO_SHADOWED` (the reserved name bound locally), `MACRO_CALL_POSITION`
   (call outside a JSX spread), `MACRO_NON_DOM` (custom component), `MACRO_MULTIPLE`,
   `MACRO_NOT_LAST`, `RAW_ATTRIBUTE` (an explicit attribute in JSX in ANY case
-  spelling — `DATA-TESTID` counts, the HTML parser lowercases names — or a key
-  of a statically readable spread: an inline object literal, or one reached
-  through a `const` binding/alias, nested spreads included; an opaque spread
-  stays legal on a DOM element and the artifact scan is its net),
+  spelling — `DATA-TESTID` counts, the HTML parser lowercases names — a key of a
+  statically readable spread: an inline object literal, or one reached through a
+  `const` binding/alias, nested spreads included, AND a key computed at runtime
+  — `{ [["data","testid"].join("-")]: "x" }` cannot be excluded at all),
+  `UNSAFE_SPREAD` (every other spread on a DOM element: in production the stamp
+  is gone and such a spread is the last thing that could write the attribute;
+  on a component opaque forwarding stays legal), `MACRO_OUT_OF_PROJECT` (a stamp
+  in a file no referenced tsconfig includes — the registry is generated from the
+  program, so the build refuses to invent an ID it cannot contain),
   `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS`,
   `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_KEY_FORM`,
   `MACRO_KEY_BINDING`, `MACRO_KEY_TYPE`, `MACRO_ANALYSIS` (keyed stamp without a
@@ -155,10 +160,16 @@ and the plugin, so generator and transformer always agree):
   non-string primitives, `string | undefined`, let, TDZ, imports/module-level,
   property reads, calls, templates, conditionals, assignments.
   "Initialized before the stamp" is enforced as WHEN IT RUNS, not where it is
-  written: the owning `const` initializer must END before the stamp starts (a
-  stamp inside its own initializer is dead), and inside a parameter default
-  initializer only parameters declared BEFORE that parameter count (the reverse
-  order is TS2373 and is `MACRO_KEY_BINDING`). Runtime guard: empty,
+  written, and it is decided by CONTROL FLOW (`isLiveAt`): the declaration must
+  share the statement list with the statement that reaches the stamp and precede
+  it, or sit in an enclosing block before that block's statement. A stamp inside
+  its own initializer is dead; a `const` in another `switch` branch (or another
+  `if` block) is dead on the path that reaches the stamp even though its
+  initializer ended earlier in the text (TS2454, and the browser throws at
+  render time); inside a parameter default initializer only parameters declared
+  BEFORE that parameter count (the reverse order is TS2373). A
+  `for (const rowId of keys)` binding is live inside its own loop only, and a
+  template-literal type (`\`bk-${string}\``) is string-compatible. Runtime guard: empty,
   whitespace-only, wrong-typed and U+0000 keys throw in every entry
   (`validateStampKey`); a passed `undefined` throws too — `encodeStampValue`/
   `stampId`/`stampProps` take the key as a rest tuple (`StampKeyArgument`) so a
@@ -170,7 +181,11 @@ and the plugin, so generator and transformer always agree):
   `buildStart` over every referenced tsconfig and again at `buildEnd` with the
   modules Vite actually transformed, so `PE_TESTIDS=on` and production agree and
   a duplicate in a file the bundle never imports still fails. One file shared by
-  two subprojects is ONE declaration site, not a duplicate.
+  two subprojects is ONE declaration site, not a duplicate. `vite dev` re-runs
+  the project analysis when a module's text changes and judges the CURRENT text
+  on every transform: a duplicate added after startup fails the next request
+  (500 + `DUPLICATE_PATH`, the other location in `related`), removing it clears
+  the failure without a restart.
   Rendered instances: `assertNoDuplicateStamps(document)`
   / `findDuplicateStamps(root?)` detect a repeated static stamp or (path,key)
   pair and name the value; they do NOT pierce shadow DOM/iframes — pass each
@@ -192,6 +207,29 @@ and the plugin, so generator and transformer always agree):
   `testIdAttribute`. Deterministic; `check --macro` is read-only (exit 1 on
   drift). While `defineTestId` declarations still exist, macro mode refuses
   with `LEGACY_DECLARATION` — migrate to stamps (see README "Migration").
+- The production GRAPH is audited, not only the text: a production module that
+  imports the generated registry fails with `MACRO_REGISTRY_IMPORT`, and one
+  that imports the package root, `/stamp` or the builders fails with
+  `MACRO_RUNTIME_IMPORT` (the registry ships the codec and the path table; the
+  CJS package entry ships the whole runtime). `/strippable` and `/selectors` are
+  the only package runtime a production module may import. The plugin option
+  `registry` (default `src/testIds/registry.generated.ts`) names the generated
+  file: it is excluded from the legacy scan and is the path the audit matches.
+- Legacy `defineTestId`/`defineTestIdScope` in any scanned source fails BOTH
+  lanes with `LEGACY_DECLARATION` (the CLI's verdict, same message) — the
+  transformer and the generator no longer disagree. Test files (`.spec.` /
+  `.test.`) are excluded from the scan, exactly like the CLI.
+- The forwarding helper is FORCED to the lane's verdict in both modes
+  (`omitTestIdAttribute(rest)` → `omitTestIdAttribute(rest, void 0, true)` while
+  stripping, `..., false` in the E2E lane), in TSX and in plain `.ts` modules
+  alike: the runtime default reads `process.env`, which a browser bundle never
+  has, so the flag alone forwarded the attribute it exists to remove. The
+  attribute argument is emitted as `void 0` / a fold-proof reduction so no
+  minifier re-creates the literal the artifact scan refuses. Import it from
+  `@playwright-elements/testids/strippable` in macro mode.
+- Artifact residue is decided on the AST: a surviving `testIdProps(...)` CALL
+  fails (`UNSTRIPPED_MACRO`); a visible label that spells `testIdProps(example)`
+  and a `?raw` copy of a source file are data and pass.
 - Legacy API published before macro mode is unchanged (builder helpers,
   `defineTestId`/`defineTestIdScope`, non-`--macro` CLI, `strip: 'strict'`).
 - Programs: the adapter analyzes each referenced tsconfig with its OWN program

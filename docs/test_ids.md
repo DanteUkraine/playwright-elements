@@ -254,10 +254,16 @@ initialized before the stamp (`validateStampKey` guards the runtime value);
 `const { id } = row` is the same local binding and a branded string
 (`string & { readonly __rowId: unique symbol }`) is string-compatible, so both
 are accepted; `any`, `unknown`, `number` and `string | undefined` are not.
-"Before the stamp" means initialized when the stamp RUNS: a default parameter
-may read only the parameters declared before it (the reverse order is
-`MACRO_KEY_BINDING`, the shape `tsc` reports as TS2373), and a stamp inside the
-initializer of its own `const` reads a dead binding.
+"Before the stamp" means initialized when the stamp RUNS, and control flow
+decides it, not position in the file: a default parameter may read only the
+parameters declared before it (the reverse order is `MACRO_KEY_BINDING`, the
+shape `tsc` reports as TS2373), a stamp inside the initializer of its own
+`const` reads a dead binding, and a `const` in another `switch` branch is never
+initialized on the path that reaches the stamp (again `MACRO_KEY_BINDING`, the
+shape `tsc` reports as TS2454 and the browser throws `Cannot access ... before
+initialization` on at render time). A `for (const rowId of keys)` loop binding
+IS initialized by its own iteration, so a stamp inside that loop accepts it, and
+a template-literal key type (`` `bk-${string}` ``) counts as a string.
 
 A key passed at runtime never degrades to the static value:
 `ids.watchlist.row(undefined)` and `stampId("watchlist.row", undefined)` throw,
@@ -285,7 +291,49 @@ is `LEAF_AND_GROUP`). The CLI and both build lanes judge the same project: the
 Vite adapter analyzes every referenced tsconfig with its own program, so a
 duplicate in a file the bundle never imports fails the production build AND the
 `PE_TESTIDS=on` lane, while one file shared by two subprojects stays ONE
-declaration site.
+declaration site. `vite dev` re-judges the project against the current text on
+every module update: a duplicate added after startup fails the next request with
+`DUPLICATE_PATH`, and deleting it clears the failure without a restart.
+
+**The project boundary.** A stamp in a file that no referenced tsconfig includes
+is refused in BOTH build lanes with `MACRO_OUT_OF_PROJECT` and the coordinates
+of the stamp. The registry is generated from the program, so an out-of-project
+file would render an ID the typed registry does not contain (`tsc` and
+`generate` never saw it). Add the file to the tsconfig `include`, or move the
+stamp into a file the project already includes.
+
+**Spreads in production.** The stamp is removed in production, so any OTHER
+spread on that DOM element is the last thing that could still write the
+attribute. Macro mode applies the strict lane's rule there: a spread the
+analysis can read (an inline literal, a `const`-bound literal, nested spreads)
+must not name the attribute in any case spelling (`RAW_ATTRIBUTE`); a key
+computed at runtime — `{ [["data", "testid"].join("-")]: "marker" }` — cannot be
+excluded at all (`RAW_ATTRIBUTE`); every other spread on a DOM element is
+`UNSAFE_SPREAD`. Ordinary props and the order they are evaluated in are
+untouched, and on a component an opaque spread stays legal prop forwarding. The
+verified form is the helper, and the adapter writes the lane's verdict into the
+call — `{...omitTestIdAttribute(rest)}` becomes
+`omitTestIdAttribute(rest, void 0, true)` while stripping and `..., false` in the
+E2E lane — because the helper's runtime default reads `process.env`, which a
+browser bundle never has. Import it from
+`@playwright-elements/testids/strippable`.
+
+**Production dependencies.** The generated registry is the typed mirror of the
+stamps, not an application dependency: a production module that imports it
+(relative, aliased, any form) fails the build with `MACRO_REGISTRY_IMPORT`, and
+one that imports the package root, the stamp runtime or the builders fails with
+`MACRO_RUNTIME_IMPORT` — the registry ships the codec and the path table and the
+CJS package entry ships the whole runtime. The only package runtime a production
+module may import is `/strippable` (the strip helper) or `/selectors`. Set the
+`registry` plugin option when the CLI writes the registry elsewhere (default
+`src/testIds/registry.generated.ts`); that file is excluded from the legacy scan
+and is the path the import audit matches. Legacy `defineTestId` /
+`defineTestIdScope` declarations anywhere the project scans fail BOTH lanes with
+`LEGACY_DECLARATION`, the same verdict the CLI gives.
+
+**Artifact residue.** A surviving `testIdProps(...)` CALL fails the production
+scan (`UNSTRIPPED_MACRO`); text that merely spells `testIdProps(example)` in a
+visible label, and a `?raw` copy of a source file, are data and pass.
 
 One stamp may render many times — the product provides a stable unique key
 (include the list identity when two lists can hold the same value). Check the

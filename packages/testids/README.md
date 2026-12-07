@@ -270,10 +270,17 @@ installed — verify the real build entry point in CI (see below).
     are accepted. `any`, `unknown`, `number` and `string | undefined` still fail
     with `MACRO_KEY_TYPE`.
   - The key must be initialized **when the stamp runs**, not merely declared
-    earlier in the text. A default parameter may read only the parameters
-    declared BEFORE it (`function App(view = <div {...testIdProps("a.b", rowId)} />, rowId = "AAPL")`
-    is `MACRO_KEY_BINDING`, exactly the shape `tsc` reports as TS2373), and a
-    stamp inside the initializer of its own `const` reads a dead binding.
+    earlier in the text. Control flow decides, not position: a default parameter
+    may read only the parameters declared BEFORE it
+    (`function App(view = <div {...testIdProps("a.b", rowId)} />, rowId = "AAPL")`
+    is `MACRO_KEY_BINDING`, exactly the shape `tsc` reports as TS2373), a stamp
+    inside the initializer of its own `const` reads a dead binding, and a `const`
+    in another `switch` branch (or another `if` block) is never initialized on
+    the path that reaches the stamp — `MACRO_KEY_BINDING` again, the shape `tsc`
+    reports as TS2454 and the browser throws on at render time.
+  - A `for (const rowId of keys)` loop binding is initialized by its own
+    iteration, so the stamp inside that loop accepts it (and only there), and a
+    template-literal key type (`` type RowId = `bk-${string}` ``) is a string.
   - A passed key never degrades to the static value: `ids.watchlist.row(undefined)`,
     `stampId("watchlist.row", undefined)` and `stampProps(...)` throw. Empty,
     whitespace-only, wrong-typed and U+0000 keys throw in every lane — U+0000
@@ -376,7 +383,45 @@ in code; the DOM check covers the instances actually rendered.
 - Production artifacts carry no test attributes, no residual macro calls, no
   generated registry and no test runtime; when the build publishes sourcemaps
   they are sanitized separately (`sourcesContent` nulled, `names` cleared), so
-  ID names stay out of every public artifact.
+  ID names stay out of every public artifact. Residue is decided on the AST: a
+  surviving `testIdProps(...)` **call** fails the build, while text that merely
+  spells `testIdProps(example)` (a visible label) or a `?raw` copy of a source
+  file is data and passes.
+- Production does not depend on the registry or the test runtime. A production
+  module that imports the generated registry — relative, aliased, any form —
+  fails with `MACRO_REGISTRY_IMPORT`, and one that imports the package root, the
+  stamp runtime or the builders fails with `MACRO_RUNTIME_IMPORT`: the registry
+  ships the codec and the path table, and a CJS package entry ships the whole
+  runtime. The only package runtime a production module may import is
+  `@playwright-elements/testids/strippable` (the strip helper) or `/selectors`.
+  Set `registry` on the plugin when the CLI writes the registry elsewhere
+  (default `src/testIds/registry.generated.ts`); that file is excluded from the
+  legacy scan and is the path the import audit matches.
+- A stamp in a file that no referenced tsconfig includes is
+  `MACRO_OUT_OF_PROJECT` in BOTH lanes: the registry is generated from the
+  project, so the build refuses to invent an ID the registry cannot contain.
+  Add the file to the tsconfig `include` (or move the stamp) — with the
+  coordinates of the stamp.
+- Legacy `defineTestId` / `defineTestIdScope` declarations anywhere the project
+  scans fail BOTH lanes with `LEGACY_DECLARATION`, the CLI's verdict — the
+  transformer no longer disagrees with the generator about the macro contract.
+- `vite dev` re-judges the project against the CURRENT text on every module
+  update: a duplicate added after startup fails the next request with
+  `DUPLICATE_PATH` and removing it clears the failure without a restart.
+- Every other spread on a DOM element is held to the strict lane's rule, because
+  in production the stamp is gone and the spread is the only thing left that
+  could write the attribute: a spread the analysis can read must not name the
+  attribute in any case spelling (`RAW_ATTRIBUTE`), a key computed at runtime
+  (`{ [["data", "testid"].join("-")]: "marker" }`) cannot be excluded at all
+  (`RAW_ATTRIBUTE`), and any other spread there is `UNSAFE_SPREAD`. Ordinary
+  props and the order they are evaluated in are untouched. On a component an
+  opaque spread stays legal prop forwarding.
+- The verified form is `{...omitTestIdAttribute(rest)}`, and the adapter writes
+  the lane's verdict into the call (`rest, void 0, true` in a stripping build,
+  `false` in the E2E lane): the helper's runtime default reads `process.env`,
+  which a browser bundle never has, so trusting the flag left the attribute in
+  production. Import the helper from
+  `@playwright-elements/testids/strippable`.
 - The generator and the transformer share one analyzer
   (`testIdProps` symbol + form), so they always agree on what a valid stamp is.
 - Verified environments: Vite 8.4.1 + `@vitejs/plugin-react` 6.3.1 + React 19.3.1
@@ -1165,9 +1210,15 @@ test IDs are enabled (the E2E lane); when stripping is on (production) returns a
 shallow copy without the reserved attribute, compared **case-insensitively** -
 the HTML parser lowercases attribute names, so `DATA-TESTID` renders as
 `data-testid`. Prop order, getters, `ref`, handlers and ARIA props are
-preserved. The strict Vite adapter recognizes this call by symbol and allows
-its spread on a DOM element (it rewrites the call in production to force the
-strip); every other opaque or rest spread on a DOM element is `UNSAFE_SPREAD`.
+preserved. Both Vite lanes recognize this call by symbol and allow its spread on
+a DOM element, and both write their own verdict into the call
+(`props, void 0, true` while stripping, `false` in the E2E lane): the helper's
+runtime default reads `process.env`, which a browser bundle does not have, so
+the flag alone left the attribute in production. Every other opaque or rest
+spread on a DOM element is `UNSAFE_SPREAD` in strict mode and in macro mode
+alike. Import it from `@playwright-elements/testids/strippable` in macro mode -
+the package root re-exports the whole test runtime, which a production graph
+must not carry.
 
 ```tsx
 function Card({ title, ...rest }: Props) {
