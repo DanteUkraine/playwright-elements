@@ -58,7 +58,7 @@ import { resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { encodeStampValue, STAMP_VALUE_PREFIX } from '../stamp';
 import { analyzeProject } from '../cli/analyze';
-import { analyzeStamps, dedupeStamps, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
+import { analyzeStamps, dedupeStamps, findSpreadMutation, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
 import type { Diagnostic } from '../cli/diagnostics';
 import { forceHelperModule, isMacroModuleId, isMacroScriptId, parseJsxModule, parseModule, transformMacroModule } from './macro';
 import { danglingDiagnostic, findDanglingReferences } from './dangling';
@@ -66,7 +66,7 @@ import { expandBuildTimeImports } from './expand';
 import { findHtmlAttribute, scanHtmlScripts } from './html';
 import { applyMapSanitizing, sanitizeInlineMaps, type MapLike } from './maps';
 import { pathKey } from './paths';
-import { makeCarriesTestId, makeGeneratedRegistryRoot, makeHandwrittenRegistryChecker, makeStampProver, plainDataValue, rootIdentifierOf, staticKeyExpression, staticKeyName } from './prove';
+import { makeCarriesTestId, makeGeneratedRegistryRoot, makeHandwrittenRegistryChecker, makeStampProver, plainDataValue, rootIdentifierOf, staticKeyName } from './prove';
 import { makeCanonical } from './symbols';
 import { testIdPathToValue } from '../builder';
 
@@ -231,7 +231,19 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   /** Stamps of modules Vite really transformed (they may live outside the tsconfig). */
   const macroBundledStamps = new Map<string, StampRecord>();
   const macroAnalyzed = new Set<string>();
-  const macroTokens = new Set<string>();
+  /**
+   * Values planned for removal, per module. A transform replaces its module's
+   * set whole, so a renamed or deleted stamp stops being a token the artifact
+   * scan expects - and a token the next module legitimately reuses is not
+   * reported as residue left by the edited one.
+   */
+  const macroTokensByFile = new Map<string, Set<string>>();
+  let macroTokens = new Set<string>();
+  const rebuildMacroTokens = (): void => {
+    const union = new Set<string>();
+    for (const tokens of macroTokensByFile.values()) for (const token of tokens) union.add(token);
+    macroTokens = union;
+  };
   /** Production lane in macro mode: PE_TESTIDS=off strips even in dev, =on keeps even in build; else build strips. */
   const macroStrip = (): boolean => {
     const pe = process.env.PE_TESTIDS;
@@ -1389,76 +1401,21 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       return false;
     };
 
-    /** Direct same-file writes into a spread binding after its declaration. */
+    /**
+     * Writes into a spread object after its declaration, through the binding or
+     * ANY local alias of it. The shared analyzer owns the rule so the macro and
+     * strict lanes refuse the same shapes: a statically named non-attribute key
+     * cannot introduce the policed attribute, a runtime-computed key (or an
+     * `Object.assign`/`defineProperties`) can.
+     */
     const checkLocalWrites = (
-      id: import('typescript').Identifier,
+      _id: import('typescript').Identifier,
       declaration: import('typescript').Node,
       source: import('typescript').SourceFile,
     ): SpreadProblem | undefined => {
-      const declaredAt = declaration.getStart(source);
-      let problem: SpreadProblem | undefined;
-      const keyOfTarget = (target: import('typescript').Expression): string | undefined | 'unknown' => {
-        if (ts.isPropertyAccessExpression(target) && !target.questionDotToken) return target.name.text;
-        if (ts.isElementAccessExpression(target) && !target.questionDotToken) {
-          const key = staticKeyExpression(ts, checker, (e) => unwrapped(ts, e), target.argumentExpression);
-          return key === undefined ? 'unknown' : key;
-        }
-        return undefined;
-      };
-      const visit = (node: import('typescript').Node): void => {
-        if (problem) return;
-        if (
-          ts.isBinaryExpression(node) &&
-          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-        ) {
-          const left = node.left;
-          if (
-            (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) &&
-            ts.isIdentifier(left.expression) &&
-            left.expression.text === id.text &&
-            node.getStart(source) > declaredAt
-          ) {
-            const key = keyOfTarget(left);
-            if (key === 'unknown') problem = { kind: 'written', node: left };
-            else if (typeof key === 'string' && isPolicedName(key)) problem = { kind: 'raw', node: left };
-          }
-        }
-        if (ts.isDeleteExpression(node)) {
-          const target = node.expression;
-          if (
-            (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
-            ts.isIdentifier(target.expression) &&
-            target.expression.text === id.text &&
-            node.getStart(source) > declaredAt
-          ) {
-            const key = keyOfTarget(target);
-            if (key === 'unknown') problem = { kind: 'written', node: target };
-            else if (typeof key === 'string' && isPolicedName(key)) problem = { kind: 'raw', node: target };
-          }
-        }
-        if (ts.isCallExpression(node) && !node.questionDotToken) {
-          // Keyed mutators on the spread binding itself: the key is the second argument.
-          const calleeText = node.expression.getText(source);
-          if (
-            (calleeText === 'Object.defineProperty' || calleeText === 'Reflect.defineProperty' || calleeText === 'Reflect.set') &&
-            node.arguments.length >= 2 &&
-            ts.isIdentifier(node.arguments[0]) &&
-            node.arguments[0].text === id.text &&
-            node.getStart(source) > declaredAt
-          ) {
-            const key = staticKeyExpression(ts, checker, (e) => unwrapped(ts, e), node.arguments[1]);
-            if (key === undefined) problem = { kind: 'written', node: node.arguments[1] };
-            else if (isPolicedName(key)) problem = { kind: 'raw', node: node.arguments[1] };
-          }
-          if (calleeText === 'Object.defineProperties' && node.arguments.length >= 1 && ts.isIdentifier(node.arguments[0]) && node.arguments[0].text === id.text) {
-            problem = { kind: 'written', node: node };
-          }
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(source);
-      return problem;
+      const mutation = findSpreadMutation(ts, checker, source, declaration, attribute);
+      if (!mutation) return undefined;
+      return mutation.kind === 'raw' ? { kind: 'raw', node: mutation.node } : { kind: 'written', node: mutation.node };
     };
 
     const checkSpread = (
@@ -1868,13 +1825,13 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           node.arguments.length <= 2 &&
           !node.arguments.some((a) => ts.isSpreadElement(a))
         ) {
-          const argsText = node.arguments.map((a) => a.getText(source)).join(', ');
-          const extra = node.arguments.length === 1 ? `${attrExpr}, ` : '';
-          edits(file).push({
-            start: node.getStart(source),
-            end: node.getEnd(),
-            replacement: `${node.expression.getText(source)}(${argsText}, ${extra}true)`,
-          });
+          // INSERT after the last argument instead of replacing the whole call:
+          // a nested call shares its range with the outer one, and a textual
+          // replacement of the outer range swallowed the inner edit (the built
+          // file carried `…true)void 0, true))`, a syntax error).
+          const last = node.arguments[node.arguments.length - 1];
+          const suffix = node.arguments.length === 1 ? `${attrExpr}, true` : 'true';
+          edits(file).push({ start: last.getEnd(), end: last.getEnd(), replacement: `, ${suffix}` });
         }
         ts.forEachChild(node, visitHelperCalls);
       };
@@ -2514,16 +2471,19 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       }
       const checker = program.getTypeChecker();
       for (const file of sub.files) {
-        if (!/\.[jt]sx$/.test(file)) continue;
         const sourceFile = program.getSourceFile(file) ?? program.getSourceFile(file.replace(/\//g, '\\'));
         if (!sourceFile) continue;
-        const result = analyzeStamps(tsModule, sourceFile, checker, file, attribute);
-        diagnostics.push(...result.diagnostics);
-        records.push(...result.stamps);
         const key = pathKey(file);
         // The FIRST subproject that can read the file owns it; a file included
         // in two projects is still one declaration site (see dedupeStamps).
+        // Plain modules are kept too: the forwarding helper there is recognized
+        // by SYMBOL, exactly like in TSX, so a local parameter that spells an
+        // import alias is never rewritten.
         if (!macroFiles.has(key)) macroFiles.set(key, { program, checker, sourceFile });
+        if (!/\.[jt]sx$/.test(file)) continue;
+        const result = analyzeStamps(tsModule, sourceFile, checker, file, attribute);
+        diagnostics.push(...result.diagnostics);
+        records.push(...result.stamps);
       }
     }
     macroProjectStamps = dedupeStamps(records);
@@ -2548,22 +2508,65 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       .join('\n');
 
   /**
+   * The module specifier of an import/export that really ships, or undefined
+   * when the statement is erased by the compiler (`import type`, a named import
+   * whose specifiers are all type-only, `export type …`). A runtime dynamic
+   * `import('…')` is a dependency too; a `typeof import('…')` is a type node and
+   * never reaches this visitor.
+   */
+  const runtimeSpecifierOf = (node: import('typescript').Node): import('typescript').Node | undefined => {
+    const compiler = tsModule;
+    if (!compiler) return undefined;
+    if (compiler.isImportDeclaration(node)) {
+      const clause = node.importClause;
+      if (!clause) return node.moduleSpecifier;
+      if (clause.isTypeOnly) return undefined;
+      const bindings = clause.namedBindings;
+      if (bindings && compiler.isNamedImports(bindings) && bindings.elements.length > 0) {
+        // `import { type A, type B } from 'pkg'` is erased; one value binding
+        // keeps the module in the graph.
+        if (bindings.elements.every((element) => element.isTypeOnly)) return undefined;
+      }
+      return node.moduleSpecifier;
+    }
+    if (compiler.isExportDeclaration(node)) {
+      if (node.isTypeOnly) return undefined;
+      const clause = node.exportClause;
+      if (clause && compiler.isNamedExports(clause) && clause.elements.length > 0) {
+        if (clause.elements.every((element) => element.isTypeOnly)) return undefined;
+      }
+      return node.moduleSpecifier;
+    }
+    if (
+      compiler.isCallExpression(node) &&
+      node.expression.kind === compiler.SyntaxKind.ImportKeyword &&
+      node.arguments.length >= 1
+    ) {
+      const argument = node.arguments[0];
+      return compiler.isStringLiteralLike(argument) ? argument : undefined;
+    }
+    return undefined;
+  };
+
+  /**
    * Records the imports written in a module Vite really transformed. The
    * production graph, not the tsconfig, decides what ships: a module that
    * imports the generated registry or the test runtime puts the codec and the
-   * path table into the artifact, and only the graph knows it.
+   * path table into the artifact, and only the graph knows it — including a
+   * DYNAMIC `import()`, which loads the same runtime in its own chunk.
    */
   const recordMacroImports = (file: string, sourceFile: import('typescript').SourceFile): void => {
-    if (!tsModule) return;
+    const compiler = tsModule;
+    if (!compiler) return;
     const records: { specifier: string; line: number; column: number }[] = [];
     const visit = (node: import('typescript').Node): void => {
-      const check = (specifier: import('typescript').Node | undefined): void => {
-        if (!specifier || !tsModule!.isStringLiteral(specifier)) return;
+      if (compiler.isImportTypeNode(node)) return;
+      const specifier = runtimeSpecifierOf(node);
+      if (specifier && compiler.isStringLiteralLike(specifier)) {
         const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
         records.push({ specifier: specifier.text, line: line + 1, column: character + 1 });
-      };
-      if (tsModule!.isImportDeclaration(node) || tsModule!.isExportDeclaration(node)) check(node.moduleSpecifier);
-      tsModule!.forEachChild(node, visit);
+      }
+      compiler.forEachChild(node, visit);
     };
     visit(sourceFile);
     if (records.length) macroImports.set(file, records);
@@ -2612,10 +2615,19 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         (registryName !== '' && code.includes(registryName));
       if (!interesting) return null;
       // Its runtime default cannot see the lane, so the plugin writes the
-      // decision into the helper call here as well.
+      // decision into the helper call here as well. The rewrite uses the
+      // PROGRAM's source file and checker: a fresh parse has no symbols, and
+      // matching the callee by text is what injected the lane's arguments into
+      // a local parameter that merely spelled an imported alias.
       const sourceFile = parseModule(tsModule, file, code);
       recordMacroImports(file, sourceFile);
-      const forced = forceHelperModule(tsModule, file, code, attribute, strip);
+      let known = macroFiles.get(file);
+      if (known && known.sourceFile.text !== code) {
+        analyzeMacroProject();
+        known = macroFiles.get(file);
+      }
+      const checked = known && known.sourceFile.text === code ? { sourceFile: known.sourceFile, checker: known.checker } : undefined;
+      const forced = forceHelperModule(tsModule, code, attribute, strip, checked);
       return forced === null ? null : { code: forced, map: null };
     }
     let entry = macroFiles.get(file);
@@ -2652,6 +2664,11 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     // duplicate added after `buildStart` must fail on the next request, and
     // removing it must clear the failure without a restart.
     const own = `${file}:`;
+    // A module DELETED in dev is never transformed again: its records would
+    // otherwise keep declaring a path that another file is now free to take.
+    for (const [key, stamp] of macroBundledStamps) {
+      if (!existsSync(stamp.location.replace(/:\d+:\d+$/, ''))) macroBundledStamps.delete(key);
+    }
     const others = [...macroProjectStamps, ...macroBundledStamps.values()].filter((stamp) => !stamp.location.startsWith(own));
     const duplicates = validateStamps(dedupeStamps([...others, ...result.stamps]));
     if (duplicates.length) {
@@ -2661,10 +2678,20 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           '\n  One semantic path has exactly one declaration site in the whole project; this verdict reflects the module as it is now.',
       );
     }
+    for (const [key, stamp] of macroBundledStamps) {
+      // A module's records are replaced WHOLE on every transform: a stamp
+      // renamed or removed in dev must not keep declaring its old path, or the
+      // next file that takes the freed path is refused as a duplicate pointing
+      // at text the first file no longer contains.
+      if (stamp.location.startsWith(own)) macroBundledStamps.delete(key);
+    }
+    const tokens = new Set<string>();
     for (const stamp of result.stamps) {
-      macroTokens.add(stamp.dynamic ? `${STAMP_VALUE_PREFIX}${stamp.path}@` : encodeStampValue(stamp.path));
+      tokens.add(stamp.dynamic ? `${STAMP_VALUE_PREFIX}${stamp.path}@` : encodeStampValue(stamp.path));
       macroBundledStamps.set(`${stamp.path}|${stamp.location}`, stamp);
     }
+    macroTokensByFile.set(file, tokens);
+    rebuildMacroTokens();
     if (result.code === null) return null;
     return { code: result.code, map: null };
   };
@@ -2806,7 +2833,8 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       if (macro) {
         macroUnknownModules.clear();
         macroAnalyzed.clear();
-        macroTokens.clear();
+        macroTokensByFile.clear();
+        macroTokens = new Set();
         macroBundledStamps.clear();
         tsModule = await loadTypescript();
         // The generator judges the whole project, so the transformer must too:

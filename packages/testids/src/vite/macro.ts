@@ -21,7 +21,7 @@
 
 import { DEFAULT_TEST_ID_ATTRIBUTE } from '../attribute';
 import type { Diagnostic } from '../cli/diagnostics';
-import { analyzeStamps, FORWARD_HELPER_MODULES, FORWARD_HELPER_NAME, type StampRecord } from '../cli/stamps';
+import { analyzeStamps, isForwardHelperSymbol, FORWARD_HELPER_NAME, type StampRecord } from '../cli/stamps';
 import type { Ts } from '../cli/tsload';
 
 export interface MacroEdit {
@@ -44,40 +44,16 @@ export const STAMP_RUNTIME_MODULE = '@playwright-elements/testids/stamp';
 const JSX_RE = /\.[jt]sx$/;
 
 /**
- * Local names the module binds to the package's verified forwarding helper
- * (`import { omitTestIdAttribute [as x] }`, `import * as pe`). Decided from the
- * import declaration, never from the identifier text: a local function that
- * merely spells the name is not the helper and is left alone.
- */
-const helperBindings = (ts: Ts, sourceFile: import('typescript').SourceFile): { names: Set<string>; namespaces: Set<string> } => {
-  const names = new Set<string>();
-  const namespaces = new Set<string>();
-  for (const statement of sourceFile.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
-    if (!FORWARD_HELPER_MODULES.has(statement.moduleSpecifier.text)) continue;
-    const clause = statement.importClause;
-    if (!clause) continue;
-    const bindings = clause.namedBindings;
-    if (bindings && ts.isNamedImports(bindings)) {
-      for (const element of bindings.elements) {
-        if ((element.propertyName ?? element.name).text === FORWARD_HELPER_NAME) names.add(element.name.text);
-      }
-    } else if (bindings && ts.isNamespaceImport(bindings)) {
-      namespaces.add(bindings.name.text);
-    }
-  }
-  return { names, namespaces };
-};
-
-/**
  * Forces `omitTestIdAttribute(props)` to the lane's own verdict.
  *
  * The helper's runtime default reads `process.env` (`PE_TESTIDS`/`NODE_ENV`),
  * and a browser bundle has no `process`: the flag folds to "enabled", so the
  * helper forwarded the very attribute it exists to remove. The plugin decides
  * the lane, so it writes the decision into the call — `true` in a stripping
- * build, `false` in the E2E lane. Argless and two-arg calls are left alone
- * (the attribute argument is the caller's own).
+ * build, `false` in the E2E lane. The ONE- and TWO-argument forms are pinned
+ * (the attribute argument stays the caller's own); a third argument is the
+ * caller's explicit decision and is never rewritten. Only the one-argument form
+ * is accepted as a verified spread on a DOM element.
  */
 /**
  * The attribute argument as a value no minifier folds back into a literal: a
@@ -95,29 +71,29 @@ export const forceForwardHelper = (
   sourceFile: import('typescript').SourceFile,
   attribute: string,
   strip: boolean,
+  checker?: import('typescript').TypeChecker,
 ): MacroEdit[] => {
-  const { names, namespaces } = helperBindings(ts, sourceFile);
-  if (!names.size && !namespaces.size) return [];
   const edits: MacroEdit[] = [];
-  const isHelper = (callee: import('typescript').Expression): boolean => {
-    if (ts.isIdentifier(callee)) return names.has(callee.text);
-    return (
-      ts.isPropertyAccessExpression(callee) &&
-      !callee.questionDotToken &&
-      callee.name.text === FORWARD_HELPER_NAME &&
-      ts.isIdentifier(callee.expression) &&
-      namespaces.has(callee.expression.text)
-    );
-  };
+  /**
+   * The calls this rewrite owns: the binding at the call site must resolve,
+   * through the program's checker, to the package import - so a local parameter
+   * or function that merely spells the imported alias is never rewritten. Only
+   * the one- and two-argument forms are pinned; a third argument is the
+   * caller's explicit decision.
+   */
+  const isHelper = (callee: import('typescript').Expression): boolean =>
+    isForwardHelperSymbol(ts, checker, callee);
   const visit = (node: import('typescript').Node): void => {
     if (
       ts.isCallExpression(node) &&
+      !node.questionDotToken &&
       isHelper(node.expression) &&
-      node.arguments.length === 1 &&
-      !ts.isSpreadElement(node.arguments[0])
+      (node.arguments.length === 1 || node.arguments.length === 2) &&
+      !node.arguments.some((argument) => ts.isSpreadElement(argument))
     ) {
-      const end = node.arguments[0].getEnd();
-      edits.push({ start: end, end, replacement: `, ${attributeArgument(attribute)}, ${strip}` });
+      const last = node.arguments[node.arguments.length - 1];
+      const suffix = node.arguments.length === 1 ? `${attributeArgument(attribute)}, ${strip}` : `${strip}`;
+      edits.push({ start: last.getEnd(), end: last.getEnd(), replacement: `, ${suffix}` });
     }
     ts.forEachChild(node, visit);
   };
@@ -125,17 +101,24 @@ export const forceForwardHelper = (
   return edits;
 };
 
-/** Applies the helper forcing to a module of any script kind; null when nothing changes. */
+/**
+ * Applies the helper forcing to a module of any script kind; null when nothing
+ * changes. The call is only rewritten when a source file from the project
+ * program (with its checker) is supplied: a fresh parse has no symbols, and
+ * matching by text is exactly what injected the lane's arguments into a local
+ * parameter that happened to spell an imported alias. A module outside every
+ * program is left as written - the spreads it feeds are refused as opaque, so
+ * no attribute can ride along unproven.
+ */
 export const forceHelperModule = (
   ts: Ts,
-  file: string,
   code: string,
   attribute: string,
   strip: boolean,
+  checked?: { readonly sourceFile: import('typescript').SourceFile; readonly checker: import('typescript').TypeChecker },
 ): string | null => {
-  if (!code.includes(FORWARD_HELPER_NAME)) return null;
-  const sourceFile = parseModule(ts, file, code);
-  const edits = forceForwardHelper(ts, sourceFile, attribute, strip);
+  if (!code.includes(FORWARD_HELPER_NAME) || !checked || checked.sourceFile.text !== code) return null;
+  const edits = forceForwardHelper(ts, checked.sourceFile, attribute, strip, checked.checker);
   return edits.length ? applyEdits(code, edits) : null;
 };
 
@@ -177,23 +160,23 @@ export function transformMacroModule(
   inProject = true,
 ): MacroTransformResult {
   const analysis = analyzeStamps(ts, sourceFile, checker, file, attribute);
+  const errors = [...analysis.diagnostics];
   if (!inProject) {
     const stamp = analysis.stamps[0];
     if (stamp) {
-      return {
-        code: null,
-        stamps: [],
-        errors: [{
-          code: 'MACRO_OUT_OF_PROJECT',
-          location: stamp.location,
-          message: `the stamp ${JSON.stringify(stamp.path)} is declared in a file that no tsconfig of this project includes, so the typed registry cannot contain it (generate-registry --macro scans the project's files); add ${JSON.stringify(file.split(/[\\/]/).pop() ?? 'this file')} to the "include" of a tsconfig in the project, or move the stamp into a file the project already includes`,
-        }],
-      };
+      errors.push({
+        code: 'MACRO_OUT_OF_PROJECT',
+        location: stamp.location,
+        message: `the stamp ${JSON.stringify(stamp.path)} is declared in a file that no tsconfig of this project includes, so the typed registry cannot contain it (generate-registry --macro scans the project's files); add ${JSON.stringify(file.split(/[\\/]/).pop() ?? 'this file')} to the "include" of a tsconfig in the project, or move the stamp into a file the project already includes`,
+      });
     }
-  } else if (analysis.diagnostics.length) {
-    return { code: null, stamps: analysis.stamps, errors: analysis.diagnostics };
   }
-  const forwardEdits = forceForwardHelper(ts, sourceFile, attribute, strip);
+  // Every analyzer diagnostic applies to a file Vite really bundles, whether or
+  // not a tsconfig includes it: an unsafe spread or a raw attribute outside the
+  // project ships exactly the same attribute, and the old `!inProject` branch
+  // returned only the stamp it found, dropping the rest of the verdict.
+  if (errors.length) return { code: null, stamps: analysis.stamps, errors };
+  const forwardEdits = forceForwardHelper(ts, sourceFile, attribute, strip, checker);
   if (analysis.nodes.length === 0 && forwardEdits.length === 0) return { code: null, stamps: [], errors: [] };
 
   const edits: MacroEdit[] = [...forwardEdits];

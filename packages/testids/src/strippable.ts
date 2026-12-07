@@ -210,6 +210,11 @@ export const testIds = createStrippableAttribute(DEFAULT_TEST_ID_ATTRIBUTE);
  * refused (`UNSAFE_SPREAD`), because no static analysis can exclude the
  * reserved key under a runtime-computed name. Prop order, getters, `ref`,
  * handlers and ARIA props are preserved (a spread reads them the same way).
+ * When stripping, every own enumerable value is read before the reserved key
+ * is dropped, so a getter's side effect runs in BOTH lanes: the E2E lane hands
+ * the object to the renderer, which reads every prop, and a copy that skipped
+ * the reserved getter made the same component render differently in the two
+ * builds.
  *
  * @param props - The props object to forward
  * @param attribute - The reserved attribute name (defaults to `data-testid`)
@@ -226,7 +231,13 @@ export const omitTestIdAttribute = <P extends object>(
   const reserved = attribute.toLowerCase();
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(props)) {
-    if (key.toLowerCase() !== reserved) out[key] = (props as Record<string, unknown>)[key];
+    // Read EVERY own enumerable value, the reserved key included, before
+    // deciding: the E2E lane hands the object to React, which reads every prop,
+    // so a getter's side effect runs there. Copying only the forwarded keys
+    // skipped the reserved getter and the same component rendered different
+    // text in the two builds. A shallow copy reads the same values exactly once.
+    const value = (props as Record<string, unknown>)[key];
+    if (key.toLowerCase() !== reserved) out[key] = value;
   }
   return out as P;
 };

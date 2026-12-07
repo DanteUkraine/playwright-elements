@@ -145,7 +145,7 @@ const importModuleOf = (ts: TsApi, declaration: import('typescript').Node): stri
 };
 
 /** True when the callee is the package's `omitTestIdAttribute`, resolved by symbol. */
-const isForwardHelper = (
+export const isForwardHelperSymbol = (
   ts: TsApi,
   checker: TypeChecker | undefined,
   callee: import('typescript').Expression,
@@ -284,7 +284,20 @@ const owningStatement = (ts: TsApi, declaration: Node): Node | undefined => {
 const isLiveAt = (ts: TsApi, declaration: Node, use: Node): boolean => {
   const owner = owningStatement(ts, declaration);
   if (!owner) return false;
-  if (ts.isForStatement(owner) || ts.isForOfStatement(owner) || ts.isForInStatement(owner)) {
+  if (ts.isForOfStatement(owner) || ts.isForInStatement(owner)) {
+    // The right-hand side of `of`/`in` is evaluated BEFORE the first iteration
+    // binding exists, so a stamp there reads a dead binding even though it sits
+    // inside the loop node (the browser throws at render time, tsc reports
+    // TS2454). Only the body runs after the binding is initialized.
+    const statement = (owner as unknown as { statement?: Node }).statement;
+    return statement !== undefined && isInside(use, statement);
+  }
+  if (ts.isForStatement(owner)) {
+    // `for (const i = init(); …)`: the initializer runs at entry, so a stamp
+    // inside any initializer expression (including the declaration's own) is
+    // before the binding. Condition, incrementor and body run after it.
+    const initializer = (owner as unknown as { initializer?: Node }).initializer;
+    if (initializer && isInside(use, initializer)) return false;
     return isInside(use, owner);
   }
   let child: Node = use;
@@ -352,6 +365,162 @@ const isStringLike = (ts: TsApi, type: Type): boolean => {
     ts.TypeFlags.BooleanLiteral | ts.TypeFlags.BigInt | ts.TypeFlags.BigIntLiteral |
     ts.TypeFlags.ESSymbol | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
   return parts.some((part) => isStringLike(ts, part)) && parts.every((part) => (part.flags & incompatible) === 0);
+};
+
+/** The element-access key when it is statically known (a literal or a const bound to one). */
+const staticElementKey = (
+  ts: TsApi,
+  checker: TypeChecker | undefined,
+  expression: import('typescript').Expression,
+): string | undefined => {
+  const inner = unwrapExpression(ts, expression);
+  if (ts.isStringLiteral(inner) || ts.isNumericLiteral(inner)) return inner.text;
+  if (ts.isIdentifier(inner) && checker) {
+    const symbol = checker.getSymbolAtLocation(inner);
+    const declaration = symbol?.declarations?.[0] ?? symbol?.valueDeclaration;
+    if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
+      const init = unwrapExpression(ts, declaration.initializer);
+      if (ts.isStringLiteral(init) || ts.isNumericLiteral(init)) return init.text;
+    }
+  }
+  return undefined;
+};
+
+/** A write that can put the policed attribute into an object a spread reads. */
+export interface SpreadMutation {
+  /** `raw` names the attribute; `written` cannot be excluded at all. */
+  readonly kind: 'raw' | 'written';
+  readonly node: Node;
+}
+
+/**
+ * Names a spread object is reachable by in this module: its own binding plus
+ * every local binding initialized from it (`const alias = props`, chains
+ * included). A write through any of them mutates the object the element
+ * spreads, so the object literal alone is not evidence of what renders.
+ */
+const spreadBindingNames = (
+  ts: TsApi,
+  checker: TypeChecker | undefined,
+  sourceFile: SourceFile,
+  declaration: Node,
+): Set<string> => {
+  const names = new Set<string>();
+  const own = (declaration as { name?: Node }).name;
+  if (!own || !ts.isIdentifier(own)) return names;
+  names.add(own.text);
+  // With a checker the chain is followed by SYMBOL, so a same-named binding in
+  // another scope is not mistaken for an alias. Without one the text is the
+  // only evidence left, and a false positive can only make the build stricter.
+  const symbols = new Set<unknown>();
+  if (checker) {
+    const symbol = checker.getSymbolAtLocation(own);
+    if (symbol) symbols.add(symbol);
+  }
+  for (let changed = true; changed; ) {
+    changed = false;
+    const visit = (node: Node): void => {
+      if (!ts.isVariableDeclaration(node) || !node.initializer || !ts.isIdentifier(node.name)) {
+        ts.forEachChild(node, visit);
+        return;
+      }
+      const init = unwrapExpression(ts, node.initializer);
+      if (!ts.isIdentifier(init)) {
+        ts.forEachChild(node, visit);
+        return;
+      }
+      let aliases = names.has(init.text) && !checker;
+      if (checker && symbols.size) {
+        const symbol = checker.getSymbolAtLocation(init);
+        aliases = !!symbol && symbols.has(symbol);
+      }
+      if (aliases && !names.has(node.name.text)) {
+        names.add(node.name.text);
+        if (checker) {
+          const symbol = checker.getSymbolAtLocation(node.name);
+          if (symbol) symbols.add(symbol);
+        }
+        changed = true;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+  }
+  return names;
+};
+
+/**
+ * A write into a spread object after its declaration: a direct property write,
+ * a write through an alias, `delete`, `Object.assign`/`defineProperty` or a
+ * `Reflect` mutator. A statically named non-attribute key cannot introduce the
+ * policed attribute; a key computed at runtime (or an assign/defineProperties
+ * whose source is opaque) can, so it is refused. The object literal a spread
+ * starts as is not what the element renders once anything writes into it.
+ */
+export const findSpreadMutation = (
+  ts: TsApi,
+  checker: TypeChecker | undefined,
+  sourceFile: SourceFile,
+  declaration: Node,
+  attribute: string,
+): SpreadMutation | undefined => {
+  const names = spreadBindingNames(ts, checker, sourceFile, declaration);
+  if (!names.size) return undefined;
+  const declaredAt = declaration.getStart(sourceFile);
+  const policed = attribute.toLowerCase();
+  let found: SpreadMutation | undefined;
+  const keyOf = (target: import('typescript').Expression): string | undefined | 'unknown' => {
+    if (ts.isPropertyAccessExpression(target) && !target.questionDotToken) return target.name.text;
+    if (ts.isElementAccessExpression(target) && !target.questionDotToken) {
+      const key = staticElementKey(ts, checker, target.argumentExpression);
+      return key === undefined ? 'unknown' : key;
+    }
+    return undefined;
+  };
+  const judge = (key: string | undefined | 'unknown', node: Node): void => {
+    if (key === 'unknown') found = { kind: 'written', node };
+    else if (typeof key === 'string' && key.toLowerCase() === policed) found = { kind: 'raw', node };
+  };
+  const targetIsObject = (target: import('typescript').Expression | undefined): boolean => {
+    if (!target) return false;
+    const inner = unwrapExpression(ts, target);
+    return ts.isIdentifier(inner) && names.has(inner.text);
+  };
+  const visit = (node: Node): void => {
+    if (found) return;
+    const afterDeclaration = node.getStart(sourceFile) > declaredAt;
+    if (
+      afterDeclaration &&
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+    ) {
+      const left = node.left;
+      if ((ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) && targetIsObject(left.expression)) {
+        judge(keyOf(left), left);
+      }
+    }
+    if (afterDeclaration && ts.isDeleteExpression(node)) {
+      const target = node.expression;
+      if ((ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) && targetIsObject(target.expression)) {
+        judge(keyOf(target), target);
+      }
+    }
+    if (afterDeclaration && ts.isCallExpression(node) && !node.questionDotToken) {
+      const callee = node.expression.getText(sourceFile);
+      const mutators = ['Object.defineProperty', 'Object.defineProperties', 'Reflect.defineProperty', 'Reflect.set', 'Reflect.deleteProperty'];
+      if (mutators.includes(callee) && targetIsObject(node.arguments[0])) {
+        if (callee === 'Object.defineProperties' || node.arguments.length < 2) found = { kind: 'written', node };
+        else judge(staticElementKey(ts, checker, node.arguments[1]), node.arguments[1]);
+      }
+      if (callee === 'Object.assign' && targetIsObject(node.arguments[0])) {
+        found = { kind: 'written', node };
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
 };
 
 /**
@@ -528,24 +697,51 @@ export function analyzeStamps(
   /**
    * The object literal a spread expression statically denotes, if any: an inline
    * literal, or one reached through a `const` binding (aliases included), plus
-   * the declaration that owns it so a `let` can be refused. A runtime-computed
-   * spread stays unresolved.
+   * the declarations along that chain - the innermost one OWNS the literal and
+   * is where a later write is looked for. A runtime-computed spread stays
+   * unresolved.
    */
   const objectLiteralOf = (
     expression: import('typescript').Expression,
     depth = 0,
-  ): { literal: import('typescript').ObjectLiteralExpression; declaration?: import('typescript').VariableDeclaration } | undefined => {
+  ): { literal: import('typescript').ObjectLiteralExpression; declarations: import('typescript').VariableDeclaration[] } | undefined => {
     if (depth > 4) return undefined;
     const inner = unwrapExpression(ts, expression);
-    if (ts.isObjectLiteralExpression(inner)) return { literal: inner };
+    if (ts.isObjectLiteralExpression(inner)) return { literal: inner, declarations: [] };
     if (!ts.isIdentifier(inner)) return undefined;
-    const symbol = checker?.getSymbolAtLocation(inner);
+    if (!checker) {
+      // No program behind this module (a file Vite bundles though no tsconfig
+      // includes it), so the symbol cannot be resolved. A name declared exactly
+      // ONCE in the file is unambiguous: read its literal (and the writes that
+      // follow) the same way. A repeated name stays opaque - refusing is safe,
+      // guessing is not.
+      const candidates: import('typescript').VariableDeclaration[] = [];
+      const scan = (node: Node): void => {
+        if (
+          ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === inner.text &&
+          ts.isVariableDeclarationList(node.parent) &&
+          (node.parent.flags & ts.NodeFlags.Const) !== 0 &&
+          node.initializer
+        ) {
+          candidates.push(node);
+        }
+        ts.forEachChild(node, scan);
+      };
+      scan(sourceFile);
+      if (candidates.length !== 1) return undefined;
+      const only = candidates[0];
+      const resolved = objectLiteralOf(only.initializer!, depth + 1);
+      return resolved && { ...resolved, declarations: [...resolved.declarations, only] };
+    }
+    const symbol = checker.getSymbolAtLocation(inner);
     const declaration = symbol?.declarations?.[0] ?? symbol?.valueDeclaration;
     if (!declaration || !ts.isVariableDeclaration(declaration)) return undefined;
     if (!ts.isVariableDeclarationList(declaration.parent) || (declaration.parent.flags & ts.NodeFlags.Const) === 0) return undefined;
     if (!declaration.initializer) return undefined;
     const resolved = objectLiteralOf(declaration.initializer, depth + 1);
-    return resolved && { ...resolved, declaration };
+    return resolved && { ...resolved, declarations: [...resolved.declarations, declaration] };
   };
 
   /**
@@ -560,6 +756,8 @@ export function analyzeStamps(
     | { readonly kind: 'ok' }
     | { readonly kind: 'raw'; readonly node: Node }
     | { readonly kind: 'computed'; readonly node: Node }
+    | { readonly kind: 'helper'; readonly node: Node }
+    | { readonly kind: 'written'; readonly node: Node }
     | { readonly kind: 'opaque'; readonly node: Node };
 
   const classifyLiteral = (
@@ -594,10 +792,30 @@ export function analyzeStamps(
   ): SpreadVerdict => {
     if (depth > 4) return dom ? { kind: 'opaque', node: expression } : { kind: 'ok' };
     const node = unwrapExpression(ts, expression);
-    if (ts.isCallExpression(node) && isForwardHelper(ts, checker, node.expression)) return { kind: 'ok' };
+    if (ts.isCallExpression(node) && isForwardHelperSymbol(ts, checker, node.expression)) {
+      // Only `omitTestIdAttribute(props)` is the verified form: the adapter
+      // writes the lane's strip decision into THAT call. An explicit attribute
+      // or strip argument is the caller's own and is never rewritten, so it
+      // would keep the attribute in a production build - refuse it on a DOM
+      // element instead of trusting an argument the build does not control.
+      const supported = node.arguments.length === 1 && !ts.isSpreadElement(node.arguments[0]);
+      if (supported) return { kind: 'ok' };
+      return dom ? { kind: 'helper', node } : { kind: 'ok' };
+    }
     if (ts.isObjectLiteralExpression(node)) return classifyLiteral(node, dom, depth);
     const resolved = objectLiteralOf(node);
-    if (resolved) return classifyLiteral(resolved.literal, dom, depth);
+    if (resolved) {
+      const literal = classifyLiteral(resolved.literal, dom, depth);
+      if (literal.kind !== 'ok') return literal;
+      // The literal is only the STARTING value: a write after the declaration
+      // (through the binding or any alias of it) decides what renders.
+      const owner = resolved.declarations[0];
+      if (owner) {
+        const mutation = findSpreadMutation(ts, checker, sourceFile, owner, attribute);
+        if (mutation) return { kind: mutation.kind, node: mutation.node };
+      }
+      return { kind: 'ok' };
+    }
     return dom ? { kind: 'opaque', node } : { kind: 'ok' };
   };
 
@@ -615,6 +833,22 @@ export function analyzeStamps(
         'RAW_ATTRIBUTE',
         verdict.node,
         `the key of ${JSON.stringify(verdict.node.getText(sourceFile))} inside a JSX spread is computed at runtime, so macro mode cannot exclude ${attribute} from this spread; pass a statically named object, or strip the reserved key with {...omitTestIdAttribute(props)}`,
+      );
+      return;
+    }
+    if (verdict.kind === 'helper') {
+      error(
+        'UNSAFE_SPREAD',
+        verdict.node,
+        `only the one-argument form {...omitTestIdAttribute(props)} is verified: the adapter forces the lane's strip decision into THAT call. This call passes an explicit attribute or strip argument, which the build does not rewrite, so it can keep ${JSON.stringify(attribute)} in production; pass the props as the single argument and let the adapter decide the lane`,
+      );
+      return;
+    }
+    if (verdict.kind === 'written') {
+      error(
+        'UNSAFE_SPREAD',
+        verdict.node,
+        `${JSON.stringify(verdict.node.getText(sourceFile))} writes into an object this spread reads after its declaration, under a key the analysis cannot exclude, so the literal the object started as is not what the element renders; build the object whole, or strip the reserved key with {...omitTestIdAttribute(props)}`,
       );
       return;
     }

@@ -1,11 +1,12 @@
 {
-  "title": "a write through a chain of aliases of the spread object cannot be cleared statically: strict refuses",
+  "title": "a write through a chain of aliases of the spread object is refused before the artifact exists",
   "status": "fixed",
-  "reason": "`const a = attrs; const b = a; b[key] = …` can add data-testid after the literal was scanned; a single-hop alias scan missed it, strict exited 0 and Chromium found the attribute in production",
+  "reason": "`const a = attrs; const b = a; b[key] = \u2026` can add data-testid after the literal was scanned; the analyzer now follows the alias chain and refuses the spread itself (RAW_ATTRIBUTE), not only its residue (RETAINED_ATTRIBUTE)",
   "expect": {
     "prod": {
       "build": "error",
       "codes": [
+        "RAW_ATTRIBUTE",
         "RETAINED_ATTRIBUTE"
       ]
     },
