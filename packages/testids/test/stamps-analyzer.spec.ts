@@ -655,3 +655,219 @@ export const A = () => <main {...props} {...testIdProps("watchlist.root")}>{labe
 props[${RUNTIME_KEY}] = "same-binding";`))).toEqual(['UNSAFE_SPREAD']);
   });
 });
+
+/**
+ * Round-10 reproductions. The position model still lost the object in four
+ * ways, and each of them shipped its attribute into a production DOM: a tuple
+ * spread numbered from zero (so a preceding argument shifted every position),
+ * a container stored INSIDE a container, an alias bound by assignment instead
+ * of a declarator, and an optional call the call walk skipped outright.
+ */
+test.describe('the position model follows every route the object can take', () => {
+  const RUNTIME_KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+
+  test('an argument before a tuple spread shifts the positions it carries', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+function decorate(_flag: boolean, obj: Record<string, string>, name: string) { obj[name] = "prefixed-tuple"; }
+const props: Record<string, string> = { title: "safe" };
+const args = [props, key] as const;
+decorate(false, ...args);`))).toEqual(['UNSAFE_SPREAD']);
+    // The same shift into a callee that only reads the object stays provable:
+    // the position is judged, and position 1 is read, not written.
+    expect(codes(spread(`function read(_flag: boolean, obj: Record<string, string>, extra: string) { return (obj.title ?? "") + extra; }
+const props: Record<string, string> = { title: "safe" };
+const args = [props, "x"] as const;
+read(true, ...args);`))).toEqual([]);
+    // Two prefixes: the object lands at position 2, which the callee writes.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+function decorate(_a: boolean, _b: boolean, obj: Record<string, string>, name: string) { obj[name] = "x"; }
+const props: Record<string, string> = { title: "safe" };
+const args = [props, key] as const;
+decorate(false, true, ...args);`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a container of a container holds the object, not a copy of it', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { inner: { props } };
+holder.inner.props[key] = "nested-container";`))).toEqual(['UNSAFE_SPREAD']);
+    // Replacing the inner container with a fresh one that stores the object is
+    // the same route, and the write through it is the same write.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder: { inner: { props?: Record<string, string> } } = { inner: {} };
+holder.inner = { props };
+holder.inner.props![key] = "assigned-container";`))).toEqual(['UNSAFE_SPREAD']);
+    // An ordinary key written through the nested container is still ordinary.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const holder = { inner: { props } };
+holder.inner.props.title = "updated";`))).toEqual([]);
+  });
+
+  test('an alias bound by assignment is the same object', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+let alias: typeof props;
+alias = props;
+alias[key] = "assigned-alias";`))).toEqual(['UNSAFE_SPREAD']);
+    // An alias that is initialized in its declarator keeps working, and a
+    // statically named ordinary key stays provable through either form.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const first = props;
+let second: typeof props;
+second = first;
+second.title = "updated";`))).toEqual([]);
+  });
+
+  test('an optional call reaches the same callee', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+function decorate(obj: Record<string, string>, name: string) { obj[name] = "optional-mutation"; }
+decorate?.(props, key);`))).toEqual(['UNSAFE_SPREAD']);
+    // An optional method on the object is the same receiver.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe", decorate(name: string) { Reflect.set(this, name, "x"); } };
+props.decorate?.(key);`))).toEqual(['UNSAFE_SPREAD']);
+    // Optional or not, a helper that only reads keeps the spread provable.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function read(obj: Record<string, string>): string { return obj.title ?? ""; }
+read?.(props);`))).toEqual([]);
+  });
+});
+
+/**
+ * Round-10 shapes of the reach model itself: the container cases a tuple spread
+ * never exercises. Each one is a route the object takes into a write, so each
+ * one has to be refused - and the shapes that cannot name a key stay refused
+ * instead of silently dropping out of the model.
+ */
+test.describe('the reach model follows the container shapes it can read', () => {
+  const RUNTIME_KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+
+  test('a container spread carries the reference on', () => {
+    // `{ ...holder }` copies the member that STORES the object: the copy is a
+    // container too, and writing through it writes the spread object.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { props };
+const copy = { ...holder };
+copy.props[key] = "container-spread";`))).toEqual(['UNSAFE_SPREAD']);
+    // A spread of something that is not a container copies values, not the
+    // object: the spread stays provable.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const plain = { title: "other" };
+const copy = { ...plain };
+copy.title = "updated";`))).toEqual([]);
+  });
+
+  test('an array with a spread is a container of unknowable shape', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const tail = [props];
+const tuple = [1, ...tail];
+tuple[1][key] = "array-spread";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a conditional reaches the object from either branch', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const other: Record<string, string> = { title: "other" };
+const pick = key.length > 0 ? props : other;
+pick[key] = "conditional";`))).toEqual(['UNSAFE_SPREAD']);
+    // The same conditional over a CONTAINER keeps the member route.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { props };
+const other = { props: { title: "other" } };
+const pick = key.length > 0 ? holder : other;
+pick.props[key] = "conditional-container";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a destructured parameter cannot be followed, so the call is a write', () => {
+    // The callee writes `obj[key]` through a DESTRUCTURED parameter: there is no
+    // parameter symbol to map the write back to an argument position, so the
+    // position is unprovable instead of silently safe.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+function decorate({ obj }: { obj: Record<string, string> }, name: string) { obj[name] = "destructured"; }
+decorate({ obj: props }, key);`))).toEqual(['UNSAFE_SPREAD']);
+    // A destructured parameter means the callee gets a CONTAINER, and a
+    // container position proves nothing about the member - even for a body that
+    // only reads it. Pass the object itself to keep the spread provable.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function read({ obj }: { obj: Record<string, string> }) { return obj.title ?? ""; }
+read({ obj: props });`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function read(obj: Record<string, string>) { return obj.title ?? ""; }
+read(props);`))).toEqual([]);
+  });
+
+  test('a container reached through an assigned alias is the same container', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { props };
+let aliased: typeof holder;
+aliased = holder;
+aliased.props[key] = "container-alias";`))).toEqual(['UNSAFE_SPREAD']);
+    // Reassigning the alias to a container of a DIFFERENT object proves nothing
+    // about the spread, so the ordinary write stays legal.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const holder = { props };
+let aliased: { props: Record<string, string> };
+aliased = { props: { title: "other" } };
+aliased.props.title = "updated";`))).toEqual([]);
+  });
+
+  test('a container receiver proves nothing about the member it stores', () => {
+    // `holder.update()` gives the callee the CONTAINER, and a container member
+    // is exactly what cannot be followed: the receiver position is unprovable.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { props, update() { return this.props.title ?? ""; } };
+holder.update();`))).toEqual(['UNSAFE_SPREAD']);
+    // The object itself as the receiver keeps its own summary: a method that
+    // reads the object cannot add the attribute.
+    expect(codes(spread(`const props = { title: "safe", read() { return this.title; } };
+props.read();`))).toEqual([]);
+  });
+
+  test('a nested spread inside a tuple moves the rest of its positions', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+function decorate(...items: unknown[]) { void items; }
+declare const rest: unknown[];
+const args = [props, ...rest] as const;
+decorate(...args);`))).toEqual(['UNSAFE_SPREAD']);
+    // A hole BEFORE the object is the same: every position after it is
+    // unknowable, and the object is after it.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function decorate(...items: unknown[]) { void items; }
+declare const rest: unknown[];
+const args = [...rest, props] as const;
+decorate(...args);`))).toEqual(['UNSAFE_SPREAD']);
+    // A tuple with no hole keeps every position known, so a read-only callee
+    // still proves the spread.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function read(first: string, second: Record<string, string>) { return first + (second.title ?? ""); }
+const args = ["x", props] as const;
+read(...args);`))).toEqual([]);
+  });
+
+  test('an argument after a spread of unknowable length is unprovable', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+function decorate(...items: unknown[]) { void items; }
+declare const rest: unknown[];
+decorate(...rest, props);`))).toEqual(['UNSAFE_SPREAD']);
+    // A tuple before the object keeps its length, so the object's position is
+    // still known and the callee's own summary decides.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function read(flag: boolean, extra: string, obj: Record<string, string>) { return (obj.title ?? "") + extra + flag; }
+const head = [true, "x"] as const;
+read(...head, props);`))).toEqual([]);
+  });
+});

@@ -436,19 +436,23 @@ type BindingKey = unknown;
 /**
  * What an expression is, as far as a write can reach the spread object:
  * `self` — it evaluates to that very object; `holds` — it is a container (an
- * object/array literal, or a binding of one) that stores the object under the
- * named members. `'any'` means at least one member the analysis cannot name
- * (`{...other}`), and then every member read could be the object.
+ * object/array literal, or a binding of one) that stores, under the named
+ * members, the reach of THAT member. The member's reach is kept, not just its
+ * name: `const holder = { inner: { props } }` stores a container in `inner`, so
+ * `holder.inner` is a container too and `holder.inner.props` is the object.
+ *
+ * `'any'` means at least one member the analysis cannot name (`{...other}`), and
+ * then every member read could be the object.
  */
 interface Reach {
   readonly self?: true;
-  readonly holds?: ReadonlySet<string> | 'any';
+  readonly holds?: ReadonlyMap<string, Reach> | 'any';
 }
 
 /** The bindings a write can reach the spread object through. */
 interface ReferenceModel {
   readonly self: Set<BindingKey>;
-  readonly holds: Map<BindingKey, ReadonlySet<string> | 'any'>;
+  readonly holds: Map<BindingKey, ReadonlyMap<string, Reach> | 'any'>;
 }
 
 interface ReachContext {
@@ -508,12 +512,13 @@ const reachOf = (
       ? inner.name.text
       : staticElementKey(ts, checker, inner.argumentExpression);
     // An unnamed member of a container could be the object; a named one only
-    // when that member is where it was stored.
+    // when that member stores it - directly, or inside a nested container, which
+    // is why the member's own reach is what comes back.
     if (name === undefined) return { self: true };
-    return base.holds.has(name) ? { self: true } : {};
+    return base.holds.get(name) ?? {};
   }
   if (ts.isObjectLiteralExpression(inner)) {
-    const held = new Set<string>();
+    const held = new Map<string, Reach>();
     let any = false;
     for (const property of inner.properties) {
       if (ts.isSpreadAssignment(property)) {
@@ -521,7 +526,7 @@ const reachOf = (
         // a container spread carries a reference on.
         const spread = reachOf(context, property.expression, depth + 1);
         if (spread.holds === 'any') any = true;
-        else if (spread.holds) for (const name of spread.holds) held.add(name);
+        else if (spread.holds) for (const [name, reach] of spread.holds) held.set(name, reach);
         continue;
       }
       const name =
@@ -534,12 +539,14 @@ const reachOf = (
         : ts.isShorthandPropertyAssignment(property)
           ? property.name
           : undefined;
-      if (value && reachOf(context, value, depth + 1).self) held.add(name);
+      if (!value) continue;
+      const reach = reachOf(context, value, depth + 1);
+      if (reach.self || reach.holds) held.set(name, reach);
     }
     return any ? { holds: 'any' } : held.size ? { holds: held } : {};
   }
   if (ts.isArrayLiteralExpression(inner)) {
-    const held = new Set<string>();
+    const held = new Map<string, Reach>();
     let any = false;
     inner.elements.forEach((element, index) => {
       if (ts.isSpreadElement(element)) {
@@ -548,7 +555,8 @@ const reachOf = (
         if (spread.self || spread.holds) any = true;
         return;
       }
-      if (reachOf(context, element, depth + 1).self) held.add(String(index));
+      const reach = reachOf(context, element, depth + 1);
+      if (reach.self || reach.holds) held.set(String(index), reach);
     });
     return any ? { holds: 'any' } : held.size ? { holds: held } : {};
   }
@@ -562,12 +570,25 @@ const reachOf = (
   return {};
 };
 
+/** A stable signature of what a container stores, for the fixed-point compare. */
+const holdsSignature = (holds: ReadonlyMap<string, Reach> | 'any'): string => {
+  if (holds === 'any') return 'any';
+  return [...holds.keys()]
+    .sort()
+    .map((name) => `${name}=${reachSignature(holds.get(name) as Reach)}`)
+    .join(',');
+};
+
+const reachSignature = (reach: Reach): string =>
+  reach.self ? 'self' : reach.holds ? `{${holdsSignature(reach.holds)}}` : '';
+
 /**
  * Every binding a write can reach the spread object through: its own binding,
- * every alias (`const alias = props`), every container that stores it
- * (`const holder = { props }`, `const args = [props, key]`) and the members of
- * those containers (`holder.props`). Followed to a fixed point, because a
- * container of a container holds the object too.
+ * every alias (`const alias = props`, `alias = props`), every container that
+ * stores it (`const holder = { props }`, `const args = [props, key]`, however
+ * deeply nested) and the members of those containers (`holder.inner.props`).
+ * Followed to a fixed point, because a container of a container holds the
+ * object too.
  */
 const referenceModelOf = (
   ts: TsApi,
@@ -581,18 +602,55 @@ const referenceModelOf = (
   // of its own (`name:props`), which can only make the analysis stricter.
   if (own && ts.isIdentifier(own)) model.self.add(bindingKeyOf(ts, checker, own));
   const context: ReachContext = { ts, checker, model };
+  /** Records what `key` now denotes; true when the model learned something. */
+  const record = (key: BindingKey, reach: Reach): boolean => {
+    if (reach.self) {
+      if (model.self.has(key)) return false;
+      model.self.add(key);
+      return true;
+    }
+    if (!reach.holds) return false;
+    const known = model.holds.get(key);
+    if (known !== undefined && holdsSignature(known) === holdsSignature(reach.holds)) return false;
+    model.holds.set(key, reach.holds);
+    return true;
+  };
   for (let pass = 0; pass < 6; pass++) {
     let changed = false;
     const visit = (node: Node): void => {
       if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name)) {
-        const key = bindingKeyOf(ts, checker, node.name);
-        const reach = reachOf(context, node.initializer);
-        if (reach.self && !model.self.has(key)) {
-          model.self.add(key);
-          changed = true;
-        } else if (reach.holds && !model.holds.has(key)) {
-          model.holds.set(key, reach.holds);
-          changed = true;
+        if (record(bindingKeyOf(ts, checker, node.name), reachOf(context, node.initializer))) changed = true;
+      }
+      // `alias = props` hands the object to a binding the declaration list never
+      // named: an uninitialized `let alias: typeof props` was invisible, and a
+      // write through the alias reached the spread.
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const reach = reachOf(context, node.right);
+        const left = node.left;
+        if ((reach.self || reach.holds) && ts.isIdentifier(left)) {
+          if (record(bindingKeyOf(ts, checker, left), reach)) changed = true;
+        } else if (
+          (reach.self || reach.holds) &&
+          (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left))
+        ) {
+          // `holder.inner = props`: the container now stores the object under
+          // that member, so a later `holder.inner[key] = v` is a write into it.
+          const name = ts.isPropertyAccessExpression(left)
+            ? left.name.text
+            : staticElementKey(ts, checker, left.argumentExpression);
+          const key = ts.isIdentifier(left.expression) ? bindingKeyOf(ts, checker, left.expression) : undefined;
+          const container = key === undefined ? undefined : model.holds.get(key);
+          if (container !== 'any' && name !== undefined) {
+            // The container may not have been modelled yet (`{ inner: {} }`
+            // stored nothing), so its member map is created here.
+            const stored = (container ?? new Map<string, Reach>()) as Map<string, Reach>;
+            const known = stored.get(name);
+            if (known === undefined || reachSignature(known) !== reachSignature(reach)) {
+              stored.set(name, reach);
+              if (container === undefined && key !== undefined) model.holds.set(key, stored);
+              changed = true;
+            }
+          }
         }
       }
       ts.forEachChild(node, visit);
@@ -873,7 +931,9 @@ const parameterWritesOf = (
         if (slot) judgeKey(slot, ts.isPropertyAccessExpression(target) ? target.name.text : staticElementKey(ts, checker, target.argumentExpression) ?? 'unknown');
       }
     }
-    if (ts.isCallExpression(node) && !node.questionDotToken) {
+    if (ts.isCallExpression(node)) {
+      // An OPTIONAL call is a call: `inner?.(o)` hands the parameter to a body
+      // this summary has to read exactly like `inner(o)` when `inner` exists.
       // The parameter leaves this body: either the callee's own summary maps
       // back onto this function's parameters, or it is a handoff.
       const forwarded = node.arguments
@@ -956,7 +1016,7 @@ export const findSpreadMutation = (
    * The positions a call receives the object at: the argument index for a plain
    * argument, `'container'` when the callee gets a container that holds it (it
    * can reach the object through the member, so the position is unprovable), and
-   * `'spread'` when a spread argument may carry it at an index this analysis
+   * `spread` when a spread argument may carry it at an index this analysis
    * cannot name.
    */
   const receivedPositions = (
@@ -964,38 +1024,59 @@ export const findSpreadMutation = (
   ): { positions: Map<number, 'self' | 'container'>; spread: boolean } => {
     const positions = new Map<number, 'self' | 'container'>();
     let spread = false;
-    call.arguments.forEach((argument, index) => {
-      if (ts.isSpreadElement(argument)) {
-        // `decorate(...args)` hands over a tuple: with the elements in hand the
-        // positions are still known, and a nested hole in that tuple is not.
-        const elements = tupleElementsOf(ts, checker, argument.expression);
-        if (elements) {
-          let shifted = false;
-          elements.forEach((element, at) => {
-            if (ts.isSpreadElement(element)) {
-              const reach = reachOf(context, element.expression);
-              if (reach.self || reach.holds) spread = true;
-              shifted = true;
-              return;
-            }
-            const reach = reachOf(context, element);
-            if (!reach.self && !reach.holds) return;
-            if (shifted) {
-              spread = true;
-              return;
-            }
-            positions.set(at, reach.self ? 'self' : 'container');
-          });
-          return;
-        }
-        const reach = reachOf(context, argument.expression);
-        if (reach.self || reach.holds) spread = true;
+    /**
+     * The position the NEXT argument lands at. Counting the tuple from zero
+     * made `decorate(false, ...args)` hand `props` to the callee's SECOND
+     * parameter while the verdict was read at the first: the flag was judged,
+     * the object was written, and the spread stayed provable.
+     */
+    let next = 0;
+    /** True once an argument consumed positions this analysis cannot name. */
+    let open = false;
+    const offer = (at: number, reach: Reach): void => {
+      if (!reach.self && !reach.holds) return;
+      // An argument after an unnameable spread could be at any position: the
+      // callee's summary cannot be mapped onto it, so the call proves nothing.
+      if (open) {
+        spread = true;
         return;
       }
-      const reach = reachOf(context, argument);
-      if (reach.self) positions.set(index, 'self');
-      else if (reach.holds) positions.set(index, 'container');
-    });
+      positions.set(at, reach.self ? 'self' : 'container');
+    };
+    for (const argument of call.arguments) {
+      if (!ts.isSpreadElement(argument)) {
+        offer(next, reachOf(context, argument));
+        next += 1;
+        continue;
+      }
+      // `decorate(...args)` hands over a tuple: with the elements in hand the
+      // positions are still known, and a nested hole in that tuple is not.
+      const elements = tupleElementsOf(ts, checker, argument.expression);
+      if (!elements) {
+        const reach = reachOf(context, argument.expression);
+        if (reach.self || reach.holds) spread = true;
+        open = true;
+        continue;
+      }
+      let shifted = false;
+      elements.forEach((element, at) => {
+        if (ts.isSpreadElement(element)) {
+          const reach = reachOf(context, element.expression);
+          if (reach.self || reach.holds) spread = true;
+          shifted = true;
+          return;
+        }
+        const reach = reachOf(context, element);
+        if (!reach.self && !reach.holds) return;
+        if (shifted) {
+          spread = true;
+          return;
+        }
+        offer(next + at, reach);
+      });
+      if (shifted) open = true;
+      else if (!open) next += elements.length;
+    }
     return { positions, spread };
   };
   const visit = (node: Node): void => {
@@ -1018,7 +1099,10 @@ export const findSpreadMutation = (
         judge(keyOf(target), target);
       }
     }
-    if (afterDeclaration && ts.isCallExpression(node) && !node.questionDotToken) {
+    // An OPTIONAL call (`decorate?.(props, key)`) reaches the same callee, and
+    // the analysis cannot prove the callee is undefined: skipping it made every
+    // summarised write disappear behind a `?.`.
+    if (afterDeclaration && ts.isCallExpression(node)) {
       const callee = node.expression.getText(sourceFile);
       const mutators = ['Object.defineProperty', 'Object.defineProperties', 'Reflect.defineProperty', 'Reflect.set', 'Reflect.deleteProperty'];
       const mutator = mutators.includes(callee) && targetIsObject(node.arguments[0]);
