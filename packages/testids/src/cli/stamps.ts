@@ -424,59 +424,204 @@ export interface SpreadMutation {
 }
 
 /**
- * Names a spread object is reachable by in this module: its own binding plus
- * every local binding initialized from it (`const alias = props`, chains
- * included). A write through any of them mutates the object the element
- * spreads, so the object literal alone is not evidence of what renders.
+ * A BINDING identity, not a name: the symbol when a checker resolves the
+ * reference, the name only when there is no program behind the module. Matching
+ * by text made a local `const props` in another function look like the object
+ * the element spreads, so a write that never touched the spread refused it; a
+ * resolved symbol compares the binding itself. The `name:` prefix keeps an
+ * unresolved reference from ever equalling a symbol.
  */
-const spreadBindingNames = (
+type BindingKey = unknown;
+
+/**
+ * What an expression is, as far as a write can reach the spread object:
+ * `self` — it evaluates to that very object; `holds` — it is a container (an
+ * object/array literal, or a binding of one) that stores the object under the
+ * named members. `'any'` means at least one member the analysis cannot name
+ * (`{...other}`), and then every member read could be the object.
+ */
+interface Reach {
+  readonly self?: true;
+  readonly holds?: ReadonlySet<string> | 'any';
+}
+
+/** The bindings a write can reach the spread object through. */
+interface ReferenceModel {
+  readonly self: Set<BindingKey>;
+  readonly holds: Map<BindingKey, ReadonlySet<string> | 'any'>;
+}
+
+interface ReachContext {
+  readonly ts: TsApi;
+  readonly checker: TypeChecker | undefined;
+  readonly model: ReferenceModel;
+}
+
+const bindingKeyOf = (
+  ts: TsApi,
+  checker: TypeChecker | undefined,
+  ident: import('typescript').Identifier,
+): BindingKey => {
+  if (checker) {
+    // In `{ props }` the name is the SHORTHAND PROPERTY's symbol, not the
+    // variable's: the container stores the variable, so that is the identity
+    // a write has to match.
+    const parent = ident.parent;
+    const shorthand =
+      parent && ts.isShorthandPropertyAssignment(parent) && parent.name === ident
+        ? checker.getShorthandAssignmentValueSymbol(parent)
+        : undefined;
+    const symbol = shorthand ?? checker.getSymbolAtLocation(ident);
+    if (symbol) return symbol;
+  }
+  return `name:${ident.text}`;
+};
+
+/**
+ * The object a write reaches through `expression`.
+ *
+ * A container is not the object, so a write THROUGH the container itself
+ * (`holder.other = 1`) mutates nothing the element spreads; a write into the
+ * member that stores the object (`holder.props[key] = v`) does, and
+ * `holder.props` therefore resolves to `self`. A member of the object itself is
+ * a value INSIDE it, never the object, so `props.title` resolves to nothing.
+ */
+const reachOf = (
+  context: ReachContext,
+  expression: import('typescript').Expression | undefined,
+  depth = 0,
+): Reach => {
+  if (!expression || depth > 6) return {};
+  const { ts, checker, model } = context;
+  const inner = unwrapExpression(ts, expression);
+  if (ts.isIdentifier(inner)) {
+    const key = bindingKeyOf(ts, checker, inner);
+    if (model.self.has(key)) return { self: true };
+    const holds = model.holds.get(key);
+    return holds ? { holds } : {};
+  }
+  if (ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) {
+    const base = reachOf(context, inner.expression, depth + 1);
+    if (base.self || !base.holds) return {};
+    if (base.holds === 'any') return { self: true };
+    const name = ts.isPropertyAccessExpression(inner)
+      ? inner.name.text
+      : staticElementKey(ts, checker, inner.argumentExpression);
+    // An unnamed member of a container could be the object; a named one only
+    // when that member is where it was stored.
+    if (name === undefined) return { self: true };
+    return base.holds.has(name) ? { self: true } : {};
+  }
+  if (ts.isObjectLiteralExpression(inner)) {
+    const held = new Set<string>();
+    let any = false;
+    for (const property of inner.properties) {
+      if (ts.isSpreadAssignment(property)) {
+        // `{...props}` copies the object's VALUES, not the object itself: only
+        // a container spread carries a reference on.
+        const spread = reachOf(context, property.expression, depth + 1);
+        if (spread.holds === 'any') any = true;
+        else if (spread.holds) for (const name of spread.holds) held.add(name);
+        continue;
+      }
+      const name =
+        ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)
+          ? staticPropertyName(ts, checker, property.name)
+          : undefined;
+      if (name === undefined) continue;
+      const value = ts.isPropertyAssignment(property)
+        ? property.initializer
+        : ts.isShorthandPropertyAssignment(property)
+          ? property.name
+          : undefined;
+      if (value && reachOf(context, value, depth + 1).self) held.add(name);
+    }
+    return any ? { holds: 'any' } : held.size ? { holds: held } : {};
+  }
+  if (ts.isArrayLiteralExpression(inner)) {
+    const held = new Set<string>();
+    let any = false;
+    inner.elements.forEach((element, index) => {
+      if (ts.isSpreadElement(element)) {
+        // Elements after a spread move to an index this analysis cannot name.
+        const spread = reachOf(context, element.expression, depth + 1);
+        if (spread.self || spread.holds) any = true;
+        return;
+      }
+      if (reachOf(context, element, depth + 1).self) held.add(String(index));
+    });
+    return any ? { holds: 'any' } : held.size ? { holds: held } : {};
+  }
+  if (ts.isConditionalExpression(inner)) {
+    for (const branch of [inner.whenTrue, inner.whenFalse]) {
+      const reach = reachOf(context, branch, depth + 1);
+      if (reach.self) return { self: true };
+      if (reach.holds) return { holds: reach.holds };
+    }
+  }
+  return {};
+};
+
+/**
+ * Every binding a write can reach the spread object through: its own binding,
+ * every alias (`const alias = props`), every container that stores it
+ * (`const holder = { props }`, `const args = [props, key]`) and the members of
+ * those containers (`holder.props`). Followed to a fixed point, because a
+ * container of a container holds the object too.
+ */
+const referenceModelOf = (
   ts: TsApi,
   checker: TypeChecker | undefined,
   sourceFile: SourceFile,
   declaration: Node,
-): Set<string> => {
-  const names = new Set<string>();
+): ReferenceModel => {
+  const model: ReferenceModel = { self: new Set(), holds: new Map() };
   const own = (declaration as { name?: Node }).name;
-  if (!own || !ts.isIdentifier(own)) return names;
-  names.add(own.text);
-  // With a checker the chain is followed by SYMBOL, so a same-named binding in
-  // another scope is not mistaken for an alias. Without one the text is the
-  // only evidence left, and a false positive can only make the build stricter.
-  const symbols = new Set<unknown>();
-  if (checker) {
-    const symbol = checker.getSymbolAtLocation(own);
-    if (symbol) symbols.add(symbol);
-  }
-  for (let changed = true; changed; ) {
-    changed = false;
+  // The object itself, by its own binding. An unresolved name still gets a key
+  // of its own (`name:props`), which can only make the analysis stricter.
+  if (own && ts.isIdentifier(own)) model.self.add(bindingKeyOf(ts, checker, own));
+  const context: ReachContext = { ts, checker, model };
+  for (let pass = 0; pass < 6; pass++) {
+    let changed = false;
     const visit = (node: Node): void => {
-      if (!ts.isVariableDeclaration(node) || !node.initializer || !ts.isIdentifier(node.name)) {
-        ts.forEachChild(node, visit);
-        return;
-      }
-      const init = unwrapExpression(ts, node.initializer);
-      if (!ts.isIdentifier(init)) {
-        ts.forEachChild(node, visit);
-        return;
-      }
-      let aliases = names.has(init.text) && !checker;
-      if (checker && symbols.size) {
-        const symbol = checker.getSymbolAtLocation(init);
-        aliases = !!symbol && symbols.has(symbol);
-      }
-      if (aliases && !names.has(node.name.text)) {
-        names.add(node.name.text);
-        if (checker) {
-          const symbol = checker.getSymbolAtLocation(node.name);
-          if (symbol) symbols.add(symbol);
+      if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name)) {
+        const key = bindingKeyOf(ts, checker, node.name);
+        const reach = reachOf(context, node.initializer);
+        if (reach.self && !model.self.has(key)) {
+          model.self.add(key);
+          changed = true;
+        } else if (reach.holds && !model.holds.has(key)) {
+          model.holds.set(key, reach.holds);
+          changed = true;
         }
-        changed = true;
       }
       ts.forEachChild(node, visit);
     };
     visit(sourceFile);
+    if (!changed) break;
   }
-  return names;
+  return model;
+};
+
+/**
+ * The elements of a tuple spread argument (`decorate(...args)`), when the
+ * argument is an array literal or a `const` bound to one: the positions the call
+ * receives are then known, so the callee's summary still applies.
+ */
+const tupleElementsOf = (
+  ts: TsApi,
+  checker: TypeChecker | undefined,
+  expression: import('typescript').Expression,
+  depth = 0,
+): readonly import('typescript').Expression[] | undefined => {
+  if (depth > 4) return undefined;
+  const inner = unwrapExpression(ts, expression);
+  if (ts.isArrayLiteralExpression(inner)) return inner.elements;
+  if (!ts.isIdentifier(inner) || !checker) return undefined;
+  const symbol = checker.getSymbolAtLocation(inner);
+  const declaration = symbol?.declarations?.[0] ?? symbol?.valueDeclaration;
+  if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) return undefined;
+  return tupleElementsOf(ts, checker, declaration.initializer, depth + 1);
 };
 
 /** A write one summarized function performs into one of its parameters. */
@@ -486,11 +631,14 @@ type ParameterWrite = 'raw' | 'unknown';
  * The parameter writes of a function, as call-site argument indexes: `writes`
  * holds the positions written under a key the function spells (or under one it
  * cannot read), and `rest` marks a rest parameter whose writes may hit any
- * argument from `index` on.
+ * argument from `index` on. `unreadable` names positions whose binding this
+ * summary cannot follow at all — a destructured parameter writes through its
+ * elements without any parameter symbol to map back.
  */
 interface ParameterSummary {
   readonly writes: Map<number, ParameterWrite>;
   readonly rest?: { readonly index: number; readonly verdict: ParameterWrite };
+  readonly unreadable?: ReadonlySet<number>;
 }
 
 /**
@@ -565,13 +713,40 @@ const parameterWritesOf = (
   const policed = attribute.toLowerCase();
   /** Parameter symbol -> its argument index, and whether it is the rest one. */
   const parameters = new Map<unknown, { index: number; rest: boolean }>();
+  /** Positions bound by a pattern (`{ props }`), whose writes have no symbol to follow. */
+  const unreadable = new Set<number>();
   fn.parameters.forEach((parameter, index) => {
-    if (!ts.isIdentifier(parameter.name)) return;
+    if (!ts.isIdentifier(parameter.name)) {
+      unreadable.add(index);
+      return;
+    }
     const symbol = checker.getSymbolAtLocation(parameter.name);
     if (symbol) parameters.set(symbol, { index, rest: parameter.dotDotDotToken !== undefined });
   });
+  /**
+   * True when `node` is the `this` of the summarized function itself. An arrow
+   * inherits the receiver (so the walk continues past it); any other function or
+   * class on the way up has one of its own, and `this` there is not an argument.
+   */
+  const thisOfCallee = (node: Node): boolean => {
+    let current: Node | undefined = node.parent;
+    while (current) {
+      if (ts.isClassLike(current)) return false;
+      if (isFunctionLike(ts, current)) {
+        if (current === fn) return true;
+        if (!ts.isArrowFunction(current)) return false;
+      }
+      current = current.parent;
+    }
+    return false;
+  };
   const writes = new Map<number, ParameterWrite>();
-  const state: { writes: Map<number, ParameterWrite>; rest?: { index: number; verdict: ParameterWrite } } = { writes };
+  const state: {
+    writes: Map<number, ParameterWrite>;
+    rest?: { index: number; verdict: ParameterWrite };
+    unreadable?: ReadonlySet<number>;
+  } = { writes };
+  if (unreadable.size) state.unreadable = unreadable;
   const mark = (slot: { index: number; rest: boolean }, verdict: ParameterWrite): void => {
     if (slot.rest) {
       if (state.rest?.verdict !== 'raw') state.rest = { index: slot.index, verdict };
@@ -593,6 +768,10 @@ const parameterWritesOf = (
   const slotOf = (expression: import('typescript').Expression | undefined): { index: number; rest: boolean } | undefined => {
     if (!expression) return undefined;
     const inner = unwrapExpression(ts, expression);
+    // `this` is the receiver, which is argument 0 of a method call on the object.
+    if (inner.kind === ts.SyntaxKind.ThisKeyword) {
+      return thisOfCallee(inner) ? { index: 0, rest: false } : undefined;
+    }
     if (ts.isIdentifier(inner)) {
       const symbol = checker.getSymbolAtLocation(inner);
       const slot = symbol ? parameters.get(symbol) : undefined;
@@ -663,6 +842,12 @@ const parameterWritesOf = (
       const slot = symbol ? parameters.get(symbol) : undefined;
       if (slot && !boundedUse(node)) mark(slot, 'unknown');
     }
+    // `this` IS the receiver, so handing it on (`return this`, `store(this)`,
+    // `{ receiver: this }`) gives the caller's object to code this body does not
+    // own. A write through it (`this[key] = v`) is judged below by `slotOf`.
+    if (node.kind === ts.SyntaxKind.ThisKeyword && thisOfCallee(node) && !boundedUse(node)) {
+      mark({ index: 0, rest: false }, 'unknown');
+    }
     // A write through any spelling: `o[k] = v`, `delete o[k]`, a mutator call.
     if (
       ts.isBinaryExpression(node) &&
@@ -724,8 +909,10 @@ const parameterWritesOf = (
  */
 export interface SpreadMutationOptions {
   /**
-   * Judge a CALL that receives the spread object — as an argument
-   * (`decorate(props, attr)`) or as a method receiver (`props.update()`) — as a
+   * Judge a CALL that receives the spread object — at ANY argument position
+   * (`decorate(props, props, attr)`), through a tuple spread (`decorate(...args)`),
+   * through a container that holds it (`{ props }`), or as a method receiver
+   * (`props.update()`, including a write through `this` in the callee) — as a
    * write into it. Macro mode passes `true`: the object is handed to a binding
    * this module never sees, and a key composed at runtime
    * (`['data','testid'].join(…)`) is invisible to the artifact scan, so the
@@ -744,8 +931,9 @@ export const findSpreadMutation = (
   attribute: string,
   options: SpreadMutationOptions = {},
 ): SpreadMutation | undefined => {
-  const names = spreadBindingNames(ts, checker, sourceFile, declaration);
-  if (!names.size) return undefined;
+  const model = referenceModelOf(ts, checker, sourceFile, declaration);
+  if (!model.self.size) return undefined;
+  const context: ReachContext = { ts, checker, model };
   const declaredAt = declaration.getStart(sourceFile);
   const policed = attribute.toLowerCase();
   let found: SpreadMutation | undefined;
@@ -761,10 +949,54 @@ export const findSpreadMutation = (
     if (key === 'unknown') found = { kind: 'written', node };
     else if (typeof key === 'string' && key.toLowerCase() === policed) found = { kind: 'raw', node };
   };
-  const targetIsObject = (target: import('typescript').Expression | undefined): boolean => {
-    if (!target) return false;
-    const inner = unwrapExpression(ts, target);
-    return ts.isIdentifier(inner) && names.has(inner.text);
+  /** The spread object a write target's base denotes, if it is the object itself. */
+  const targetIsObject = (target: import('typescript').Expression | undefined): boolean =>
+    reachOf(context, target).self === true;
+  /**
+   * The positions a call receives the object at: the argument index for a plain
+   * argument, `'container'` when the callee gets a container that holds it (it
+   * can reach the object through the member, so the position is unprovable), and
+   * `'spread'` when a spread argument may carry it at an index this analysis
+   * cannot name.
+   */
+  const receivedPositions = (
+    call: import('typescript').CallExpression,
+  ): { positions: Map<number, 'self' | 'container'>; spread: boolean } => {
+    const positions = new Map<number, 'self' | 'container'>();
+    let spread = false;
+    call.arguments.forEach((argument, index) => {
+      if (ts.isSpreadElement(argument)) {
+        // `decorate(...args)` hands over a tuple: with the elements in hand the
+        // positions are still known, and a nested hole in that tuple is not.
+        const elements = tupleElementsOf(ts, checker, argument.expression);
+        if (elements) {
+          let shifted = false;
+          elements.forEach((element, at) => {
+            if (ts.isSpreadElement(element)) {
+              const reach = reachOf(context, element.expression);
+              if (reach.self || reach.holds) spread = true;
+              shifted = true;
+              return;
+            }
+            const reach = reachOf(context, element);
+            if (!reach.self && !reach.holds) return;
+            if (shifted) {
+              spread = true;
+              return;
+            }
+            positions.set(at, reach.self ? 'self' : 'container');
+          });
+          return;
+        }
+        const reach = reachOf(context, argument.expression);
+        if (reach.self || reach.holds) spread = true;
+        return;
+      }
+      const reach = reachOf(context, argument);
+      if (reach.self) positions.set(index, 'self');
+      else if (reach.holds) positions.set(index, 'container');
+    });
+    return { positions, spread };
   };
   const visit = (node: Node): void => {
     if (found) return;
@@ -813,23 +1045,45 @@ export const findSpreadMutation = (
         // key it spells, cannot add the attribute and keeps the spread
         // provable; one that writes a key it cannot read, or hands the object
         // on to code this analysis never sees, can.
-        const index = node.arguments.findIndex((candidate) => targetIsObject(candidate));
+        //
+        // EVERY position is judged: `decorate(props, props, attr)` writes the
+        // second one, and matching only the first argument let that through.
+        const { positions, spread } = receivedPositions(node);
         // A method call ON the object (`props.update(…)`) can mutate its own
-        // receiver the same way.
-        const receiver =
-          ts.isPropertyAccessExpression(node.expression) && targetIsObject(node.expression.expression)
-            ? node.expression.expression
+        // receiver the same way, including through `this` inside the method.
+        const receiver = ts.isPropertyAccessExpression(node.expression)
+          ? reachOf(context, node.expression.expression)
+          : {};
+        const summary =
+          positions.size || spread || receiver.self || receiver.holds
+            ? parameterWritesOf(ts, checker, node.expression, attribute)
             : undefined;
-        if (index >= 0 || receiver) {
-          const summary = parameterWritesOf(ts, checker, node.expression, attribute);
-          const verdict =
-            summary === undefined
+        const verdictAt = (index: number, how: 'self' | 'container'): ParameterWrite | undefined => {
+          // A container is not the object the callee was handed: it can reach it
+          // through the member, so the position proves nothing.
+          if (how === 'container') return 'unknown';
+          if (summary === undefined) return 'unknown';
+          if (summary.unreadable?.has(index)) return 'unknown';
+          return summary.writes.get(index) ?? summary.rest?.verdict;
+        };
+        for (const [index, how] of positions) {
+          const verdict = verdictAt(index, how);
+          if (!verdict) continue;
+          found = { kind: verdict === 'raw' ? 'raw' : 'written', node: node.arguments[index] ?? node };
+          break;
+        }
+        if (!found && spread) found = { kind: 'written', node };
+        if (!found && (receiver.self || receiver.holds)) {
+          const verdict: ParameterWrite | undefined =
+            receiver.holds !== undefined
               ? 'unknown'
-              : index >= 0
-                ? summary.writes.get(index) ?? summary.rest?.verdict
-                : summary.writes.get(0);
-          if (verdict === 'raw') found = { kind: 'raw', node: node.arguments[index] ?? receiver ?? node };
-          else if (verdict === 'unknown') found = { kind: 'written', node: node.arguments[index] ?? receiver ?? node };
+              : summary === undefined
+                ? 'unknown'
+                : summary.unreadable?.has(0)
+                  ? 'unknown'
+                  : summary.writes.get(0) ?? summary.rest?.verdict;
+          if (verdict === 'raw') found = { kind: 'raw', node: node.expression };
+          else if (verdict === 'unknown') found = { kind: 'written', node: node.expression };
         }
       }
     }

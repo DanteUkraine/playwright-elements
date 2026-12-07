@@ -586,6 +586,57 @@ export function Enclosing({ flag }: { flag: boolean }) {
     fx.write('src/Card.tsx', `export const Card = () => <article {...{ title: 'safe', ...{ role: 'note' } }}>x</article>;`);
     expect(fx.run('generate', '--macro').status).toBe(0);
   });
+
+  test('the object is judged at every position it reaches a call, and by binding', () => {
+    const KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+    const expectRefused = (body: string): void => {
+      fx.write('src/Card.tsx', `${body}\nexport const Card = () => <main {...props} {...testIdProps('card.mutated')}>Hello</main>;`);
+      const result = fx.runJson('generate', '--macro');
+      expect(result.status, `${body}\n${JSON.stringify(result.diagnostics)}`).toBe(2);
+      expect(result.diagnostics.map((d) => d.code)).toContain('UNSAFE_SPREAD');
+      expect(result.diagnostics.find((d) => d.code === 'UNSAFE_SPREAD')?.location).toMatch(/src\/Card\.tsx:\d+:\d+/);
+    };
+    // The object in a SECOND argument position.
+    expectRefused(`const key = ${KEY};
+const props: Record<string, string> = { title: 'safe' };
+function decorate(first: Record<string, string>, second: Record<string, string>, name: string) { second[name] = first.title; }
+decorate(props, props, key);`);
+    // Through a tuple spread argument.
+    expectRefused(`const key = ${KEY};
+const props: Record<string, string> = { title: 'safe' };
+function decorate(obj: Record<string, string>, name: string) { obj[name] = 'spread'; }
+const args = [props, key] as const;
+decorate(...args);`);
+    // Through a container that stores it.
+    expectRefused(`const key = ${KEY};
+const props: Record<string, string> = { title: 'safe' };
+const holder = { props };
+holder.props[key] = 'member-alias';`);
+    // Through the method's own receiver.
+    expectRefused(`const key = ${KEY};
+const props = { title: 'safe', update() { Reflect.set(this, key, 'method-receiver'); } };
+props.update();`);
+
+    // The opposite defect: a DIFFERENT object with the same name is not the
+    // spread object, so generate and check both stay green.
+    fx.write('src/Card.tsx', '');
+    fx.write(
+      'src/SameName.tsx',
+      `const props = { title: 'safe' };
+function label() {
+  const props: Record<string, string> = {};
+  props[${KEY}] = 'local-only';
+  return props.title ?? 'text';
+}
+export const Card = () => <main {...props} {...testIdProps('same.name')}>{label()}</main>;
+`,
+    );
+    const generated = fx.run('generate', '--macro');
+    expect(generated.status, generated.stderr).toBe(0);
+    expect(fx.read('src/testIds/registry.generated.ts')).toContain('name: stampId("same.name")');
+    expect(fx.run('check', '--macro').status).toBe(0);
+    fx.write('src/SameName.tsx', '');
+  });
 });
 
 test.describe('generate --macro: macro-mode arguments are honoured or refused', () => {

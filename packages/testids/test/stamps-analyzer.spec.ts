@@ -558,3 +558,100 @@ function touch(o: Record<string, string>) { o.hydrate('data-testid'); }
 touch(props);`))).toEqual(['UNSAFE_SPREAD']);
   });
 });
+
+/**
+ * Round-9 reproductions. The same object can reach a callee at ANY position, in
+ * a tuple spread, inside a container, or as a method receiver writing through
+ * `this`; each of those shipped the attribute into a production DOM. The last
+ * case is the opposite defect: a write to a DIFFERENT object that happens to
+ * share the name refused a provable spread.
+ */
+test.describe('every route the object takes into a call is judged', () => {
+  /** The attribute composed at render time: no static key at all. */
+  const RUNTIME_KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+
+  test('the same object in a second argument position is the same write', () => {
+    const second = spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "reused-argument" };
+function decorate(first: Record<string, string>, second: Record<string, string>, name: string) {
+  second[name] = first.title;
+}
+decorate(props, props, key);`);
+    expect(codes(second)).toEqual(['UNSAFE_SPREAD']);
+    expect(analyze(second).diagnostics[0].message).toMatch(/writes into an object/);
+    // Reading the object twice is still not writing it.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function peek(first: Record<string, string>, second: Record<string, string>) { return (first.title ?? "") + (second.title ?? ""); }
+peek(props, props);`))).toEqual([]);
+  });
+
+  test('a tuple spread argument keeps the positions it carries', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+function decorate(obj: Record<string, string>, name: string) { obj[name] = "spread-argument"; }
+const args = [props, key] as const;
+decorate(...args);`))).toEqual(['UNSAFE_SPREAD']);
+    // A hole before the object moves it to an index the analysis cannot name.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+function decorate(...items: unknown[]) { void items; }
+const tail: unknown[] = [];
+decorate(...tail, props, key);`))).toEqual(['UNSAFE_SPREAD']);
+    // The same tuple into a callee that only reads stays provable.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+function read(obj: Record<string, string>, extra: string) { return (obj.title ?? "") + extra; }
+const args = [props, "x"] as const;
+read(...args);`))).toEqual([]);
+  });
+
+  test('a container that stores the object is not the object', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { props };
+holder.props[key] = "member-alias";`))).toEqual(['UNSAFE_SPREAD']);
+    // Reaching the object through the container under a key it spells is safe.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const holder = { props };
+holder.props.title = "updated";`))).toEqual([]);
+    // Replacing another member of the container mutates nothing the element spreads.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const holder = { props, other: 1 };
+holder.other = 2;`))).toEqual([]);
+    // The container's member is the object, so a call through it is judged too.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const key = ${RUNTIME_KEY};
+function decorate(first: Record<string, string>, name: string) { first[name] = "x"; }
+const holder = { props };
+decorate(holder.props, key);`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a method can write its own receiver through this', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props = { title: "safe", update() { Reflect.set(this, key, "method-receiver"); } };
+props.update();`))).toEqual(['UNSAFE_SPREAD']);
+    // `this` under a statically named ordinary key cannot introduce the attribute.
+    expect(codes(spread(`const props = { title: "safe", update() { this.title = "updated"; } };
+props.update();`))).toEqual([]);
+    // Handing the receiver out of the method is a handoff, not a read.
+    expect(codes(spread(`const props = { title: "safe", leak() { return this; } };
+props.leak();`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a write is matched by binding, not by name', () => {
+    // The write happens to a DIFFERENT `props` in another function: the spread
+    // object never sees it, so the build must stay green.
+    const sameName = `const props = { title: "safe" };
+function label() {
+  const props: Record<string, string> = {};
+  props[${RUNTIME_KEY}] = "local-only";
+  return props.title ?? "text";
+}
+export const A = () => <main {...props} {...testIdProps("watchlist.root")}>{label()}</main>;`;
+    expect(codes(sameName)).toEqual([]);
+    // The SAME binding is still judged: the identity is the binding, not the text.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+props[${RUNTIME_KEY}] = "same-binding";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+});
