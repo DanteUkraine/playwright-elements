@@ -871,3 +871,143 @@ const head = [true, "x"] as const;
 read(...head, props);`))).toEqual([]);
   });
 });
+
+/**
+ * Round-11 reproductions. A container can refer to itself, and the reference
+ * model used to chase that reference until the stack ran out - a plain
+ * `holder.self = holder` failed `generate`, `check` and both builds with
+ * `RangeError` instead of a verdict. The same model then lost the object on
+ * three routes: the second branch of a conditional container, a member named at
+ * runtime, and a write through a container that was ASSIGNED its member
+ * (`holder.inner.props = props`).
+ */
+test.describe('the reference model survives a cycle and follows every branch', () => {
+  const RUNTIME_KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+
+  test('a container that stores itself is analyzed, not recursed to death', () => {
+    // The positive fixture: the cycle never touches the spread object, so the
+    // analysis has to finish and accept it.
+    const safe = spread(`const props: Record<string, string> = { title: "safe" };
+const holder: { props: Record<string, string>; self?: unknown } = { props };
+holder.self = holder;
+export const label = String(holder.props.title);`);
+    expect(codes(safe)).toEqual([]);
+    // The cycle is a route to the object too: `holder.self.props` IS `props`.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder: { props: Record<string, string>; self?: unknown; inner?: unknown } = { props };
+holder.self = holder;
+(holder.self as typeof holder).props[key] = "cyclic";`))).toEqual(['UNSAFE_SPREAD']);
+    // Two containers that store each other terminate the same way.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const left: Record<string, unknown> = { props };
+const right: Record<string, unknown> = { peer: left };
+left.peer = right;
+(right.peer as typeof left).props = props;
+((right.peer as typeof left).props as Record<string, string>)[key] = "mutual";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a write through the member of an assigned nested container is refused', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { inner: { props: {} as Record<string, string> } };
+holder.inner.props = props;
+holder.inner.props[key] = "nested-write";`))).toEqual(['UNSAFE_SPREAD']);
+    // An ordinary key written through the same path stays ordinary.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const holder = { inner: { props: {} as Record<string, string> } };
+holder.inner.props = props;
+holder.inner.props.title = "updated";`))).toEqual([]);
+  });
+
+  test('both branches of a conditional container are followed', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const left = document.documentElement.dataset.variant === "left";
+const holder = left ? { first: props } : { second: props };
+if (holder.second) holder.second[key] = "second-branch";`))).toEqual(['UNSAFE_SPREAD']);
+    // …and the first branch is still the object.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const left = document.documentElement.dataset.variant === "left";
+const holder = left ? { first: props } : { second: props };
+if (holder.first) holder.first[key] = "first-branch";`))).toEqual(['UNSAFE_SPREAD']);
+    // A conditional over a DIFFERENT object proves nothing about the spread.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const other: Record<string, string> = { title: "other" };
+const left = document.documentElement.dataset.variant === "left";
+const holder = left ? { first: other } : { second: other };
+if (holder.second) holder.second[key] = "other-object";`))).toEqual([]);
+    // `??` and `||` pick one of two values the same way.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const maybe: { props: Record<string, string> } | undefined = undefined;
+const holder = maybe ?? { props };
+holder.props[key] = "nullish-branch";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a container reassigned to another shape keeps every member it stored', () => {
+    // The declaration's member map and the assignment's are MERGED: the second
+    // member is what a write reaches, and dropping it lost the object.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const other: Record<string, string> = { title: "other" };
+let holder: { first: Record<string, string>; second?: Record<string, string> } = { first: props };
+holder = { first: other, second: props };
+holder.second![key] = "reassigned-container";`))).toEqual(['UNSAFE_SPREAD']);
+    // A member stored under the same name in both shapes is the UNION of the
+    // two reaches, so the nested one is still followed.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+let holder: { item: Record<string, unknown> } = { item: props };
+holder = { item: { deep: props } };
+(holder.item.deep as Record<string, string>)[key] = "unioned-container";`))).toEqual(['UNSAFE_SPREAD']);
+    // An ordinary key stays ordinary through either shape.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const other: Record<string, string> = { title: "other" };
+let holder: { first: Record<string, string>; second?: Record<string, string> } = { first: props };
+holder = { first: other, second: props };
+holder.first.title = "updated";`))).toEqual([]);
+  });
+
+  test('a container that widens to an unnamed member stays a container', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const slot = document.documentElement.dataset.slot ?? "wrapped";
+let holder: Record<string, Record<string, string>> = { named: props };
+holder = { [slot]: props };
+holder[slot][key] = "widened-container";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a container handed in by a factory is followed once it stores the object', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+declare function makeHolder(): { inner?: Record<string, Record<string, string>> };
+const props: Record<string, string> = { title: "safe" };
+const holder = makeHolder();
+holder.inner = props;
+holder.inner![key] = "factory-container";`))).toEqual(['UNSAFE_SPREAD']);
+    // …and an ordinary key written through the same member stays ordinary.
+    expect(codes(spread(`declare function makeHolder(): { inner?: Record<string, Record<string, string>> };
+const props: Record<string, string> = { title: "safe" };
+const holder = makeHolder();
+holder.inner = props;
+holder.inner!.title = "updated";`))).toEqual([]);
+  });
+
+  test('a member named at runtime is a container of unknowable shape', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const slot = document.documentElement.dataset.slot ?? "wrapped";
+const holder: Record<string, Record<string, string>> = { [slot]: props };
+holder[slot][key] = "computed-container";`))).toEqual(['UNSAFE_SPREAD']);
+    // The same object stored under a static name keeps the ordinary write.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const slot = document.documentElement.dataset.slot ?? "wrapped";
+const holder: Record<string, Record<string, string>> = { [slot]: props };
+holder.wrapped.title = "updated";`))).toEqual([]);
+  });
+});

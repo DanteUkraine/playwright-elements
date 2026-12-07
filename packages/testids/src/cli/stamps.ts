@@ -446,13 +446,16 @@ type BindingKey = unknown;
  */
 interface Reach {
   readonly self?: true;
-  readonly holds?: ReadonlyMap<string, Reach> | 'any';
+  readonly holds?: Holds;
 }
+
+/** What a container stores: its members, or `'any'` when one cannot be named. */
+type Holds = ReadonlyMap<string, Reach> | 'any';
 
 /** The bindings a write can reach the spread object through. */
 interface ReferenceModel {
   readonly self: Set<BindingKey>;
-  readonly holds: Map<BindingKey, ReadonlyMap<string, Reach> | 'any'>;
+  readonly holds: Map<BindingKey, Map<string, Reach> | 'any'>;
 }
 
 interface ReachContext {
@@ -500,13 +503,20 @@ const reachOf = (
   const inner = unwrapExpression(ts, expression);
   if (ts.isIdentifier(inner)) {
     const key = bindingKeyOf(ts, checker, inner);
-    if (model.self.has(key)) return { self: true };
+    const self = model.self.has(key);
     const holds = model.holds.get(key);
-    return holds ? { holds } : {};
+    // A binding can be both (`const alias = flag ? props : { props }`): the
+    // reads below then still have a container to look the member up in.
+    if (holds === undefined) return self ? { self: true } : {};
+    return self ? { self: true, holds } : { holds };
   }
   if (ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) {
     const base = reachOf(context, inner.expression, depth + 1);
-    if (base.self || !base.holds) return {};
+    // `base.self` alone means the expression IS the object, and a member of the
+    // object is a value inside it, never the object. A reach that is both (a
+    // conditional whose branches disagree) still stores members, so the member
+    // is read through `holds`.
+    if (!base.holds) return {};
     if (base.holds === 'any') return { self: true };
     const name = ts.isPropertyAccessExpression(inner)
       ? inner.name.text
@@ -533,7 +543,13 @@ const reachOf = (
         ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)
           ? staticPropertyName(ts, checker, property.name)
           : undefined;
-      if (name === undefined) continue;
+      if (name === undefined) {
+        // A member whose NAME is computed at runtime (`{ [slot]: props }`) can
+        // store the object under any key: `holder[slot]` may then be the object,
+        // and so may a member the analysis never spells.
+        if (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) any = true;
+        continue;
+      }
       const value = ts.isPropertyAssignment(property)
         ? property.initializer
         : ts.isShorthandPropertyAssignment(property)
@@ -543,7 +559,10 @@ const reachOf = (
       const reach = reachOf(context, value, depth + 1);
       if (reach.self || reach.holds) held.set(name, reach);
     }
-    return any ? { holds: 'any' } : held.size ? { holds: held } : {};
+    // An object literal is a container even when it stores nothing the analysis
+    // can follow: `{ inner: { props: {} } }` has to keep its shape, otherwise a
+    // later `holder.inner.props = props` has no member to be recorded in.
+    return any ? { holds: 'any' } : { holds: held };
   }
   if (ts.isArrayLiteralExpression(inner)) {
     const held = new Map<string, Reach>();
@@ -558,29 +577,153 @@ const reachOf = (
       const reach = reachOf(context, element, depth + 1);
       if (reach.self || reach.holds) held.set(String(index), reach);
     });
-    return any ? { holds: 'any' } : held.size ? { holds: held } : {};
+    return any ? { holds: 'any' } : { holds: held };
   }
+  // A conditional (or `??`/`||`/`&&`) evaluates to ONE of its branches: every
+  // branch can be the value the element spreads, so the reach is their union.
+  // Returning the first branch that had one lost the other - `left ? { first:
+  // props } : { second: props }` kept `first` and a write through `second`
+  // reached the object unseen.
   if (ts.isConditionalExpression(inner)) {
-    for (const branch of [inner.whenTrue, inner.whenFalse]) {
-      const reach = reachOf(context, branch, depth + 1);
-      if (reach.self) return { self: true };
-      if (reach.holds) return { holds: reach.holds };
-    }
+    return unionOf(
+      reachOf(context, inner.whenTrue, depth + 1),
+      reachOf(context, inner.whenFalse, depth + 1),
+    );
+  }
+  if (
+    ts.isBinaryExpression(inner) &&
+    (inner.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+      inner.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+      inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
+  ) {
+    return unionOf(
+      reachOf(context, inner.left, depth + 1),
+      reachOf(context, inner.right, depth + 1),
+    );
   }
   return {};
 };
 
-/** A stable signature of what a container stores, for the fixed-point compare. */
-const holdsSignature = (holds: ReadonlyMap<string, Reach> | 'any'): string => {
-  if (holds === 'any') return 'any';
-  return [...holds.keys()]
-    .sort()
-    .map((name) => `${name}=${reachSignature(holds.get(name) as Reach)}`)
-    .join(',');
+/**
+ * The union of what two alternatives can be. Both keep their members, so a read
+ * through either branch resolves.
+ */
+function unionReach(left: Reach, right: Reach, seen: Map<unknown, Set<unknown>>, depth: number): Reach {
+  if (!left.self && !left.holds) return right;
+  if (!right.self && !right.holds) return left;
+  const self = left.self === true || right.self === true;
+  const holds = unionHolds(left.holds, right.holds, seen, depth);
+  const selfPart = self ? { self: true as const } : {};
+  return holds === undefined ? selfPart : { ...selfPart, holds };
+}
+
+/** `unionReach` from a call site that starts the comparison. */
+const unionOf = (left: Reach, right: Reach): Reach => unionReach(left, right, new Map(), 0);
+
+/**
+ * The members either container stores. A name only one of them stores keeps
+ * that reach: the other branch's absent member is `undefined`, which can never
+ * be the object.
+ */
+function unionHolds(
+  left: Holds | undefined,
+  right: Holds | undefined,
+  seen: Map<unknown, Set<unknown>>,
+  depth: number,
+): Holds | undefined {
+  if (left === undefined) return right;
+  if (right === undefined) return left;
+  if (left === 'any' || right === 'any') return 'any';
+  if (left === right) return left;
+  // Two containers that store each other have no finite union: the top of the
+  // lattice is the honest answer, and a member read then resolves to the object.
+  if (depth > 6) return 'any';
+  const known = seen.get(left);
+  if (known?.has(right)) return 'any';
+  if (known) known.add(right);
+  else seen.set(left, new Set([right]));
+  const merged = new Map(left);
+  for (const [name, reach] of right) {
+    const already = merged.get(name);
+    merged.set(name, already === undefined ? reach : unionReach(already, reach, seen, depth + 1));
+  }
+  return merged;
+}
+
+/**
+ * Structural equality of two reaches, for the fixed-point compare. The model can
+ * hold a cycle (`holder.self = holder` stores the container in its own member
+ * map), so a plain recursion over the shape never terminates; a pair already
+ * under comparison is assumed equal, which for a cycle is exactly what "the
+ * model already says this" means. A structure deeper than the cap is reported
+ * as UNEQUAL, so an unreadable shape can only make the model grow, never hide a
+ * member.
+ */
+const sameReach = (left: Reach, right: Reach, seen: Map<unknown, Set<unknown>> = new Map(), depth = 0): boolean => {
+  if (left === right) return true;
+  if ((left.self === true) !== (right.self === true)) return false;
+  if (left.holds === undefined || right.holds === undefined) return left.holds === right.holds;
+  return sameHolds(left.holds, right.holds, seen, depth);
 };
 
-const reachSignature = (reach: Reach): string =>
-  reach.self ? 'self' : reach.holds ? `{${holdsSignature(reach.holds)}}` : '';
+const sameHolds = (
+  left: Holds,
+  right: Holds,
+  seen: Map<unknown, Set<unknown>> = new Map(),
+  depth = 0,
+): boolean => {
+  if (left === right) return true;
+  if (left === 'any' || right === 'any') return false;
+  if (depth > 6 || left.size !== right.size) return false;
+  const known = seen.get(left);
+  if (known?.has(right)) return true;
+  if (known) known.add(right);
+  else seen.set(left, new Set([right]));
+  for (const [name, reach] of left) {
+    const other = right.get(name);
+    if (other === undefined || !sameReach(reach, other, seen, depth + 1)) return false;
+  }
+  return true;
+};
+
+/**
+ * True when a container can still hand the object to code that receives it:
+ * under a member the analysis names, or under any member when it cannot name
+ * them all. An empty literal stores nothing, so it reaches nothing.
+ */
+const carriesObject = (reach: Reach, seen: Set<unknown> = new Set()): boolean => {
+  if (reach.self === true) return true;
+  if (!reach.holds) return false;
+  if (reach.holds === 'any') return true;
+  if (seen.has(reach.holds)) return false;
+  seen.add(reach.holds);
+  for (const member of reach.holds.values()) if (carriesObject(member, seen)) return true;
+  return false;
+};
+
+/**
+ * Copies every member of `source` the map does not already store into `target`;
+ * true when it learned something. Merging, not replacing, is what keeps a
+ * member recorded through a nested assignment (`holder.inner.props = props`)
+ * when a later pass re-reads the declaration that owns the literal.
+ */
+const mergeInto = (target: Map<string, Reach>, source: Holds): boolean => {
+  if (source === 'any') return false;
+  let changed = false;
+  for (const [name, reach] of source) {
+    const known = target.get(name);
+    if (known === undefined) {
+      target.set(name, reach);
+      changed = true;
+      continue;
+    }
+    const merged = unionOf(known, reach);
+    if (sameReach(known, merged)) continue;
+    target.set(name, merged);
+    changed = true;
+  }
+  return changed;
+};
 
 /**
  * Every binding a write can reach the spread object through: its own binding,
@@ -588,7 +731,9 @@ const reachSignature = (reach: Reach): string =>
  * stores it (`const holder = { props }`, `const args = [props, key]`, however
  * deeply nested) and the members of those containers (`holder.inner.props`).
  * Followed to a fixed point, because a container of a container holds the
- * object too.
+ * object too. A container may store itself (`holder.self = holder`): the model
+ * records that reference and every comparison over the shape is cycle-safe, so
+ * the walk terminates.
  */
 const referenceModelOf = (
   ts: TsApi,
@@ -604,16 +749,23 @@ const referenceModelOf = (
   const context: ReachContext = { ts, checker, model };
   /** Records what `key` now denotes; true when the model learned something. */
   const record = (key: BindingKey, reach: Reach): boolean => {
-    if (reach.self) {
-      if (model.self.has(key)) return false;
+    let changed = false;
+    if (reach.self === true && !model.self.has(key)) {
       model.self.add(key);
+      changed = true;
+    }
+    if (reach.holds === undefined) return changed;
+    const known = model.holds.get(key);
+    if (known === undefined) {
+      model.holds.set(key, reach.holds === 'any' ? 'any' : new Map(reach.holds));
       return true;
     }
-    if (!reach.holds) return false;
-    const known = model.holds.get(key);
-    if (known !== undefined && holdsSignature(known) === holdsSignature(reach.holds)) return false;
-    model.holds.set(key, reach.holds);
-    return true;
+    if (known === 'any') return changed;
+    if (reach.holds === 'any') {
+      model.holds.set(key, 'any');
+      return true;
+    }
+    return mergeInto(known, reach.holds) || changed;
   };
   for (let pass = 0; pass < 6; pass++) {
     let changed = false;
@@ -635,20 +787,36 @@ const referenceModelOf = (
         ) {
           // `holder.inner = props`: the container now stores the object under
           // that member, so a later `holder.inner[key] = v` is a write into it.
+          // The base is any expression that resolves to a container - a plain
+          // `holder` was the only shape followed, and `holder.inner.props = props`
+          // (a container two levels down) went unrecorded.
           const name = ts.isPropertyAccessExpression(left)
             ? left.name.text
             : staticElementKey(ts, checker, left.argumentExpression);
-          const key = ts.isIdentifier(left.expression) ? bindingKeyOf(ts, checker, left.expression) : undefined;
-          const container = key === undefined ? undefined : model.holds.get(key);
-          if (container !== 'any' && name !== undefined) {
-            // The container may not have been modelled yet (`{ inner: {} }`
-            // stored nothing), so its member map is created here.
-            const stored = (container ?? new Map<string, Reach>()) as Map<string, Reach>;
-            const known = stored.get(name);
-            if (known === undefined || reachSignature(known) !== reachSignature(reach)) {
-              stored.set(name, reach);
-              if (container === undefined && key !== undefined) model.holds.set(key, stored);
-              changed = true;
+          // An unnamed member (`holder[slot] = props`) can store the object
+          // under any key, which no single member records.
+          if (name !== undefined) {
+            const base = reachOf(context, left.expression);
+            // `'any'` already means "any key may be the object": the write is
+            // what the call-site analysis refuses, not this record.
+            if (base.holds !== 'any') {
+              if (base.holds !== undefined) {
+                const known = base.holds.get(name);
+                const merged = known === undefined ? reach : unionOf(known, reach);
+                if (known === undefined || !sameReach(known, merged)) {
+                  (base.holds as Map<string, Reach>).set(name, merged);
+                  changed = true;
+                }
+              } else {
+                // A base the model does not know as a container (`holder` before
+                // its literal is read) gets a container of its own, keyed by the
+                // same binding, so the member is not lost.
+                const root = ts.isIdentifier(left.expression) ? bindingKeyOf(ts, checker, left.expression) : undefined;
+                if (root !== undefined) {
+                  model.holds.set(root, new Map<string, Reach>([[name, reach]]));
+                  changed = true;
+                }
+              }
             }
           }
         }
@@ -1034,7 +1202,9 @@ export const findSpreadMutation = (
     /** True once an argument consumed positions this analysis cannot name. */
     let open = false;
     const offer = (at: number, reach: Reach): void => {
-      if (!reach.self && !reach.holds) return;
+      // A container that stores nothing the analysis can follow (`{}`, an
+      // options object) cannot hand the object on, so it is not a position.
+      if (!carriesObject(reach)) return;
       // An argument after an unnameable spread could be at any position: the
       // callee's summary cannot be mapped onto it, so the call proves nothing.
       if (open) {
@@ -1053,21 +1223,19 @@ export const findSpreadMutation = (
       // positions are still known, and a nested hole in that tuple is not.
       const elements = tupleElementsOf(ts, checker, argument.expression);
       if (!elements) {
-        const reach = reachOf(context, argument.expression);
-        if (reach.self || reach.holds) spread = true;
+        if (carriesObject(reachOf(context, argument.expression))) spread = true;
         open = true;
         continue;
       }
       let shifted = false;
       elements.forEach((element, at) => {
         if (ts.isSpreadElement(element)) {
-          const reach = reachOf(context, element.expression);
-          if (reach.self || reach.holds) spread = true;
+          if (carriesObject(reachOf(context, element.expression))) spread = true;
           shifted = true;
           return;
         }
         const reach = reachOf(context, element);
-        if (!reach.self && !reach.holds) return;
+        if (!carriesObject(reach)) return;
         if (shifted) {
           spread = true;
           return;
@@ -1139,7 +1307,7 @@ export const findSpreadMutation = (
           ? reachOf(context, node.expression.expression)
           : {};
         const summary =
-          positions.size || spread || receiver.self || receiver.holds
+          positions.size || spread || carriesObject(receiver)
             ? parameterWritesOf(ts, checker, node.expression, attribute)
             : undefined;
         const verdictAt = (index: number, how: 'self' | 'container'): ParameterWrite | undefined => {
@@ -1157,9 +1325,15 @@ export const findSpreadMutation = (
           break;
         }
         if (!found && spread) found = { kind: 'written', node };
-        if (!found && (receiver.self || receiver.holds)) {
+        // A receiver that stores nothing (`[1, 2].join(…)`, a fresh `{}`) cannot
+        // hand the object on, so its method writes nothing of ours.
+        if (!found && carriesObject(receiver)) {
+          // Only the OBJECT itself keeps its own summary; a container receiver
+          // (`holder.update()`) proves nothing about the member it stores. A
+          // reach that is both is the object, and its member map is the object's
+          // own: the summary decides.
           const verdict: ParameterWrite | undefined =
-            receiver.holds !== undefined
+            receiver.self !== true
               ? 'unknown'
               : summary === undefined
                 ? 'unknown'
