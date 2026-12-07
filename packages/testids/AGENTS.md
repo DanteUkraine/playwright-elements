@@ -171,7 +171,18 @@ and the plugin, so generator and transformer always agree):
   followed at any depth (`const holder = { inner: { props } };
   holder.inner.props[key] = …` mutates props, `holder.other = …` does not), an
   alias bound by ASSIGNMENT is the same object (`let alias: typeof props;
-  alias = props; alias[key] = …`, and `holder.inner = { props }` stores it), and
+  alias = props; alias[key] = …`, and `holder.inner = { props }` stores it — as
+  does a member ASSIGNED a container two levels down, `holder.inner.props =
+  props`, which is what `holder.inner.props[key] = …` then writes through), a
+  CONDITIONAL container is the union of its branches (`left ? { first: props } :
+  { second: props }` reports the object under BOTH names; keeping the first
+  branch lost the second, and `??`, `||` and `&&` pick one of two values the
+  same way), a member whose NAME is computed at runtime (`{ [slot]: props }`)
+  makes the container one of unknowable shape, so `holder[slot][key] = …` is
+  refused — and a container may store ITSELF (`holder.self = holder`): the
+  reference is recorded and every comparison over the shape is cycle-safe, so
+  the analysis always TERMINATES (a cycle that never writes props stays
+  provable, a write reached through it is refused), and
   a method call on the object is judged through `this` inside the callee
   (`update() { Reflect.set(this, key, …) }`, `this[key] = …`, `return this`),
   where `this` is the receiver — argument 0. An OPTIONAL call is a call
@@ -653,7 +664,17 @@ export default defineConfig({
   fails as `UNANALYZED_MODULE` because the raw copy ships verbatim. The Vite root
   is not the boundary: a `?raw` import of a module OUTSIDE it (`root: 'app'`
   reading `../shared/Stamped.tsx?raw`) ships the same text and fails the same
-  way, named relative to the root (`../shared/Stamped.tsx`). Markers are
+  way, named relative to the root (`../shared/Stamped.tsx`). Neither is an
+  installed package: `import shared from '@demo/shared-widget/Fixture.tsx?raw'`
+  copies that dependency's source — stamp call and path included — into the
+  bundle, so the audit reads the resolved file and reports the IMPORT that
+  pulled it in (`src/App.tsx:1`, with `node_modules/@demo/shared-widget/
+  Fixture.tsx?raw`). The same rule covers `public/`, which Vite copies into the
+  output directory after the bundle hooks: a SOURCE file there (`.ts`, `.tsx`,
+  `.js`, …) carrying test-ID markers fails as `UNANALYZED_MODULE` at
+  `public/<file>`, while HTML/SVG there is judged for the attribute name
+  (`RETAINED_ATTRIBUTE`). A marker-free `?raw` copy or public file keeps its
+  Vite semantics. Markers are
   STRUCTURAL, not name-based: a package-helper NAME used beyond its binding -
   directly imported, aliased (`defineTestId as declare`), a namespace member
   call, or reached through SUPPORTED re-export chains (`export { defineTestId as
@@ -807,7 +828,7 @@ export default defineConfig({
 | `UNSAFE_SPREAD` | an opaque spread directly on a DOM element (not a literal, not a rest binding) can carry the attribute under a runtime-computed key | enumerate the props (`{...{ id: props.id }}`), project them (`const { id, ...rest } = props; {...rest}`), or forward through a component |
 | `RETAINED_ATTRIBUTE` | the policed attribute name reaches an emitted chunk, the HTML entry, a `public/` file, an inline script writing HTML, or a static `__html` string in React `dangerouslySetInnerHTML` | replace the raw attribute / statically readable spread key; an opaque spread that really carries it at runtime must be projected or forwarded via `omitTestIdAttribute`; render `dangerouslySetInnerHTML` content as JSX instead |
 | `RETAINED_TEST_ID` | a test ID the analysis planned to remove still appears (quoted) in an emitted chunk | find the module that kept it, or set `verify: 'off'` if the literal is your own data |
-| `UNANALYZED_MODULE` | the bundle carries an application module the analysis could not read — a query import (`?raw`/`?url`/…) of a module with test-metadata markers, or an import injected by another build step | import the module normally, or drop the query; a `?raw` of a marker-free module is fine |
+| `UNANALYZED_MODULE` | the bundle carries a module the analysis could not read — a query import (`?raw`/`?url`/…) of a module with test-metadata markers (an app file, a sibling directory, an INSTALLED dependency), a source file with those markers sitting in `public/` (Vite copies it verbatim), or an import injected by another build step | import the module normally, or drop the query; a `?raw` of a marker-free module is fine, and a public file must not declare a stamp |
 | `DECLARATION_PATH` / `DECLARATION_GRAMMAR` / `DECLARATION_TYPE` / `UNKNOWN_OPTION` / `DUPLICATE_OPTION` | declaration grammar violation | use literal options only |
 | `MACRO_ALIAS` / `MACRO_SHADOWED` / `MACRO_CALL_POSITION` | the reserved `testIdProps` name aliased, bound or called outside a JSX spread | call it directly: `{...testIdProps("path"[, key])}` on a DOM element |
 | `MACRO_NON_DOM` / `MACRO_MULTIPLE` / `MACRO_NOT_LAST` | stamp on a component, several stamps, or a spread after the stamp | one stamp per DOM element, last spread |

@@ -90,6 +90,38 @@ purpose. The migration block at the end says what to adjust.
   `<b {...testIdProps('review.sharedSecret')}>` with exit 0. Vite bundles what
   it reads; the root is not the boundary of the artifact, and the diagnostic
   names the shared file and the import that pulled it in.
+- **A cyclic container no longer crashes the analysis.** A container that stores
+  itself (`const holder = { props }; holder.self = holder`) made the reference
+  model chase its own member map until the stack ran out: `generate --macro`,
+  `check --macro` and BOTH builds died with `RangeError: Maximum call stack size
+  exceeded` on a project that built on the previous candidate. Every comparison
+  over the shape is cycle-safe now (a pair already under comparison is assumed
+  equal, which is what "the model already says this" means for a cycle), so the
+  analysis terminates: a cycle that never writes the object stays provable, and
+  a write reached through it (`(holder.self as typeof holder).props[key] = …`)
+  is refused with coordinates.
+- **The reference model follows every branch and every member.** Three routes
+  still shipped `data-testid` from a build that exited 0: the SECOND branch of a
+  conditional container (`left ? { first: props } : { second: props }` kept
+  `first`, so a write through `second` missed the object; `??`, `||` and `&&`
+  pick one of two values the same way), a member named at runtime
+  (`const holder = { [slot]: props }` dropped out of the model, so
+  `holder[slot][key] = …` wrote unseen) and a member ASSIGNED a container
+  (`holder.inner.props = props` was recorded only when the base was a bare
+  name). Branches are unioned, an unnamed member makes the container one of
+  unknowable shape, and an assigned member is recorded at any depth — while
+  reads, statically named ordinary writes and a same-name object of another
+  binding stay provable.
+- **The raw audit covers installed dependencies and `public/`.** A `?raw` import
+  of a file inside an installed package
+  (`import shared from '@demo/shared-widget/Fixture.tsx?raw'`) skipped every
+  path under `node_modules`, and a source file in `public/` was not scanned at
+  all — both shipped a stamp call and its path in a bundle that exited 0. The
+  audit reads the file the query really resolved to (through the package's own
+  `exports`) and reports the import that pulled it in, and `public/` source
+  files are judged by their test-ID markers while HTML/SVG there keep the
+  attribute scan. Marker-free `?raw` copies and public files keep Vite's
+  semantics.
 - **The production audit follows the resolution and the finished graph.** The
   specifier-text audit missed two routes into the codec: a `resolve.alias` entry
   with a RegExp `find` (there is no alias text to search for) and a virtual

@@ -822,10 +822,14 @@ All diagnostics carry `file:line:col`:
   or a static `__html` string in React `dangerouslySetInnerHTML`;
 - `RETAINED_TEST_ID` - a test ID value the analysis planned to remove still
   appears (as a quoted literal) in an emitted chunk;
-- `UNANALYZED_MODULE` - the bundle carries an application module the analysis
-  could not read. A verbatim query import (`?raw`, `?url`, `?inline`, `?worker`)
-  of a module carrying test-metadata markers fails - the raw copy would ship
-  unstripped, even when the same file is also imported normally. Markers are
+- `UNANALYZED_MODULE` - the bundle carries a module the analysis could not
+  read. A verbatim query import (`?raw`, `?url`, `?inline`, `?worker`) of a
+  module carrying test-metadata markers fails - the raw copy would ship
+  unstripped, even when the same file is also imported normally - and so does a
+  source file with those markers sitting in `public/`, which Vite copies
+  into the output directory untouched. Both an installed dependency's file and a
+  sibling directory outside the Vite root are in scope: the query ships the text
+  wherever the file lives. Markers are
   STRUCTURAL, not name-based: a package-helper NAME used beyond its binding
   (an alias `defineTestId as declare` counts, and so do SUPPORTED re-export
   chains through local barrels and the root package subpaths
@@ -837,6 +841,15 @@ All diagnostics carry `file:line:col`:
   (`?v=1`) is an ordinary import. The Vite root is not the boundary: a `?raw`
   import of a module OUTSIDE it (`root: 'app'` reading
   `../shared/Stamped.tsx?raw`) ships the same text and is refused the same way.
+  Neither is an installed package: importing `@demo/shared-widget/Fixture.tsx?raw`
+  copies that dependency's source (stamp call and path included) into the
+  bundle, so the resolved file is read and the report names the import that
+  pulled it in. `public/` is the third copy path: Vite copies the directory into
+  the output verbatim after the bundle hooks, so a SOURCE file there with
+  test-ID markers (`.ts`, `.tsx`, `.js`, …) is refused as `UNANALYZED_MODULE` at
+  `public/<file>`, while HTML/SVG there is judged for the attribute name
+  (`RETAINED_ATTRIBUTE`). Marker-free `?raw` copies and public files keep their
+  Vite semantics - a label that merely spells `testIdProps(example)` is data.
 
 ### Registries, module evaluation, artifacts
 

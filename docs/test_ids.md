@@ -589,7 +589,14 @@ const locationId = defineTestId('weather.locationName');
   `index.html:line:col`, as does one in an HTML or SVG file under `public/`
   (symlinks included), which Vite copies to the output verbatim after
   `generateBundle` and which is therefore scanned as a source
-  (`public/…:line:col`); the final HTML asset is also scanned in memory in
+  (`public/…:line:col`). A SOURCE file under `public/` (`.ts`, `.tsx`, `.js`, …)
+  is copied just as verbatim, so one that carries test-ID markers is refused as
+  `UNANALYZED_MODULE` at `public/<file>` - the same rule that already refuses a
+  `?raw` copy of a stamped module, wherever that module lives: outside the Vite
+  root, or inside an installed dependency
+  (`import shared from '@demo/shared-widget/Fixture.tsx?raw'` reports the import
+  and the resolved file). A marker-free `?raw` copy or public file keeps Vite's
+  semantics; the final HTML asset is also scanned in memory in
   `generateBundle` (`order: 'post'`, after every `transformIndexHtml` hook ran),
   so a post-order hook cannot smuggle one in even with `build.write: false`. A
   plugin whose own `generateBundle` runs after the strict plugin's scan
