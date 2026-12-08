@@ -94,6 +94,13 @@ const ENV_DTS = '/// <reference types="@playwright-elements/testids/macro" />\n'
 
 const KEY_LINE = `const key = ${RUNTIME_KEY};`;
 const PROPS_LINE = `const props: Record<string, string> = { title: 'safe' };`;
+/**
+ * The migration for a route this release does not prove: the object still
+ * reaches the call or the container, and the element spreads the verified
+ * helper instead of the raw object.
+ */
+const HELPER_IMPORT = `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';`;
+const HELPER_SPREAD = `{...omitTestIdAttribute(props)}`;
 
 /**
  * A macro app whose `setup` runs at module scope, followed by the element that
@@ -422,14 +429,15 @@ const CONTROLS: [string, string, string, string, string][] = [
   [
     'alias',
     macroApp([
+      HELPER_IMPORT,
       KEY_LINE,
       PROPS_LINE,
       `const holder = { attrs: {} as Record<string, string> };`,
       `const alias = holder;`,
       `alias.attrs = props;`,
       `holder.attrs.title = 'safe-update';`,
-    ], `<main {...props} {...testIdProps('watchlist.root')}>{props.title}</main>`),
-    'the alias stores the object and the write spells its own key',
+    ], `<main ${HELPER_SPREAD} {...testIdProps('watchlist.root')}>{props.title}</main>`),
+    'the alias stores the object, the write spells its own key, and the element spreads the helper',
     'safe-update',
     'safe-update',
   ],
@@ -463,6 +471,7 @@ const CONTROLS: [string, string, string, string, string][] = [
   [
     'tuple',
     macroApp([
+      HELPER_IMPORT,
       KEY_LINE,
       PROPS_LINE,
       `function decorate(name: string, obj?: Record<string, string>) {`,
@@ -472,8 +481,8 @@ const CONTROLS: [string, string, string, string, string][] = [
       `const args: [string, Record<string, string>?] = [key];`,
       `args[1] = props;`,
       `decorate(...args);`,
-    ], `<main {...props} {...testIdProps('watchlist.root')}>{props.title}</main>`),
-    'the tuple is extended and the callee writes only title',
+    ], `<main ${HELPER_SPREAD} {...testIdProps('watchlist.root')}>{props.title}</main>`),
+    'the tuple is extended, the callee writes only title, and the element spreads the helper',
     'safe-update',
     'safe-update',
   ],
@@ -514,8 +523,11 @@ for (const [label, source, why, expectedTitle, expectedText] of CONTROLS) {
  */
 test('round 13 P2-object: a rest without props writes its own dictionary', async () => {
   test.setTimeout(600_000);
+  // `holder` stores the object, so the element spreads the explicit helper: the
+  // rest route and the dictionary write stay exactly as they were.
   write(
     macroApp([
+      HELPER_IMPORT,
       `const key = document.documentElement.dataset.token ?? 'greeting';`,
       `const props = { title: 'safe' };`,
       `const dictionary: Record<string, string> = { greeting: 'Before' };`,
@@ -524,7 +536,7 @@ test('round 13 P2-object: a rest without props writes its own dictionary', async
       `void extracted;`,
       `function update(dst: typeof rest) { dst.dictionary[key] = 'After'; }`,
       `update(rest);`,
-    ], `<main {...props} {...testIdProps('watchlist.root')}>{rest.dictionary.greeting}</main>`),
+    ], `<main ${HELPER_SPREAD} {...testIdProps('watchlist.root')}>{rest.dictionary.greeting}</main>`),
   );
   const typed = tsc();
   expect(typed.status, `P2-object must be valid TypeScript:\n${typed.stdout}${typed.stderr}`).toBe(0);
@@ -550,15 +562,17 @@ test('round 13 P2-object: a rest without props writes its own dictionary', async
 
 test('round 13 P2-array: an array rest writes the element after the prefix', async () => {
   test.setTimeout(600_000);
+  // The tuple stores the object, so the element spreads the explicit helper.
   write(
     macroApp([
+      HELPER_IMPORT,
       `const key = document.documentElement.dataset.token ?? 'greeting';`,
       `const props = { title: 'safe' };`,
       `const dictionary: Record<string, string> = { greeting: 'Before' };`,
       `const [first, ...tail] = [props, dictionary] as const;`,
       `void first;`,
       `tail[0][key] = 'After';`,
-    ], `<main {...props} {...testIdProps('watchlist.root')}>{tail[0].greeting}</main>`),
+    ], `<main ${HELPER_SPREAD} {...testIdProps('watchlist.root')}>{tail[0].greeting}</main>`),
   );
   const typed = tsc();
   expect(typed.status, `P2-array must be valid TypeScript:\n${typed.stdout}${typed.stderr}`).toBe(0);

@@ -35,13 +35,14 @@ const RUNTIME_KEY = `['data', 'testid'].join(document.documentElement.dataset.se
 /** Positive control: a statically named write cannot add the attribute. */
 const APP_SOURCE = [
   `import Names from './Names';`,
+  `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';`,
   ``,
   `const props: Record<string, string> = { title: 'initial' };`,
   `props.title = 'updated';`,
   ``,
   `export default function App() {`,
   `  return (`,
-  `    <main {...props} {...testIdProps('round10.root')}>`,
+  `    <main {...omitTestIdAttribute(props)} {...testIdProps('round10.root')}>`,
   `      <h1>Round 10</h1>`,
   `      <Names />`,
   `    </main>`,

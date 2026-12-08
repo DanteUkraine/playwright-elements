@@ -33,14 +33,16 @@ const RUNTIME_KEY = `['data', 'testid'].join(document.documentElement.dataset.se
 /** The app the round-9 contract is observed on. */
 const APP_SOURCE = [
   `import Names from './Names';`,
+  `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';`,
   ``,
-  `// Positive control: a statically named write cannot add the attribute.`,
+  `// Positive control: a statically named write is a use, so the element
+// spreads the verified helper and the write itself lands unchanged.`,
   `const props: Record<string, string> = { title: 'initial' };`,
   `props.title = 'updated';`,
   ``,
   `export default function App() {`,
   `  return (`,
-  `    <main {...props} {...testIdProps('round9.root')}>`,
+  `    <main {...omitTestIdAttribute(props)} {...testIdProps('round9.root')}>`,
   `      <h1>Round 9</h1>`,
   `      <Names />`,
   `    </main>`,

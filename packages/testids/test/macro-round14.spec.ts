@@ -94,6 +94,13 @@ const ENV_DTS = '/// <reference types="@playwright-elements/testids/macro" />\n'
 
 const KEY_LINE = `const key = ${RUNTIME_KEY};`;
 const PROPS_LINE = `const props: Record<string, string> = { title: 'safe' };`;
+/**
+ * The migration for a route this release does not prove: the object still
+ * reaches the call or the container, and the element spreads the verified
+ * helper instead of the raw object.
+ */
+const HELPER_IMPORT = `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';`;
+const HELPER_SPREAD = `{...omitTestIdAttribute(props)}`;
 
 const macroApp = (
   setup: readonly string[],
@@ -407,6 +414,7 @@ const CONTROLS: [string, string, string, string, string][] = [
   [
     '1 optional tuple [42]',
     macroApp([
+      HELPER_IMPORT,
       KEY_LINE,
       PROPS_LINE,
       `const prefix: [number?] = [42];`,
@@ -414,7 +422,7 @@ const CONTROLS: [string, string, string, string, string][] = [
       `  if (target && typeof target === 'object') target.title = 'safe-update';`,
       `}`,
       `decorate(...prefix, props);`,
-    ], `<main {...props} {...testIdProps('watchlist.root')}>{props.title}</main>`),
+    ], `<main ${HELPER_SPREAD} {...testIdProps('watchlist.root')}>{props.title}</main>`),
     'the optional tuple carries its one value, so props lands on the unused parameter',
     'safe',
     'safe',
@@ -422,13 +430,14 @@ const CONTROLS: [string, string, string, string, string][] = [
   [
     '2 logical test',
     macroApp([
+      HELPER_IMPORT,
       KEY_LINE,
       PROPS_LINE,
       `function decorate(input?: Record<string, string>) {`,
       `  if (input) input.title = 'safe-update';`,
       `}`,
       `decorate(props);`,
-    ], `<main {...props} {...testIdProps('watchlist.root')}>{props.title}</main>`),
+    ], `<main ${HELPER_SPREAD} {...testIdProps('watchlist.root')}>{props.title}</main>`),
     'the logical value is only TESTED, so nothing is handed on',
     'safe-update',
     'safe-update',
@@ -436,6 +445,7 @@ const CONTROLS: [string, string, string, string, string][] = [
   [
     '4a independent alias',
     macroApp([
+      HELPER_IMPORT,
       KEY_LINE,
       PROPS_LINE,
       `const holder = { attrs: {} as Record<string, string> };`,
@@ -444,7 +454,7 @@ const CONTROLS: [string, string, string, string, string][] = [
       `alias = independent;`,
       `alias.attrs = props;`,
       `holder.attrs.title = 'safe-update';`,
-    ], `<main {...props} {...testIdProps('watchlist.root')}>{holder.attrs.title}</main>`),
+    ], `<main ${HELPER_SPREAD} {...testIdProps('watchlist.root')}>{holder.attrs.title}</main>`),
     'the alias names an independent container',
     'safe',
     'safe-update',
@@ -452,12 +462,13 @@ const CONTROLS: [string, string, string, string, string][] = [
   [
     '4b getter other member',
     macroApp([
+      HELPER_IMPORT,
       KEY_LINE,
       PROPS_LINE,
       `const independent: Record<string, string> = { title: 'x' };`,
       `const holder = { attrs: props, other: independent, get active() { return this.other; } };`,
       `holder.active.title = 'safe-update';`,
-    ], `<main {...props} {...testIdProps('watchlist.root')}>{independent.title}</main>`),
+    ], `<main ${HELPER_SPREAD} {...testIdProps('watchlist.root')}>{independent.title}</main>`),
     "the getter reads another member of its receiver",
     'safe',
     'safe-update',
@@ -465,6 +476,7 @@ const CONTROLS: [string, string, string, string, string][] = [
   [
     '4c independent member alias',
     macroApp([
+      HELPER_IMPORT,
       KEY_LINE,
       PROPS_LINE,
       `const independent = { attrs: {} as Record<string, string> };`,
@@ -473,7 +485,7 @@ const CONTROLS: [string, string, string, string, string][] = [
       `const alias = state.holder;`,
       `alias.attrs = props;`,
       `holder.attrs.title = 'safe-update';`,
-    ], `<main {...props} {...testIdProps('watchlist.root')}>{holder.attrs.title}</main>`),
+    ], `<main ${HELPER_SPREAD} {...testIdProps('watchlist.root')}>{holder.attrs.title}</main>`),
     'the member holds an independent container',
     'safe',
     'safe-update',
@@ -481,7 +493,7 @@ const CONTROLS: [string, string, string, string, string][] = [
 ];
 
 for (const [label, source, why, expectedTitle, expectedText] of CONTROLS) {
-  test(`round 14 control-${label}: ${why} and both lanes render it`, async () => {
+  test(`round 14 control-${label}: ${why}, the element spreads the helper, and both lanes render it`, async () => {
     test.setTimeout(600_000);
     write(source);
     const typed = tsc();
@@ -513,17 +525,20 @@ for (const [label, source, why, expectedTitle, expectedText] of CONTROLS) {
  * the destructuring default never binds `props` - the build must pass and the
  * dictionary write must be what renders.
  */
-test('round 14 P2-5: a destructuring default that cannot run stays provable', async () => {
+test('round 14 P2-5: a destructuring default that cannot run keeps the helper form provable', async () => {
   test.setTimeout(600_000);
   write(
+    // `props` appears in a pattern default, so the element spreads the explicit
+    // helper; the default itself and the dictionary write stay as they were.
     macroApp([
+      HELPER_IMPORT,
       `const key = document.documentElement.dataset.token ?? 'greeting';`,
       `const props = { title: 'safe' };`,
       `const dictionary: Record<string, string> = { greeting: 'Before' };`,
       `const source = { attrs: dictionary };`,
       `const { attrs = props } = source;`,
       `;(attrs as Record<string, string>)[key] = 'After';`,
-    ], `<main {...props} {...testIdProps('watchlist.root')}>{dictionary.greeting}</main>`),
+    ], `<main ${HELPER_SPREAD} {...testIdProps('watchlist.root')}>{dictionary.greeting}</main>`),
   );
   const typed = tsc();
   expect(typed.status, `P2-5 must be valid TypeScript:\n${typed.stdout}${typed.stderr}`).toBe(0);
@@ -618,7 +633,7 @@ test('round 14 strict: a bound copy of the member is refused', () => {
   );
 });
 
-test('round 14 strict control: the reassigned member is safe when its value is safe', async () => {
+test('round 14 strict control: the reassigned member is called after the key is initialized', async () => {
   test.setTimeout(600_000);
   write(
     [
@@ -633,7 +648,10 @@ test('round 14 strict control: the reassigned member is safe when its value is s
       `  const holder = { render: () => 'safe' };`,
       `  holder.render = () => 'safe';`,
       `  const key = 'w1';`,
-      `  return <main title={holder.render()}>{render()}</main>;`,
+      // A written member has no provable value, so the call moves after the
+      // key: the same string, no early call to prove.
+      `  const note = holder.render();`,
+      `  return <main title={note}>{render()}</main>;`,
       `}`,
       ``,
     ].join('\n'),

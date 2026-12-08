@@ -39,6 +39,7 @@ const RUNTIME_KEY = `['data', 'testid'].join(document.documentElement.dataset.se
  */
 const APP_SOURCE = [
   `import Names from './Names';`,
+  `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';`,
   ``,
   `const props: Record<string, string> = { title: 'initial' };`,
   `props.title = 'updated';`,
@@ -47,7 +48,7 @@ const APP_SOURCE = [
   ``,
   `export default function App() {`,
   `  return (`,
-  `    <main {...props} {...testIdProps('round11.root')}>`,
+  `    <main {...omitTestIdAttribute(props)} {...testIdProps('round11.root')}>`,
   `      <h1>Round 11</h1>`,
   `      <span data-probe="cycled">{holder.props.title}</span>`,
   `      <Names />`,

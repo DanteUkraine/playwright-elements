@@ -441,9 +441,9 @@ test.describe('a guard proves the value it names, not its spelling', () => {
     expect(refused.proveKey(refused.target('keyOf')).ok).toBe(false);
   });
 
-  test('the member a call reads is the value it holds at the call', () => {
+  test('a member some write replaces is not a proof of the function a call runs', () => {
     // The literal spells a safe arrow; the assignment decides what the call
-    // actually runs.
+    // actually runs, so the member has no provable value.
     const reassigned = probe(`function render() { keyOf(key); }\nconst holder = { render: () => 'safe' };\nholder.render = render;\nconst view = holder.render();\nconst key = 'w1';\nvoid view;`);
     const verdict = reassigned.proveKey(reassigned.target('keyOf'));
     expect(verdict.ok).toBe(false);
@@ -451,12 +451,21 @@ test.describe('a guard proves the value it names, not its spelling', () => {
     // The same member reached through another container.
     const nested = probe(`function render() { keyOf(key); }\nconst holder = { run: render };\nconst state = { holder };\nconst view = state.holder.run();\nconst key = 'w1';\nvoid view;`);
     expect(nested.proveKey(nested.target('keyOf')).ok).toBe(false);
-    // A bound copy of the member is the same function.
+    // A bound copy of the member is the same function, bound at the bind().
     const bound = probe(`function render() { keyOf(key); }\nconst holder = { run: render };\nconst run = holder.run.bind(holder);\nconst view = run();\nconst key = 'w1';\nvoid view;`);
     expect(bound.proveKey(bound.target('keyOf')).ok).toBe(false);
-    // Controls: the reassigned member is safe, and the call after the key.
+    // A written member is refused even when the write stores a safe function:
+    // one write does not prove the original is unreachable, and a write inside
+    // a branch or an uncalled function changes nothing at runtime.
     const safe = probe(`function render() { keyOf(key); }\nconst holder = { render: () => 'safe' };\nholder.render = () => 'safe';\nconst view = holder.render();\nconst key = 'w1';\nvoid view;`);
-    expect(safe.proveKey(safe.target('keyOf')).ok).toBe(true);
+    const safeVerdict = safe.proveKey(safe.target('keyOf'));
+    expect(safeVerdict.ok).toBe(false);
+    expect((safeVerdict as { reason: string }).reason).toMatch(/member, an alias, a branch or bind/);
+    // The migration: the key arrives as a parameter, so nothing depends on the
+    // call order any more.
+    const migrated = probe(`function render(key: string) { if (!key.trim()) throw new Error('bad'); keyOf(key); }\nconst holder = { render: () => 'safe' };\nholder.render = () => 'safe';\nconst view = holder.render();\nconst key = 'w1';\nrender(key);\nvoid view;`);
+    expect(migrated.proveKey(migrated.target('keyOf')).ok).toBe(true);
+    // A call after the key is initialized needs no such proof.
     const after = probe(`function render() { keyOf(key); }\nconst holder = { render: () => 'safe' };\nholder.render = render;\nconst key = 'w1';\nconst view = holder.render();\nvoid view;`);
     expect(after.proveKey(after.target('keyOf')).ok).toBe(true);
   });

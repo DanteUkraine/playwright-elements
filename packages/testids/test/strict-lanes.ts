@@ -64,6 +64,14 @@ export interface Manifest {
     readonly parity?: Readonly<Record<string, Readonly<Record<string, string>>>>;
     /** Interactions performed before the DOM is read, in both lanes. */
     readonly actions?: readonly { readonly click: string }[];
+    /**
+     * Fragments the E2E lane is EXPECTED to raise. A stamp that captures a key
+     * it cannot prove initialized throws in the lane that keeps it while
+     * production strips the stamp and renders - the mismatch strict mode
+     * refuses. Declaring the fragment keeps that hazard observable: the fixture
+     * fails the moment the E2E lane stops throwing.
+     */
+    readonly e2eErrors?: readonly string[];
   };
 }
 

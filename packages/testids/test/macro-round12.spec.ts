@@ -307,13 +307,14 @@ test('round 12: every reproduction holds when installed from a fresh tarball', a
     //    replacement, a callee that spells the key it writes.
     write(
       macroApp([
+        `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';`,
         KEY_LINE,
         `const props: Record<string, string> = { title: 'safe' };`,
         `function decorate(obj: Record<string, string>, name: string) { obj.title = 'safe-update'; void name; }`,
         `const args: [Record<string, string>, string] = [{}, key];`,
         `args[0] = props;`,
         `decorate(...args);`,
-      ], `<main {...props} {...testIdProps('watchlist.root')}>{props.title}</main>`),
+      ], `<main {...omitTestIdAttribute(props)} {...testIdProps('watchlist.root')}>{props.title}</main>`),
     );
     const controlTyped = tsc();
     expect(controlTyped.status, `tsc (control) failed:\n${controlTyped.stdout}${controlTyped.stderr}`).toBe(0);

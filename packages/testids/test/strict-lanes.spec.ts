@@ -244,7 +244,16 @@ for (const { name, manifest } of fixtures) {
 
       if (e2e.status === 0 && manifest.expect.oracle !== 'build') {
         const view = await visit(app.dir, 'e2e', manifest);
-        expect(view.errors, 'the E2E lane must not raise page errors').toEqual([]);
+        if (manifest.expect.e2eErrors?.length) {
+          // The lane that keeps the stamp is where the temporal dead zone shows
+          // up; production refuses the build instead of rendering a page that
+          // would throw here.
+          for (const fragment of manifest.expect.e2eErrors) {
+            expect(view.errors.join('\n'), `the E2E lane must raise ${fragment}`).toContain(fragment);
+          }
+        } else {
+          expect(view.errors, 'the E2E lane must not raise page errors').toEqual([]);
+        }
         for (const [selector, expected] of Object.entries(manifest.expect.text ?? {})) {
           expect(view.text[selector], `E2E text of "${selector}"`).toBe(expected);
         }
