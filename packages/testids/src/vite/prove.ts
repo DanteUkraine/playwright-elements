@@ -536,16 +536,139 @@ const functionOf = (ctx: ProveContext, expression: Expression, depth = 0): Node 
 };
 
 /**
- * True when any assignment or delete in this file targets `receiver.name`. The
- * member then holds a value this analysis cannot name: `holder.render = () => …
- * <h1>Safe</h1>` decides what `holder.render()` runs, and a write inside a
- * branch - or inside a function nobody calls - still says nothing about the
- * value at the call, so the call target stays unproven.
+ * The identifier a function-like declaration is reached by: the declaration's
+ * own name, or the binding an arrow/function expression is assigned to.
+ */
+const functionSymbolOf = (ctx: ProveContext, node: Node): import('typescript').Symbol | undefined => {
+  const { ts, checker } = ctx;
+  if (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) {
+    return node.name ? ctx.canonical(checker.getSymbolAtLocation(node.name)) : undefined;
+  }
+  if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+    const parent = node.parent;
+    if (parent && ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) {
+      return ctx.canonical(checker.getSymbolAtLocation(parent.name));
+    }
+    if (parent && ts.isPropertyAssignment(parent) && ts.isIdentifier(parent.name)) {
+      return ctx.canonical(checker.getSymbolAtLocation(parent.name));
+    }
+  }
+  return undefined;
+};
+
+/** A node that DECLARES the identifier rather than using it. */
+const declaresName = (ctx: ProveContext, node: import('typescript').Identifier): boolean => {
+  const { ts } = ctx;
+  const parent = node.parent;
+  if (!parent) return false;
+  if (
+    (ts.isVariableDeclaration(parent) ||
+      ts.isFunctionDeclaration(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isPropertyAssignment(parent) ||
+      ts.isParameter(parent) ||
+      ts.isBindingElement(parent) ||
+      ts.isPropertyDeclaration(parent)) &&
+    parent.name === node
+  ) {
+    return true;
+  }
+  return false;
+};
+
+/**
+ * True when nothing in this file can run the function: no other reference
+ * resolves to it and it is not exported. A write inside such a body cannot
+ * happen, so it does not decide what a member holds at a call.
+ */
+const unreferencedFunction = (ctx: ProveContext, fn: Node): boolean => {
+  const { ts, checker, canonical } = ctx;
+  const symbol = functionSymbolOf(ctx, fn);
+  if (!symbol) return false;
+  if (
+    (fn as { modifiers?: readonly import('typescript').ModifierLike[] }).modifiers?.some(
+      (modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword,
+    )
+  ) {
+    return false;
+  }
+  const source = fn.getSourceFile();
+  let referenced = false;
+  const visit = (node: Node): void => {
+    if (referenced) return;
+    if (ts.isIdentifier(node) && !declaresName(ctx, node) && canonical(checker.getSymbolAtLocation(node)) === symbol) {
+      referenced = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return !referenced;
+};
+
+/** The nearest function-like ancestor of `node`, when there is one. */
+const enclosingFunctionLike = (ctx: ProveContext, node: Node): Node | undefined => {
+  const { ts } = ctx;
+  let current: Node | undefined = node.parent;
+  while (current) {
+    if (
+      ts.isFunctionDeclaration(current) ||
+      ts.isFunctionExpression(current) ||
+      ts.isArrowFunction(current) ||
+      ts.isMethodDeclaration(current) ||
+      ts.isGetAccessorDeclaration(current) ||
+      ts.isSetAccessorDeclaration(current) ||
+      ts.isConstructorDeclaration(current) ||
+      ts.isClassStaticBlockDeclaration(current)
+    ) {
+      return current;
+    }
+    current = current.parent;
+  }
+  return undefined;
+};
+
+/**
+ * The symbols that denote the SAME object as `receiver`: the binding itself and
+ * every `const alias = holder` the file spells. A write through the alias writes
+ * the object, so the member's value changes just the same.
+ */
+const aliasFamilyOf = (ctx: ProveContext, receiver: Expression): Set<import('typescript').Symbol> => {
+  const { ts, checker, canonical, unwrapped } = ctx;
+  const family = new Set<import('typescript').Symbol>();
+  const base = unwrapped(receiver);
+  if (!ts.isIdentifier(base)) return family;
+  const root = canonical(checker.getSymbolAtLocation(base));
+  if (!root) return family;
+  family.add(root);
+  const source = receiver.getSourceFile();
+  for (let round = 0; round < 4; round += 1) {
+    const before = family.size;
+    const scan = (node: Node): void => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        const init = unwrapped(node.initializer);
+        const source_ = ts.isIdentifier(init) ? canonical(checker.getSymbolAtLocation(init)) : undefined;
+        const alias = canonical(checker.getSymbolAtLocation(node.name));
+        if (source_ && alias && family.has(source_)) family.add(alias);
+      }
+      ts.forEachChild(node, scan);
+    };
+    scan(source);
+    if (family.size === before) break;
+  }
+  return family;
+};
+
+/**
+ * True when a write that can EXECUTE targets `receiver.name`: the member then
+ * holds a value this analysis cannot name. A write inside a function nobody can
+ * call never runs, so it decides nothing (`function unused() { holder.run =
+ * render }` is the published RC1 shape). A write through an alias of the
+ * receiver is the same write.
  */
 const memberWritten = (ctx: ProveContext, receiver: Expression, name: string): boolean => {
   const { ts, checker, canonical, unwrapped } = ctx;
-  const base = unwrapped(receiver);
-  const symbol = ts.isIdentifier(base) ? canonical(checker.getSymbolAtLocation(base)) : undefined;
+  const family = aliasFamilyOf(ctx, receiver);
   const source = receiver.getSourceFile();
   let written = false;
   const visit = (node: Node): void => {
@@ -566,10 +689,49 @@ const memberWritten = (ctx: ProveContext, receiver: Expression, name: string): b
           : undefined;
       if (spelled === name) {
         const owner = unwrapped(target.expression);
-        // The same binding when both sides are identifiers; a longer chain
-        // (`state.holder.run`) leaves only the name to match on.
-        written = symbol === undefined || !ts.isIdentifier(owner) || canonical(checker.getSymbolAtLocation(owner)) === symbol;
+        // The same binding (or an alias of it) when both sides are identifiers;
+        // a longer chain (`state.holder.run`) leaves only the name to match on.
+        const sameObject =
+          family.size === 0 ||
+          !ts.isIdentifier(owner) ||
+          family.has(canonical(checker.getSymbolAtLocation(owner)) as import('typescript').Symbol);
+        if (sameObject) {
+          const fn = enclosingFunctionLike(ctx, node);
+          if (!fn || !unreferencedFunction(ctx, fn)) written = true;
+        }
       }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return written;
+};
+
+/**
+ * True when an assignment, an update expression or a destructuring write targets
+ * the binding itself. `let launch = () => safe; launch = render;` holds two
+ * values, so the initializer says nothing about the function a call runs.
+ */
+const bindingWritten = (ctx: ProveContext, identifier: import('typescript').Identifier): boolean => {
+  const { ts, checker, canonical } = ctx;
+  const symbol = canonical(checker.getSymbolAtLocation(identifier));
+  if (!symbol) return false;
+  const source = identifier.getSourceFile();
+  let written = false;
+  const namesIt = (node: Node): boolean =>
+    ts.isIdentifier(node) && !declaresName(ctx, node) && canonical(checker.getSymbolAtLocation(node)) === symbol;
+  const visit = (node: Node): void => {
+    if (written) return;
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      const left = node.left;
+      if (namesIt(left) || (ts.isArrayLiteralExpression(left) && left.elements.some(namesIt)) || (ts.isObjectLiteralExpression(left) && left.properties.some((property) => ts.isShorthandPropertyAssignment(property) && namesIt(property.name)))) {
+        written = true;
+        return;
+      }
+    }
+    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && namesIt(node.operand)) {
+      written = true;
+      return;
     }
     ts.forEachChild(node, visit);
   };
@@ -604,6 +766,9 @@ const callsStampFn = (ctx: ProveContext, callee: Expression, stampFn: Node): 'ye
   }
   // A direct reference to the closure, by symbol.
   if (resolved === stampFn) return 'yes';
+  // A binding some write replaces holds more than one value: the initializer is
+  // not what the call runs, and `functionOf` reads the initializer.
+  if (ts.isIdentifier(inner) && bindingWritten(ctx, inner)) return 'unknown';
   // A value with no call signature cannot be the closure: `retryId(key)` is an
   // ID factory, not the stamping function.
   const type = checker.getTypeAtLocation(inner);
