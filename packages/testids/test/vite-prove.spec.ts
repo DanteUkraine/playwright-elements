@@ -469,4 +469,58 @@ test.describe('a guard proves the value it names, not its spelling', () => {
     const after = probe(`function render() { keyOf(key); }\nconst holder = { render: () => 'safe' };\nholder.render = render;\nconst key = 'w1';\nconst view = holder.render();\nvoid view;`);
     expect(after.proveKey(after.target('keyOf')).ok).toBe(true);
   });
+
+  test('a binding some write replaces is not a proof of the function a call runs', () => {
+    // `launch` starts as a safe arrow and is then replaced by the closure: the
+    // initializer says nothing about the value at the call.
+    const letAlias = probe(
+      `function render() { keyOf(key); }\nlet launch = () => 'safe';\nlaunch = render;\nconst view = launch();\nconst key = 'w1';\nvoid view;`,
+    );
+    const letVerdict = letAlias.proveKey(letAlias.target('keyOf'));
+    expect(letVerdict.ok).toBe(false);
+    expect((letVerdict as { reason: string }).reason).toContain('temporal dead zone');
+    // An uninitialized `let` filled in later is the same shape.
+    const bare = probe(
+      `function render() { keyOf(key); }\nlet launch: () => string;\nlaunch = render;\nconst view = launch();\nconst key = 'w1';\nvoid view;`,
+    );
+    expect(bare.proveKey(bare.target('keyOf')).ok).toBe(false);
+    // A member written through an alias of the receiver decides the call too.
+    const memberAlias = probe(
+      `function render() { keyOf(key); }\nconst holder = { run: () => 'safe' };\nconst alias = holder;\nalias.run = render;\nconst view = holder.run();\nconst key = 'w1';\nvoid view;`,
+    );
+    expect(memberAlias.proveKey(memberAlias.target('keyOf')).ok).toBe(false);
+    // The contract stays: the key arrives as a parameter.
+    const migrated = probe(
+      `function render(key: string) { if (!key.trim()) throw new Error('bad'); keyOf(key); }\nlet launch = () => 'safe';\nlaunch = render;\nconst view = launch();\nconst key = 'w1';\nrender(key);\nvoid view;`,
+    );
+    expect(migrated.proveKey(migrated.target('keyOf')).ok).toBe(true);
+    // A `const` binding nothing writes stays a proven different function.
+    const constant = probe(
+      `function render() { keyOf(key); }\nconst launch = () => 'safe';\nconst view = launch();\nconst key = 'w1';\nvoid view;`,
+    );
+    expect(constant.proveKey(constant.target('keyOf')).ok).toBe(true);
+  });
+
+  test('a write inside a function nobody calls does not change the receiver', () => {
+    // The published shape: `run` holds a safe arrow, the closure is only
+    // assigned inside a function that is never called, and the stamp runs
+    // after the key is initialized.
+    const uncalled = probe(
+      `function render() { keyOf(key); }\nconst holder = { run: () => 'safe' };\nfunction unused() { holder.run = render; }\nconst view = holder.run();\nconst key = 'w1';\nvoid view;\nrender();`,
+    );
+    expect(uncalled.proveKey(uncalled.target('keyOf')).ok).toBe(true);
+    // Once that function is called before the read, the write can happen.
+    const called = probe(
+      `function render() { keyOf(key); }\nconst holder = { run: () => 'safe' };\nfunction apply() { holder.run = render; }\napply();\nconst view = holder.run();\nconst key = 'w1';\nvoid view;`,
+    );
+    const calledVerdict = called.proveKey(called.target('keyOf'));
+    expect(calledVerdict.ok).toBe(false);
+    expect((calledVerdict as { reason: string }).reason).toMatch(/member, an alias, a branch or bind/);
+    // The same write inside a function that IS the stamp closure still counts
+    // for an early call: `holder.run()` runs the closure it was given.
+    const early = probe(
+      `function render() { keyOf(key); }\nconst holder = { run: render };\nfunction later() { holder.run = () => 'safe'; }\nvoid later;\nconst view = holder.run();\nconst key = 'w1';\nvoid view;`,
+    );
+    expect(early.proveKey(early.target('keyOf')).ok).toBe(false);
+  });
 });
