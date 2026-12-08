@@ -173,6 +173,23 @@ const referencesSymbol = (ctx: ProveContext, node: Node, symbols: ReadonlySet<Sy
 };
 
 /**
+ * True when the identifier resolves to the GLOBAL binding `name`. A guard is
+ * only a guard when the function it calls is the one it names: a local
+ * `const Number = { isFinite: () => true }` shadows the constructor, and the
+ * test then proves nothing about the key - it is app data shaped like a guard.
+ * The global is declared by a `.d.ts`; a declaration in a project source file
+ * is a shadow, and a name the program cannot resolve at all (a lib-less probe)
+ * is not bound locally either.
+ */
+const isGlobalBinding = (ctx: ProveContext, node: import('typescript').Identifier, name: string): boolean => {
+  const { checker, canonical } = ctx;
+  const symbol = canonical(checker.getSymbolAtLocation(node));
+  if (!symbol) return true;
+  if (symbol.getName() !== name) return false;
+  return (symbol.declarations ?? []).every((declaration) => declaration.getSourceFile().isDeclarationFile);
+};
+
+/**
  * True when the symbol is never written after its declaration: a `const`
  * binding (incl. const destructuring), or a parameter that no assignment,
  * `++`/`--` or `delete` in its function writes. A reassigned parameter or a
@@ -201,14 +218,56 @@ const isImmutableSymbol = (ctx: ProveContext, symbol: Symbol): boolean => {
   if (!firstDecl) return false;
   const scope = enclosingFunction(ts, firstDecl);
   let free = true;
+  /**
+   * True when the assignment TARGET writes the symbol. A target is not always
+   * an identifier: `[key] = [value]` and `({ key } = source)` assign through a
+   * destructuring pattern, where the written names sit inside an array or
+   * object literal. A property NAME in a pattern (`({ key: other } = source)`)
+   * is a read, and a computed key (`{ [key]: other }`) is one too, so only
+   * shorthands, initializers and rest elements are targets.
+   */
+  const writesTarget = (target: Node): boolean => {
+    let found = false;
+    const look = (n: Node): void => {
+      if (found) return;
+      if (ts.isIdentifier(n)) {
+        if (canonical(checker.getSymbolAtLocation(n)) === symbol) found = true;
+        return;
+      }
+      if (ts.isParenthesizedExpression(n)) {
+        look(n.expression);
+        return;
+      }
+      if (ts.isObjectLiteralExpression(n)) {
+        for (const property of n.properties) {
+          if (ts.isPropertyAssignment(property)) look(property.initializer);
+          else if (ts.isShorthandPropertyAssignment(property)) {
+            // `{ key }` names the shorthand's PROPERTY symbol, not the variable:
+            // the value symbol is what the destructuring writes.
+            const value =
+              canonical(checker.getShorthandAssignmentValueSymbol(property)) ??
+              canonical(checker.getSymbolAtLocation(property.name));
+            if (value && value === symbol) found = true;
+          } else if (ts.isSpreadAssignment(property)) look(property.expression);
+        }
+        return;
+      }
+      if (ts.isArrayLiteralExpression(n)) {
+        for (const element of n.elements) look(element);
+        return;
+      }
+      if (ts.isSpreadElement(n)) look(n.expression);
+    };
+    look(target);
+    return found;
+  };
   const visit = (n: Node): void => {
     if (!free) return;
     if (
       ts.isBinaryExpression(n) &&
       n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
       n.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
-      ts.isIdentifier(n.left) &&
-      canonical(checker.getSymbolAtLocation(n.left)) === symbol
+      writesTarget(n.left)
     ) {
       free = false;
       return;
@@ -223,6 +282,13 @@ const isImmutableSymbol = (ctx: ProveContext, symbol: Symbol): boolean => {
       return;
     }
     if (ts.isDeleteExpression(n) && ts.isIdentifier(n.expression) && canonical(checker.getSymbolAtLocation(n.expression)) === symbol) {
+      free = false;
+      return;
+    }
+    // `for (key of …)` / `for (const … in key)` write the target on every
+    // iteration without an assignment operator, and a loop that runs once is
+    // enough to ship a value no guard has seen.
+    if ((ts.isForOfStatement(n) || ts.isForInStatement(n)) && writesTarget(n.initializer)) {
       free = false;
       return;
     }
@@ -393,11 +459,28 @@ const keyInitRefusal = (ts: Ts, stamp: Node, binding: Node): string | undefined 
         // fixpoint
       }
       let calledEarly = false;
+      /**
+       * The bare name a callee spells, including through a member
+       * (`holder.render`, `holder['render']`): the receiver object does not
+       * make the call happen any later, and reading only identifier callees
+       * let `const holder = { render }; holder.render()` run before the key
+       * existed while the build stayed green.
+       */
+      const calleeName = (expression: Node): string | undefined => {
+        if (ts.isIdentifier(expression)) return expression.text;
+        if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
+        if (ts.isElementAccessExpression(expression) && ts.isStringLiteralLike(expression.argumentExpression)) {
+          return expression.argumentExpression.text;
+        }
+        return undefined;
+      };
       const visit = (n: Node): void => {
         if (calledEarly) return;
         if (ts.isCallExpression(n) && n.getStart(source) < declPos) {
-          // A direct call of the closure or any alias …
-          if (ts.isIdentifier(n.expression) && callNames.has(n.expression.text)) {
+          // A direct call of the closure, any alias, or the same function
+          // reached through an object member …
+          const called = calleeName(n.expression);
+          if (called !== undefined && callNames.has(called)) {
             calledEarly = true;
             return;
           }
@@ -518,7 +601,7 @@ const isFiniteTest = (ctx: ProveContext, test: Node, symbols: ReadonlySet<Symbol
     ts.isPropertyAccessExpression(e.expression) &&
     e.expression.name.text === 'isFinite' &&
     ts.isIdentifier(e.expression.expression) &&
-    e.expression.expression.text === 'Number' &&
+    isGlobalBinding(ctx, e.expression.expression, 'Number') &&
     e.arguments.length === 1 &&
     ts.isIdentifier(e.arguments[0]) &&
     (() => {

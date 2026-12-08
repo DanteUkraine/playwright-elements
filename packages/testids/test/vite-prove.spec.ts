@@ -360,3 +360,52 @@ test.describe('registry recognition', () => {
     expect(chain(hits[1])).toBe(false); // plain data is not evidence
   });
 });
+
+/**
+ * Round-12 strict-lane defects: three shapes where the proof said "guarded"
+ * while the browser threw in the E2E lane. Each one is a different question -
+ * is the binding still the value the guard saw, is `Number` the global one, is
+ * the function really called after the key exists - and each has a control.
+ */
+test.describe('a guard proves the value it names, not its spelling', () => {
+  test('a destructuring assignment makes the key mutable', () => {
+    // `[key] = …` writes the binding without an identifier on the left.
+    const p = probe(`const g = (key: string = 'w1') => {\n  if (!key.trim()) throw new Error('empty');\n  [key] = ['w2'];\n  keyOf(key);\n};`);
+    const verdict = p.proveKey(p.target('keyOf'));
+    expect(verdict.ok).toBe(false);
+    expect((verdict as { reason: string }).reason).toContain('reassignable');
+    // An object pattern, renamed or not, is the same write.
+    const object = probe(`const g = (key: string = 'w1') => {\n  if (!key.trim()) throw new Error('empty');\n  ({ key } = { key: 'w2' });\n  keyOf(key);\n};`);
+    expect(object.proveKey(object.target('keyOf')).ok).toBe(false);
+    const renamed = probe(`const g = (key: string = 'w1') => {\n  if (!key.trim()) throw new Error('empty');\n  ({ value: key } = { value: 'w2' });\n  keyOf(key);\n};`);
+    expect(renamed.proveKey(renamed.target('keyOf')).ok).toBe(false);
+    // The control: the same guarded parameter, never written.
+    const control = probe(`const g = (key: string = 'w1') => {\n  if (!key.trim()) throw new Error('empty');\n  keyOf(key);\n};`);
+    expect(control.proveKey(control.target('keyOf')).ok).toBe(true);
+  });
+
+  test('a shadowed Number is not the global one', () => {
+    // The local `Number` answers `true` for everything, so the guard proves
+    // nothing - and in the E2E lane the codec throws on the value it let pass.
+    const p = probe(`const Number = { isFinite: (_value: number) => true };\nconst g = (value: number) => {\n  if (!Number.isFinite(value)) throw new Error('invalid');\n  keyOf(value);\n};`);
+    const verdict = p.proveKey(p.target('keyOf'), { kind: 'codec', types: ['string', 'number'] }, 'number');
+    expect(verdict.ok).toBe(false);
+    expect((verdict as { reason: string }).reason).toContain('finiteness cannot be proven');
+    // The control: the global `Number` is the guard the lane documents.
+    const control = probe(`const g = (value: number) => {\n  if (!Number.isFinite(value)) throw new Error('invalid');\n  keyOf(value);\n};`);
+    expect(control.proveKey(control.target('keyOf'), { kind: 'codec', types: ['string', 'number'] }, 'number').ok).toBe(true);
+    // …and so is the `=== false` spelling.
+    const negated = probe(`const g = (value: number) => {\n  if (Number.isFinite(value) === false) throw new Error('invalid');\n  keyOf(value);\n};`);
+    expect(negated.proveKey(negated.target('keyOf'), { kind: 'codec', types: ['string', 'number'] }, 'number').ok).toBe(true);
+  });
+
+  test('a member call before the key exists is an early call', () => {
+    const p = probe(`function render() { keyOf(key); }\nconst holder = { render };\nconst view = holder.render();\nconst key = 'w1';\nvoid view;`);
+    const verdict = p.proveKey(p.target('keyOf'));
+    expect(verdict.ok).toBe(false);
+    expect((verdict as { reason: string }).reason).toContain('temporal dead zone');
+    // The control: the same member call, after the key is initialized.
+    const control = probe(`function render() { keyOf(key); }\nconst holder = { render };\nconst key = 'w1';\nconst view = holder.render();\nvoid view;`);
+    expect(control.proveKey(control.target('keyOf')).ok).toBe(true);
+  });
+});
