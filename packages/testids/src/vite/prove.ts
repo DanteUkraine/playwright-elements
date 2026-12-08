@@ -402,14 +402,121 @@ const functionNameOf = (ts: Ts, fn: Node): string | undefined => {
 };
 
 /**
+ * The object literal an expression denotes, through `const` chains and member
+ * reads: `holder`, `holder.outer` and `const alias = holder` all resolve.
+ */
+const objectLiteralOf = (ctx: ProveContext, expression: Expression, depth = 0): import('typescript').ObjectLiteralExpression | undefined => {
+  if (depth > MAX_DEPTH) return undefined;
+  const { ts, checker, canonical, unwrapped } = ctx;
+  const inner = unwrapped(expression);
+  if (ts.isObjectLiteralExpression(inner)) return inner;
+  if (ts.isIdentifier(inner)) {
+    const symbol = canonical(checker.getSymbolAtLocation(inner));
+    for (const declaration of symbol?.declarations ?? []) {
+      if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
+        return objectLiteralOf(ctx, declaration.initializer, depth + 1);
+      }
+    }
+    return undefined;
+  }
+  if (ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) {
+    const name = ts.isPropertyAccessExpression(inner)
+      ? inner.name.text
+      : ts.isStringLiteralLike(inner.argumentExpression)
+        ? inner.argumentExpression.text
+        : undefined;
+    if (name === undefined) return undefined;
+    const literal = objectLiteralOf(ctx, inner.expression, depth + 1);
+    for (const property of literal?.properties ?? []) {
+      const key = ts.isPropertyAssignment(property) || ts.isMethodDeclaration(property) ? property.name : undefined;
+      const spelled = key === undefined ? undefined : ts.isIdentifier(key) ? key.text : ts.isStringLiteralLike(key) ? key.text : undefined;
+      if (spelled !== name) continue;
+      if (ts.isPropertyAssignment(property)) return objectLiteralOf(ctx, property.initializer, depth + 1);
+      if (ts.isShorthandPropertyAssignment(property)) return objectLiteralOf(ctx, property.name, depth + 1);
+    }
+  }
+  return undefined;
+};
+
+/**
+ * The function an expression DENOTES - the declaration, not the name it is
+ * reached by. `holder.run` where `const holder = { run: render }` is `render`;
+ * a method `render() {}` of another object is that method, which is a different
+ * function with the same spelling.
+ */
+const functionOfSymbol = (ctx: ProveContext, symbol: Symbol | undefined, depth: number): Node | undefined => {
+  if (depth > MAX_DEPTH) return undefined;
+  const { ts, canonical } = ctx;
+  const resolved = canonical(symbol);
+  for (const declaration of resolved?.declarations ?? []) {
+    if (ts.isFunctionDeclaration(declaration) || ts.isMethodDeclaration(declaration)) return declaration;
+    if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
+      return functionOf(ctx, declaration.initializer, depth + 1);
+    }
+    if (ts.isPropertyAssignment(declaration)) return functionOf(ctx, declaration.initializer, depth + 1);
+    if (ts.isShorthandPropertyAssignment(declaration)) return functionOf(ctx, declaration.name, depth + 1);
+  }
+  return undefined;
+};
+
+const functionOf = (ctx: ProveContext, expression: Expression, depth = 0): Node | undefined => {
+  if (depth > MAX_DEPTH) return undefined;
+  const { ts, checker, unwrapped } = ctx;
+  const inner = unwrapped(expression);
+  if (ts.isArrowFunction(inner) || ts.isFunctionExpression(inner) || ts.isFunctionDeclaration(inner) || ts.isMethodDeclaration(inner)) {
+    return inner;
+  }
+  if (ts.isIdentifier(inner)) {
+    // In `{ render }` the identifier is the SHORTHAND PROPERTY's symbol, not
+    // the variable's: the value is what the member holds, so that is what the
+    // resolution follows.
+    const parent = inner.parent;
+    const shorthand =
+      parent && ts.isShorthandPropertyAssignment(parent) && parent.name === inner
+        ? checker.getShorthandAssignmentValueSymbol(parent)
+        : undefined;
+    return functionOfSymbol(ctx, shorthand ?? checker.getSymbolAtLocation(inner), depth + 1);
+  }
+  if (ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) {
+    const name = ts.isPropertyAccessExpression(inner)
+      ? inner.name.text
+      : ts.isStringLiteralLike(inner.argumentExpression)
+        ? inner.argumentExpression.text
+        : undefined;
+    if (name === undefined) return undefined;
+    const literal = objectLiteralOf(ctx, inner.expression, depth + 1);
+    for (const property of literal?.properties ?? []) {
+      if (ts.isMethodDeclaration(property)) {
+        const key = property.name;
+        const spelled = ts.isIdentifier(key) ? key.text : ts.isStringLiteralLike(key) ? key.text : undefined;
+        if (spelled === name) return property;
+        continue;
+      }
+      if (ts.isPropertyAssignment(property)) {
+        const key = property.name;
+        const spelled = ts.isIdentifier(key) ? key.text : ts.isStringLiteralLike(key) ? key.text : undefined;
+        if (spelled === name) return functionOf(ctx, property.initializer, depth + 1);
+        continue;
+      }
+      if (ts.isShorthandPropertyAssignment(property) && property.name.text === name) {
+        return functionOf(ctx, property.name, depth + 1);
+      }
+    }
+    return undefined;
+  }
+  return undefined;
+};
+
+/**
  * Why a key binding may not be initialized when the stamp runs. The E2E lane
  * keeps the stamp and would throw a ReferenceError from the temporal dead
  * zone while production strips the stamp and renders - two behaviours. The
  * narrow proof: same scope requires declaration before the stamp; a binding
  * captured by a nested function requires no call of that function before the
- * declaration.
+ * declaration, where the CALL is matched to the function it denotes.
  */
-const keyInitRefusal = (ts: Ts, stamp: Node, binding: Node): string | undefined => {
+const keyInitRefusal = (ctx: ProveContext, stamp: Node, binding: Node): string | undefined => {
+  const { ts } = ctx;
   const source = stamp.getSourceFile();
   if (ts.isParameter(binding as Node)) return undefined;
   let decl: Node = binding;
@@ -425,62 +532,31 @@ const keyInitRefusal = (ts: Ts, stamp: Node, binding: Node): string | undefined 
     const name = functionNameOf(ts, stampFn);
     if (name) {
       const declBody = (declFn as { body?: Node }).body ?? declFn;
-      // Aliases count too: `const launch = render; launch()` calls render just
-      // the same, so a call-scan that only knows `render` misses it.
-      const callNames = new Set<string>([name]);
-      const strip = (e: Node): Node => {
-        let c = e;
-        while (ts.isParenthesizedExpression(c) || ts.isAsExpression(c) || ts.isSatisfiesExpression(c) || ts.isNonNullExpression(c)) {
-          c = (c as unknown as { expression: Node }).expression;
-        }
-        return c;
-      };
-      // Alias CHAINS count: `const a = render; const b = a; b()` calls render
-      // just the same, so collection repeats until the name set is stable.
-      const collectAliases = (n: Node): boolean => {
-        let grew = false;
-        if (
-          ts.isVariableDeclaration(n) &&
-          ts.isIdentifier(n.name) &&
-          n.initializer &&
-          ts.isIdentifier(strip(n.initializer)) &&
-          callNames.has((strip(n.initializer) as import('typescript').Identifier).text) &&
-          !callNames.has(n.name.text)
-        ) {
-          callNames.add(n.name.text);
-          grew = true;
-        }
-        ts.forEachChild(n, (c) => {
-          if (collectAliases(c)) grew = true;
-        });
-        return grew;
-      };
-      for (let i = 0; i < MAX_DEPTH && collectAliases(source); i++) {
-        // fixpoint
-      }
       let calledEarly = false;
       /**
-       * The bare name a callee spells, including through a member
-       * (`holder.render`, `holder['render']`): the receiver object does not
-       * make the call happen any later, and reading only identifier callees
-       * let `const holder = { render }; holder.render()` run before the key
-       * existed while the build stayed green.
+       * True when the expression mentions the closure ANYWHERE - a direct
+       * reference, a member that holds it, a call inside a callback literal.
+       * Matching is by the function the checker resolves, never by the name it
+       * is spelled with: `holder.run` holding `render` is `render`, while an
+       * independent method that happens to be called `render` is not.
        */
-      const calleeName = (expression: Node): string | undefined => {
-        if (ts.isIdentifier(expression)) return expression.text;
-        if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
-        if (ts.isElementAccessExpression(expression) && ts.isStringLiteralLike(expression.argumentExpression)) {
-          return expression.argumentExpression.text;
+      const mentionsClosure = (node: Node, depth = 0): boolean => {
+        if (depth > MAX_DEPTH) return false;
+        if ((ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && functionOf(ctx, node as Expression) === stampFn) {
+          return true;
         }
-        return undefined;
+        let found = false;
+        ts.forEachChild(node, (child) => {
+          if (!found && mentionsClosure(child, depth + 1)) found = true;
+        });
+        return found;
       };
       const visit = (n: Node): void => {
         if (calledEarly) return;
         if (ts.isCallExpression(n) && n.getStart(source) < declPos) {
-          // A direct call of the closure, any alias, or the same function
-          // reached through an object member …
-          const called = calleeName(n.expression);
-          if (called !== undefined && callNames.has(called)) {
+          // The callee is the closure itself - directly, through an alias, or
+          // through a member that holds it (`holder.run()`, `holder['run']()`).
+          if (functionOf(ctx, n.expression) === stampFn) {
             calledEarly = true;
             return;
           }
@@ -488,7 +564,7 @@ const keyInitRefusal = (ts: Ts, stamp: Node, binding: Node): string | undefined 
           // synchronous callback runs it just the same, and the narrow
           // contract cannot prove when - so any early argument reference
           // refuses.
-          if (n.arguments.some((a) => [...callNames].some((cn) => referencesName(ts, a, cn)))) {
+          if (n.arguments.some((argument) => mentionsClosure(argument))) {
             calledEarly = true;
             return;
           }
@@ -566,17 +642,6 @@ const isSufficientKeyTest = (ctx: ProveContext, test: Node, symbols: ReadonlySet
     }
     return false;
   });
-};
-
-const referencesName = (ts: Ts, node: Node, name: string): boolean => {
-  let found = false;
-  const visit = (n: Node): void => {
-    if (found) return;
-    if (ts.isIdentifier(n) && n.text === name) found = true;
-    ts.forEachChild(n, visit);
-  };
-  visit(node);
-  return found;
 };
 
 /**
@@ -1127,7 +1192,7 @@ export const makeStampProver = (ctx: ProveContext) => {
           `"${textOf(node)}" has type "${checker.typeToString(type)}", which is not a supported primitive key type (string | number | boolean); validate the key explicitly before the stamp`,
         );
       }
-      const initReason = keyInitRefusal(ts, expr, binding as Node);
+      const initReason = keyInitRefusal(ctx, expr, binding as Node);
       if (initReason) return refuse(node, initReason);
       // A guard can only prove the value that reaches the stamp when the
       // binding is IMMUTABLE: a `let` reassigned after the check, or a
