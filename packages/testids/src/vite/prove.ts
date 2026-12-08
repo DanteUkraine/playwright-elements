@@ -411,8 +411,15 @@ const objectLiteralOf = (ctx: ProveContext, expression: Expression, depth = 0): 
   const inner = unwrapped(expression);
   if (ts.isObjectLiteralExpression(inner)) return inner;
   if (ts.isIdentifier(inner)) {
-    const symbol = canonical(checker.getSymbolAtLocation(inner));
-    for (const declaration of symbol?.declarations ?? []) {
+    // In `{ holder }` the name is the SHORTHAND PROPERTY's symbol, not the
+    // variable's: the value is what the member holds, so follow that.
+    const parent = inner.parent;
+    const shorthand =
+      parent && ts.isShorthandPropertyAssignment(parent) && parent.name === inner
+        ? checker.getShorthandAssignmentValueSymbol(parent)
+        : undefined;
+    const symbol = shorthand ?? canonical(checker.getSymbolAtLocation(inner));
+    for (const declaration of canonical(symbol)?.declarations ?? []) {
       if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
         return objectLiteralOf(ctx, declaration.initializer, depth + 1);
       }
@@ -428,7 +435,12 @@ const objectLiteralOf = (ctx: ProveContext, expression: Expression, depth = 0): 
     if (name === undefined) return undefined;
     const literal = objectLiteralOf(ctx, inner.expression, depth + 1);
     for (const property of literal?.properties ?? []) {
-      const key = ts.isPropertyAssignment(property) || ts.isMethodDeclaration(property) ? property.name : undefined;
+      // A SHORTHAND member (`{ holder }`) spells its name on the property too;
+      // skipping it here made `state.holder.run()` resolve to nothing.
+      const key =
+        ts.isPropertyAssignment(property) || ts.isMethodDeclaration(property) || ts.isShorthandPropertyAssignment(property)
+          ? property.name
+          : undefined;
       const spelled = key === undefined ? undefined : ts.isIdentifier(key) ? key.text : ts.isStringLiteralLike(key) ? key.text : undefined;
       if (spelled !== name) continue;
       if (ts.isPropertyAssignment(property)) return objectLiteralOf(ctx, property.initializer, depth + 1);
@@ -459,12 +471,72 @@ const functionOfSymbol = (ctx: ProveContext, symbol: Symbol | undefined, depth: 
   return undefined;
 };
 
-const functionOf = (ctx: ProveContext, expression: Expression, depth = 0): Node | undefined => {
+/**
+ * The last VALUE written into `receiver.name` before `at`, when the receiver is
+ * a binding this file declares: `holder.render = render` decides what
+ * `holder.render()` runs, and reading the literal's arrow proved the wrong
+ * function. `undefined` means "the literal is still the value".
+ */
+const lastMemberWrite = (
+  ctx: ProveContext,
+  receiver: Expression,
+  name: string,
+  at: number,
+): Expression | undefined => {
+  const { ts, checker, canonical, unwrapped } = ctx;
+  const base = unwrapped(receiver);
+  if (!ts.isIdentifier(base)) return undefined;
+  const symbol = canonical(checker.getSymbolAtLocation(base));
+  if (!symbol) return undefined;
+  const source = base.getSourceFile();
+  let found: Expression | undefined;
+  let foundAt = -1;
+  const visit = (node: Node): void => {
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
+    ) {
+      const left = node.left;
+      const written = ts.isPropertyAccessExpression(left)
+        ? left.name.text
+        : ts.isStringLiteralLike(left.argumentExpression)
+          ? left.argumentExpression.text
+          : undefined;
+      const target = unwrapped(left.expression);
+      if (written === name && ts.isIdentifier(target) && canonical(checker.getSymbolAtLocation(target)) === symbol) {
+        const start = node.getStart(source);
+        if (start < at && start > foundAt) {
+          found = node.right;
+          foundAt = start;
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+};
+
+/**
+ * The function an expression DENOTES - the declaration, not the name it is
+ * reached by, and the value the member holds at the CALL, not the arrow the
+ * literal first spelled.
+ */
+const functionOf = (ctx: ProveContext, expression: Expression, depth = 0, at = Number.POSITIVE_INFINITY): Node | undefined => {
   if (depth > MAX_DEPTH) return undefined;
   const { ts, checker, unwrapped } = ctx;
   const inner = unwrapped(expression);
   if (ts.isArrowFunction(inner) || ts.isFunctionExpression(inner) || ts.isFunctionDeclaration(inner) || ts.isMethodDeclaration(inner)) {
     return inner;
+  }
+  // `holder.run.bind(holder)` denotes the function it binds.
+  if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression)) {
+    const method = inner.expression.name.text;
+    if (method === 'bind' || method === 'call' || method === 'apply') {
+      return functionOf(ctx, inner.expression.expression, depth + 1, at);
+    }
+    return undefined;
   }
   if (ts.isIdentifier(inner)) {
     // In `{ render }` the identifier is the SHORTHAND PROPERTY's symbol, not
@@ -484,6 +556,10 @@ const functionOf = (ctx: ProveContext, expression: Expression, depth = 0): Node 
         ? inner.argumentExpression.text
         : undefined;
     if (name === undefined) return undefined;
+    // The member holds what the last write put there: `holder.render = render`
+    // decides what `holder.render()` runs.
+    const written = lastMemberWrite(ctx, inner.expression, name, at);
+    if (written) return functionOf(ctx, written, depth + 1, at);
     const literal = objectLiteralOf(ctx, inner.expression, depth + 1);
     for (const property of literal?.properties ?? []) {
       if (ts.isMethodDeclaration(property)) {
@@ -556,7 +632,7 @@ const keyInitRefusal = (ctx: ProveContext, stamp: Node, binding: Node): string |
         if (ts.isCallExpression(n) && n.getStart(source) < declPos) {
           // The callee is the closure itself - directly, through an alias, or
           // through a member that holds it (`holder.run()`, `holder['run']()`).
-          if (functionOf(ctx, n.expression) === stampFn) {
+          if (functionOf(ctx, n.expression, 0, n.getStart(source)) === stampFn) {
             calledEarly = true;
             return;
           }
