@@ -593,10 +593,11 @@ const props: Record<string, string> = { title: "safe" };
 function decorate(obj: Record<string, string>, name: string) { obj[name] = "spread-argument"; }
 const args = [props, key] as const;
 decorate(...args);`))).toEqual(['UNSAFE_SPREAD']);
-    // A hole before the object moves it to an index the analysis cannot name.
+    // A hole before the object moves it to an index the analysis cannot name,
+    // and a callee that writes through its rest array can hit it.
     expect(codes(spread(`const key = ${RUNTIME_KEY};
 const props: Record<string, string> = { title: "safe" };
-function decorate(...items: unknown[]) { void items; }
+function decorate(...items: unknown[]) { (items[items.length - 1] as Record<string, string>)[key] = "spread-argument"; }
 const tail: unknown[] = [];
 decorate(...tail, props, key);`))).toEqual(['UNSAFE_SPREAD']);
     // The same tuple into a callee that only reads stays provable.
@@ -1485,6 +1486,25 @@ function decorate(input?: Record<string, string>) {
   if ((input || {}) && input) input.title = "safe-update";
 }
 decorate(props);`))).toEqual([]);
+  });
+
+  test('a parameter discarded by `void` is read, not handed on', () => {
+    // `void _unused;` is how a parameter says it is deliberately unused: the
+    // value is evaluated and dropped, so the spread object reaches nothing.
+    expect(codes(spread(`${head}
+const prefix: [number?] = [42];
+function decorate(target: Record<string, string> | number | undefined, _unused?: unknown) {
+  if (target && typeof target === "object") target.title = "safe-update";
+  void _unused;
+}
+decorate(...prefix, props);`))).toEqual([]);
+    // The control: RETURNING the same parameter is a handoff again.
+    expect(codes(spread(`${head}
+function decorate(_value?: Record<string, string>) {
+  return _value;
+}
+decorate(props);
+void decorate;`))).toEqual(['UNSAFE_SPREAD']);
   });
 });
 
