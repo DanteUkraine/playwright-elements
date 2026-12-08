@@ -1639,6 +1639,9 @@ const parameterWritesOf = (
     // EXPRESSION ITSELF is tested: `const target = input || {}` stores `input`.
     if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) return true;
     if (ts.isTypeOfExpression(parent)) return true;
+    // `void obj` evaluates the value and DISCARDS it - `void _unused;` is how a
+    // parameter says it is deliberately unused, so it is a read like `typeof`.
+    if (ts.isVoidExpression(parent)) return true;
     return testedUse(node) || (ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === node));
   };
 
