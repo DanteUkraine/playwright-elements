@@ -472,58 +472,12 @@ const functionOfSymbol = (ctx: ProveContext, symbol: Symbol | undefined, depth: 
 };
 
 /**
- * The last VALUE written into `receiver.name` before `at`, when the receiver is
- * a binding this file declares: `holder.render = render` decides what
- * `holder.render()` runs, and reading the literal's arrow proved the wrong
- * function. `undefined` means "the literal is still the value".
- */
-const lastMemberWrite = (
-  ctx: ProveContext,
-  receiver: Expression,
-  name: string,
-  at: number,
-): Expression | undefined => {
-  const { ts, checker, canonical, unwrapped } = ctx;
-  const base = unwrapped(receiver);
-  if (!ts.isIdentifier(base)) return undefined;
-  const symbol = canonical(checker.getSymbolAtLocation(base));
-  if (!symbol) return undefined;
-  const source = base.getSourceFile();
-  let found: Expression | undefined;
-  let foundAt = -1;
-  const visit = (node: Node): void => {
-    if (
-      ts.isBinaryExpression(node) &&
-      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
-    ) {
-      const left = node.left;
-      const written = ts.isPropertyAccessExpression(left)
-        ? left.name.text
-        : ts.isStringLiteralLike(left.argumentExpression)
-          ? left.argumentExpression.text
-          : undefined;
-      const target = unwrapped(left.expression);
-      if (written === name && ts.isIdentifier(target) && canonical(checker.getSymbolAtLocation(target)) === symbol) {
-        const start = node.getStart(source);
-        if (start < at && start > foundAt) {
-          found = node.right;
-          foundAt = start;
-        }
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
-  return found;
-};
-
-/**
  * The function an expression DENOTES - the declaration, not the name it is
- * reached by, and the value the member holds at the CALL, not the arrow the
- * literal first spelled.
+ * reached by. A member is the value its literal spells; a value the literal no
+ * longer holds (an assignment after it) is NOT resolved here, because reading
+ * one write cannot prove what the member holds at the call.
  */
-const functionOf = (ctx: ProveContext, expression: Expression, depth = 0, at = Number.POSITIVE_INFINITY): Node | undefined => {
+const functionOf = (ctx: ProveContext, expression: Expression, depth = 0): Node | undefined => {
   if (depth > MAX_DEPTH) return undefined;
   const { ts, checker, unwrapped } = ctx;
   const inner = unwrapped(expression);
@@ -534,7 +488,7 @@ const functionOf = (ctx: ProveContext, expression: Expression, depth = 0, at = N
   if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression)) {
     const method = inner.expression.name.text;
     if (method === 'bind' || method === 'call' || method === 'apply') {
-      return functionOf(ctx, inner.expression.expression, depth + 1, at);
+      return functionOf(ctx, inner.expression.expression, depth + 1);
     }
     return undefined;
   }
@@ -556,10 +510,8 @@ const functionOf = (ctx: ProveContext, expression: Expression, depth = 0, at = N
         ? inner.argumentExpression.text
         : undefined;
     if (name === undefined) return undefined;
-    // The member holds what the last write put there: `holder.render = render`
-    // decides what `holder.render()` runs.
-    const written = lastMemberWrite(ctx, inner.expression, name, at);
-    if (written) return functionOf(ctx, written, depth + 1, at);
+    // Only the literal: a member some assignment overwrites has no provable
+    // value, and `memberWritten` below is what refuses those calls.
     const literal = objectLiteralOf(ctx, inner.expression, depth + 1);
     for (const property of literal?.properties ?? []) {
       if (ts.isMethodDeclaration(property)) {
@@ -581,6 +533,108 @@ const functionOf = (ctx: ProveContext, expression: Expression, depth = 0, at = N
     return undefined;
   }
   return undefined;
+};
+
+/**
+ * True when any assignment or delete in this file targets `receiver.name`. The
+ * member then holds a value this analysis cannot name: `holder.render = () => …
+ * <h1>Safe</h1>` decides what `holder.render()` runs, and a write inside a
+ * branch - or inside a function nobody calls - still says nothing about the
+ * value at the call, so the call target stays unproven.
+ */
+const memberWritten = (ctx: ProveContext, receiver: Expression, name: string): boolean => {
+  const { ts, checker, canonical, unwrapped } = ctx;
+  const base = unwrapped(receiver);
+  const symbol = ts.isIdentifier(base) ? canonical(checker.getSymbolAtLocation(base)) : undefined;
+  const source = receiver.getSourceFile();
+  let written = false;
+  const visit = (node: Node): void => {
+    if (written) return;
+    const target =
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+        ? node.left
+        : ts.isDeleteExpression(node)
+          ? node.expression
+          : undefined;
+    if (target && (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target))) {
+      const spelled = ts.isPropertyAccessExpression(target)
+        ? target.name.text
+        : ts.isStringLiteralLike(target.argumentExpression)
+          ? target.argumentExpression.text
+          : undefined;
+      if (spelled === name) {
+        const owner = unwrapped(target.expression);
+        // The same binding when both sides are identifiers; a longer chain
+        // (`state.holder.run`) leaves only the name to match on.
+        written = symbol === undefined || !ts.isIdentifier(owner) || canonical(checker.getSymbolAtLocation(owner)) === symbol;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return written;
+};
+
+/**
+ * Whether a call may run `stampFn` before the key binding is initialized.
+ *
+ * `yes` is a call this file proves reaches the closure. `no` is a call to a
+ * DIFFERENT function: another local declaration, an import, a parameter, or a
+ * member whose literal spells something else and which nothing overwrites.
+ * `unknown` is everything else - a member some write can replace, `.bind()`,
+ * a conditional, a call result - because an unprovable target cannot rule the
+ * closure out.
+ */
+const callsStampFn = (ctx: ProveContext, callee: Expression, stampFn: Node): 'yes' | 'no' | 'unknown' => {
+  const { ts, checker, canonical, unwrapped } = ctx;
+  const inner = unwrapped(callee);
+  const resolved = functionOf(ctx, inner);
+  // A member: the value its literal spells only counts when nothing writes it.
+  if (ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) {
+    if (resolved === stampFn) return 'yes';
+    if (!resolved) return 'unknown';
+    const name = ts.isPropertyAccessExpression(inner)
+      ? inner.name.text
+      : ts.isStringLiteralLike(inner.argumentExpression)
+        ? inner.argumentExpression.text
+        : undefined;
+    return name !== undefined && memberWritten(ctx, inner.expression, name) ? 'unknown' : 'no';
+  }
+  // A direct reference to the closure, by symbol.
+  if (resolved === stampFn) return 'yes';
+  // A value with no call signature cannot be the closure: `retryId(key)` is an
+  // ID factory, not the stamping function.
+  const type = checker.getTypeAtLocation(inner);
+  const loose = type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown);
+  if (!loose && type.getCallSignatures().length === 0) return 'no';
+  // A proven different function.
+  if (resolved) return 'no';
+  // A binding declared in THIS file that resolves to no function literal could
+  // still hold the closure (a conditional, a hoisted `var`); an import, a
+  // parameter or a value from another module is a different function.
+  if (ts.isIdentifier(inner)) {
+    const source = inner.getSourceFile();
+    const symbol = canonical(checker.getSymbolAtLocation(inner));
+    let local = false;
+    for (const declaration of symbol?.declarations ?? []) {
+      if (!ts.isVariableDeclaration(declaration) || !declaration.initializer) continue;
+      const init = unwrapped(declaration.initializer);
+      // A builder call yields an ID or an ID factory, never the stamping
+      // function: `retryId(key)` cannot run the closure.
+      const helper = ts.isCallExpression(init) && !init.questionDotToken ? ctx.resolveHelper(init.expression) : undefined;
+      if (helper && BUILDER_HELPERS.has(helper)) return 'no';
+      if (declaration.getSourceFile() === source) local = true;
+    }
+    const declaredHere =
+      local ||
+      symbol?.declarations?.some(
+        (declaration) => declaration.getSourceFile() === source && (ts.isFunctionDeclaration(declaration) || ts.isBindingElement(declaration)),
+      ) === true;
+    return declaredHere ? 'unknown' : 'no';
+  }
+  return 'unknown';
 };
 
 /**
@@ -608,7 +662,6 @@ const keyInitRefusal = (ctx: ProveContext, stamp: Node, binding: Node): string |
     const name = functionNameOf(ts, stampFn);
     if (name) {
       const declBody = (declFn as { body?: Node }).body ?? declFn;
-      let calledEarly = false;
       /**
        * True when the expression mentions the closure ANYWHERE - a direct
        * reference, a member that holds it, a call inside a callback literal.
@@ -627,29 +680,38 @@ const keyInitRefusal = (ctx: ProveContext, stamp: Node, binding: Node): string |
         });
         return found;
       };
+      // An object, not a local: the assignments happen inside `visit`, and a
+      // narrowed local would read as the initializer after the walk.
+      const state: { verdict: 'no' | 'maybe' | 'yes' } = { verdict: 'no' };
       const visit = (n: Node): void => {
-        if (calledEarly) return;
+        if (state.verdict === 'yes') return;
         if (ts.isCallExpression(n) && n.getStart(source) < declPos) {
-          // The callee is the closure itself - directly, through an alias, or
-          // through a member that holds it (`holder.run()`, `holder['run']()`).
-          if (functionOf(ctx, n.expression, 0, n.getStart(source)) === stampFn) {
-            calledEarly = true;
+          // The callee is the closure itself, or a target this file cannot name:
+          // a member some write replaces, `.bind()`, a conditional, a call
+          // result. An unprovable target cannot rule the closure out.
+          const target = callsStampFn(ctx, n.expression, stampFn);
+          if (target === 'yes') {
+            state.verdict = 'yes';
             return;
           }
+          if (target === 'unknown') state.verdict = 'maybe';
           // … or the closure PASSED INTO another call (`invoke(render)`): a
           // synchronous callback runs it just the same, and the narrow
           // contract cannot prove when - so any early argument reference
           // refuses.
           if (n.arguments.some((argument) => mentionsClosure(argument))) {
-            calledEarly = true;
+            state.verdict = 'yes';
             return;
           }
         }
         ts.forEachChild(n, visit);
       };
       visit(declBody as Node);
-      if (calledEarly) {
-        return `the stamp sits inside "${name}", which is called before the key binding is initialized - the E2E lane would throw a ReferenceError from the temporal dead zone while production strips the stamp; initialize the key before the call`;
+      if (state.verdict === 'yes') {
+        return `the stamp sits inside "${name}", which is called before the key binding is initialized - the E2E lane would throw a ReferenceError from the temporal dead zone while production strips the stamp; pass the prepared key as a parameter (function ${name}(key: string), called as ${name}(key)) so the key exists before the stamp runs`;
+      }
+      if (state.verdict === 'maybe') {
+        return `the stamp sits inside "${name}", and a call before the key binding is initialized goes through a member, an alias, a branch or bind(), so this build cannot prove it does not run "${name}" first; the E2E lane would throw a ReferenceError from the temporal dead zone while production strips the stamp - pass the prepared key as a parameter (function ${name}(key: string), called as ${name}(key))`;
       }
       return undefined;
     }

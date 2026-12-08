@@ -425,6 +425,33 @@ const staticElementKey = (
   return constLiteralText(ts, checker, inner);
 };
 
+/**
+ * A value that cannot hold the reserved attribute: a string, number, boolean,
+ * nullish, enum or never - alone or as a union of those. `any`/`unknown` are NOT
+ * primitive here: they can be an object.
+ */
+const isPrimitiveValue = (ts: TsApi, type: Type): boolean => {
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
+  const parts = (type as unknown as { types?: Type[] }).types ?? [type];
+  return parts.every(
+    (part) =>
+      (part.flags &
+        (ts.TypeFlags.String |
+          ts.TypeFlags.StringLiteral |
+          ts.TypeFlags.Number |
+          ts.TypeFlags.NumberLiteral |
+          ts.TypeFlags.Boolean |
+          ts.TypeFlags.BooleanLiteral |
+          ts.TypeFlags.Enum |
+          ts.TypeFlags.EnumLiteral |
+          ts.TypeFlags.Null |
+          ts.TypeFlags.Undefined |
+          ts.TypeFlags.Void |
+          ts.TypeFlags.Never)) !==
+      0,
+  );
+};
+
 /** A write that can put the policed attribute into an object a spread reads. */
 export interface SpreadMutation {
   /** `raw` names the attribute; `written` cannot be excluded at all. */
@@ -2143,53 +2170,13 @@ export function analyzeStamps(
   };
 
   /**
-   * The object literal a spread expression statically denotes, if any: an inline
-   * literal, or one reached through a `const` binding (aliases included), plus
-   * the declarations along that chain - the innermost one OWNS the literal and
-   * is where a later write is looked for. A runtime-computed spread stays
-   * unresolved.
-   */
-  const objectLiteralOf = (
-    expression: import('typescript').Expression,
-    depth = 0,
-  ): { literal: import('typescript').ObjectLiteralExpression; declarations: import('typescript').VariableDeclaration[] } | undefined => {
-    if (depth > 4) return undefined;
-    const inner = unwrapExpression(ts, expression);
-    if (ts.isObjectLiteralExpression(inner)) return { literal: inner, declarations: [] };
-    if (!ts.isIdentifier(inner)) return undefined;
-    if (!checker) {
-      // No program behind this module (a file Vite bundles though no tsconfig
-      // includes it), so the symbol cannot be resolved. The name must then mean
-      // ONE thing in the file: a name declared exactly once has a single
-      // binding, so its literal is the one this spread reads. A repeated name
-      // (a component parameter `props` beside a module-level `const props`, a
-      // `let` in another block) cannot be resolved without a checker - reading
-      // the const for it judged the spread by a literal it never reads, so the
-      // spread stays opaque and is refused instead.
-      const declarations = declarationsNamedIn(ts, sourceFile, inner.text);
-      if (declarations.length !== 1) return undefined;
-      const only = declarations[0];
-      if (!ts.isVariableDeclaration(only) || !only.initializer) return undefined;
-      if (!ts.isVariableDeclarationList(only.parent) || (only.parent.flags & ts.NodeFlags.Const) === 0) return undefined;
-      const resolved = objectLiteralOf(only.initializer, depth + 1);
-      return resolved && { ...resolved, declarations: [...resolved.declarations, only] };
-    }
-    const symbol = checker.getSymbolAtLocation(inner);
-    const declaration = symbol?.declarations?.[0] ?? symbol?.valueDeclaration;
-    if (!declaration || !ts.isVariableDeclaration(declaration)) return undefined;
-    if (!ts.isVariableDeclarationList(declaration.parent) || (declaration.parent.flags & ts.NodeFlags.Const) === 0) return undefined;
-    if (!declaration.initializer) return undefined;
-    const resolved = objectLiteralOf(declaration.initializer, depth + 1);
-    return resolved && { ...resolved, declarations: [...resolved.declarations, declaration] };
-  };
-
-  /**
-   * One JSX spread on a DOM element, judged the way the strict lane judges it:
-   * a spread can carry the reserved attribute under a runtime-computed key, and
-   * no artifact scan can see a name built at render time, so only a spread the
-   * analysis can read key by key - or the verified forwarding helper - is
-   * accepted there. On a component an opaque spread stays ordinary forwarding;
-   * a key the analysis CAN read must still not be the attribute.
+   * One JSX spread on a DOM element. In production the stamp is gone, so this
+   * spread is the only thing left that could write the attribute - and no
+   * artifact scan can see a name built at render time. Only three shapes are
+   * PROVEN here: an inline object literal with statically known keys, a local
+   * `const` whose every use is a spread, and the verified helper. Everything
+   * else is `unproven`, with the two documented migrations in the message. A
+   * spread on a component stays ordinary prop forwarding.
    */
   type SpreadVerdict =
     | { readonly kind: 'ok' }
@@ -2197,8 +2184,7 @@ export function analyzeStamps(
     | { readonly kind: 'computed'; readonly node: Node }
     | { readonly kind: 'helper'; readonly node: Node }
     | { readonly kind: 'optional'; readonly node: Node }
-    | { readonly kind: 'written'; readonly node: Node }
-    | { readonly kind: 'opaque'; readonly node: Node };
+    | { readonly kind: 'unproven'; readonly node: Node; readonly why: 'binding' | 'opaque'; readonly name?: string };
 
   const classifyLiteral = (
     literal: import('typescript').ObjectLiteralExpression,
@@ -2225,12 +2211,152 @@ export function analyzeStamps(
     return { kind: 'ok' };
   };
 
+  /**
+   * Every reference to a symbol except its declaration. The shape of these uses
+   * is the whole proof for a `const` spread: a binding says nothing about what
+   * happens to the object afterwards, the uses do.
+   */
+  const usesOf = (symbol: import('typescript').Symbol | undefined, name: string): Node[] => {
+    const uses: Node[] = [];
+    /**
+     * The binding a reference resolves to. In `{ props }` the identifier is the
+     * SHORTHAND PROPERTY's symbol, not the variable's - reading it kept every
+     * `const holder = { props }` container out of the use list, so a write
+     * through the member looked like a clean spread.
+     */
+    const symbolAt = (node: import('typescript').Identifier): import('typescript').Symbol | undefined => {
+      const parent = node.parent;
+      if (parent && ts.isShorthandPropertyAssignment(parent) && parent.name === node) {
+        return checker?.getShorthandAssignmentValueSymbol(parent) ?? checker?.getSymbolAtLocation(node);
+      }
+      // `export { props }` names an EXPORT alias; the object it hands on is the
+      // local binding behind it.
+      if (parent && ts.isExportSpecifier(parent)) return checker?.getExportSpecifierLocalTargetSymbol(parent);
+      return checker?.getSymbolAtLocation(node);
+    };
+    const scan = (node: Node): void => {
+      if (!ts.isIdentifier(node) || node.text !== name || isBindingName(ts, node)) {
+        ts.forEachChild(node, scan);
+        return;
+      }
+      // With a checker the symbol decides; without one the caller has already
+      // proved the name means a single binding, so the text is that binding.
+      if (symbol === undefined || symbolAt(node) === symbol) uses.push(node);
+      ts.forEachChild(node, scan);
+    };
+    scan(sourceFile);
+    return uses;
+  };
+
+  /**
+   * A reference read only as a spread: `{...obj}` in JSX or inside a literal,
+   * or a read of one of its PRIMITIVE members (`props.title` in the text of the
+   * element). A primitive cannot be written back into the object, so the read
+   * is data; anything object-valued stays unproven, because that value can be
+   * written under a runtime key.
+   */
+  const spreadRead = (node: Node): boolean => {
+    const parent = node.parent;
+    if (parent === undefined) return false;
+    if (ts.isJsxSpreadAttribute(parent) && parent.expression === node) return true;
+    if (ts.isSpreadAssignment(parent) && parent.expression === node) return true;
+    if (!ts.isPropertyAccessExpression(parent) && !ts.isElementAccessExpression(parent)) return false;
+    if (parent.expression !== node) return false;
+    const owner = parent.parent;
+    const written =
+      owner !== undefined &&
+      ((ts.isBinaryExpression(owner) &&
+        owner.left === parent &&
+        owner.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        owner.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+        ts.isDeleteExpression(owner) ||
+        // A member that is CALLED hands the object to the callee as its
+        // receiver (`props.assign(…)`): the callee can write through `this`,
+        // and an index signature makes the read look like a primitive.
+        (ts.isCallExpression(owner) && owner.expression === parent));
+    if (written || !checker) return false;
+    return isPrimitiveValue(ts, checker.getTypeAtLocation(parent));
+  };
+
+  /**
+   * The one write an unproven object still spells out: `props['data-testid'] = …`
+   * (any case spelling) names the attribute statically, so it is `RAW_ATTRIBUTE`
+   * and not the generic "cannot prove this object" verdict. A read of the same
+   * key is not a write and stays unproven.
+   */
+  const explicitAttributeWrite = (symbol: import('typescript').Symbol | undefined, name: string): Node | undefined => {
+    const policed = attribute.toLowerCase();
+    for (const use of usesOf(symbol, name)) {
+      const parent = use.parent;
+      if (!parent) continue;
+      const key =
+        ts.isPropertyAccessExpression(parent) && parent.expression === use
+          ? parent.name.text
+          : ts.isElementAccessExpression(parent) && parent.expression === use
+            ? staticElementKey(ts, checker, parent.argumentExpression)
+            : undefined;
+      if (key === undefined || key.toLowerCase() !== policed) continue;
+      const owner = parent.parent;
+      const written =
+        owner !== undefined &&
+        ((ts.isBinaryExpression(owner) &&
+          owner.left === parent &&
+          owner.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          owner.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+          ts.isDeleteExpression(owner));
+      if (written) return ts.isPropertyAccessExpression(parent) ? parent.name : (parent as import('typescript').ElementAccessExpression).argumentExpression;
+    }
+    return undefined;
+  };
+
+  /**
+   * The object literal a spread is PROVEN to render: an inline literal, or a
+   * local `const` initialized with one whose every OTHER use is a spread read.
+   * `const props = {…}` is not a proof of immutability - passing it to a call,
+   * assigning it to an alias, writing through a member or exporting it all keep
+   * the attribute reachable at runtime, and none of those leave a trace the
+   * artifact scan could see.
+   */
+  const provenLiteral = (
+    expression: import('typescript').Expression,
+    depth: number,
+  ): import('typescript').ObjectLiteralExpression | undefined => {
+    if (depth > 4) return undefined;
+    const node = unwrapExpression(ts, expression);
+    if (ts.isObjectLiteralExpression(node)) return node;
+    if (!ts.isIdentifier(node)) return undefined;
+    let declaration: import('typescript').VariableDeclaration | undefined;
+    let uses: Node[];
+    if (checker) {
+      const symbol = checker.getSymbolAtLocation(node);
+      const owner = symbol?.valueDeclaration;
+      if (!symbol || !owner || !ts.isVariableDeclaration(owner)) return undefined;
+      declaration = owner;
+      uses = usesOf(symbol, node.text);
+    } else {
+      // A module outside every tsconfig has no symbol to resolve: the name must
+      // then mean ONE thing in the file, or the spread stays opaque.
+      const declarations = declarationsNamedIn(ts, sourceFile, node.text);
+      if (declarations.length !== 1) return undefined;
+      const only = declarations[0];
+      if (!ts.isVariableDeclaration(only)) return undefined;
+      declaration = only;
+      uses = usesOf(undefined, node.text);
+    }
+    if (!declaration.initializer) return undefined;
+    if (!ts.isVariableDeclarationList(declaration.parent) || (declaration.parent.flags & ts.NodeFlags.Const) === 0) {
+      return undefined;
+    }
+    if (!uses.every(spreadRead)) return undefined;
+    return provenLiteral(declaration.initializer, depth + 1);
+  };
+
   const classifySpread = (
     expression: import('typescript').Expression,
     dom: boolean,
     depth = 0,
   ): SpreadVerdict => {
-    if (depth > 4) return dom ? { kind: 'opaque', node: expression } : { kind: 'ok' };
+    if (depth > 4) return dom ? { kind: 'unproven', node: expression, why: 'opaque' } : { kind: 'ok' };
     const node = unwrapExpression(ts, expression);
     if (ts.isCallExpression(node) && isForwardHelperSymbol(ts, checker, node.expression)) {
       // Only `omitTestIdAttribute(props)` is the verified form: the adapter
@@ -2254,24 +2380,19 @@ export function analyzeStamps(
       return node.questionDotToken ? { kind: 'optional', node } : { kind: 'helper', node };
     }
     if (ts.isObjectLiteralExpression(node)) return classifyLiteral(node, dom, depth);
-    const resolved = objectLiteralOf(node);
-    if (resolved) {
-      const literal = classifyLiteral(resolved.literal, dom, depth);
-      if (literal.kind !== 'ok') return literal;
-      // The literal is only the STARTING value: a write after the declaration
-      // (through the binding or any alias of it) decides what renders.
-      const owner = resolved.declarations[0];
-      if (owner) {
-        // Macro mode refuses an object that leaves the analyzer's sight: a call
-        // that receives it, or a mutator whose key cannot be read, writes a key
-        // this module never spells, and no artifact scan can see a name built
-        // at render time.
-        const mutation = findSpreadMutation(ts, checker, sourceFile, owner, attribute, { calls: true });
-        if (mutation) return { kind: mutation.kind, node: mutation.node };
-      }
-      return { kind: 'ok' };
+    const literal = provenLiteral(node, depth);
+    if (literal) return classifyLiteral(literal, dom, depth);
+    // A component keeps ordinary prop forwarding: what it renders is judged on
+    // its own JSX. A DOM element is where the attribute lands, so an unproven
+    // object there is refused with both migrations.
+    if (!dom) return { kind: 'ok' };
+    if (ts.isIdentifier(node)) {
+      const symbol = checker?.getSymbolAtLocation(node);
+      const spelled = explicitAttributeWrite(symbol, node.text);
+      if (spelled) return { kind: 'raw', node: spelled };
+      return { kind: 'unproven', node, why: 'binding', name: node.text };
     }
-    return dom ? { kind: 'opaque', node } : { kind: 'ok' };
+    return { kind: 'unproven', node, why: 'opaque' };
   };
 
   const reportSpread = (verdict: SpreadVerdict): void => {
@@ -2307,19 +2428,17 @@ export function analyzeStamps(
       );
       return;
     }
-    if (verdict.kind === 'written') {
+    if (verdict.kind === 'unproven') {
+      const what =
+        verdict.why === 'binding' && verdict.name !== undefined
+          ? checker || declarationsNamedIn(ts, sourceFile, verdict.name).length === 1
+            ? `${JSON.stringify(verdict.name)} is not proven here: a local const only counts when its initializer is an object literal with statically known keys AND every other use of it is a spread. Passing it to a call, assigning it to an alias, writing through a member or exporting it keeps ${JSON.stringify(attribute)} reachable at render time, and a name built at render time is invisible to the artifact scan`
+            : `a spread of the name ${JSON.stringify(verdict.name)} is not proven here: this module is outside every tsconfig the build analyzed, so its symbol cannot be resolved and the object's keys cannot be read`
+          : `${JSON.stringify(verdict.node.getText(sourceFile))} is not an inline object literal, so macro mode cannot read its keys`;
       error(
         'UNSAFE_SPREAD',
         verdict.node,
-        `${JSON.stringify(verdict.node.getText(sourceFile))} writes into an object this spread reads after its declaration, under a key the analysis cannot exclude, so the literal the object started as is not what the element renders; build the object whole, or strip the reserved key with {...omitTestIdAttribute(props)}`,
-      );
-      return;
-    }
-    if (verdict.kind === 'opaque') {
-      error(
-        'UNSAFE_SPREAD',
-        verdict.node,
-        `an opaque spread here can carry ${JSON.stringify(attribute)} under a runtime-computed key, and macro mode cannot exclude it (HTML lowercases attribute names, so binding out one case variant is not enough); enumerate the props explicitly ({...{ id: props.id }}), strip the reserved key with the verified helper ({...omitTestIdAttribute(props)} - the adapter forces it to remove the attribute in production), or forward through a component`,
+        `${what}. Enumerate the props the element needs ({...{ id: props.id }}), or strip the reserved key with the verified helper ({...omitTestIdAttribute(props)} from @playwright-elements/testids/strippable - the adapter forces the removal in production and keeps the stamp in E2E)`,
       );
     }
   };
