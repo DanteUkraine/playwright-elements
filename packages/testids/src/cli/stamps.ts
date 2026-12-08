@@ -943,22 +943,6 @@ const sameHolds = (
   return left.unnamed.every((reach) => right.unnamed.some((other) => sameReach(reach, other, seen, depth + 1)));
 };
 
-/**
- * True when a container can still hand the object to code that receives it:
- * under a member the analysis names, or under any member when it cannot name
- * them all. An empty literal stores nothing, so it reaches nothing.
- */
-const carriesObject = (reach: Reach, seen: Set<unknown> = new Set()): boolean => {
-  if (reach.self === true || reach.unknown === true) return true;
-  const holds = reach.holds;
-  if (!holds) return false;
-  if (holds.opaque) return true;
-  if (seen.has(holds)) return false;
-  seen.add(holds);
-  for (const member of holds.named.values()) if (carriesObject(member, seen)) return true;
-  for (const member of holds.unnamed) if (carriesObject(member, seen)) return true;
-  return false;
-};
 
 /**
  * Copies every member of `source` the map does not already store into `target`;
@@ -1290,453 +1274,9 @@ const referenceModelOf = (
   return model;
 };
 
-/**
- * The type NODE that declares an expression's tuple shape: its annotation, or
- * the assertion its initializer carries (`const args = [props, ...rest] as
- * const`). The resolved TYPE cannot say it - every tuple inherits Array's
- * numeric index, so an optional slot and a rest tail look the same there.
- */
-const tupleTypeNodeOf = (
-  ts: TsApi,
-  checker: TypeChecker | undefined,
-  expression: import('typescript').Expression,
-  depth = 0,
-): import('typescript').TypeNode | undefined => {
-  if (depth > 4 || !checker) return undefined;
-  let node = expression;
-  while (ts.isParenthesizedExpression(node)) node = node.expression;
-  if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) return node.type;
-  if (!ts.isIdentifier(node)) return undefined;
-  const symbol = checker.getSymbolAtLocation(node);
-  for (const declaration of symbol?.declarations ?? []) {
-    if (!ts.isVariableDeclaration(declaration)) continue;
-    if (declaration.type) return declaration.type;
-    if (declaration.initializer) return tupleTypeNodeOf(ts, checker, declaration.initializer, depth + 1);
-  }
-  return undefined;
-};
 
-/**
- * The array literal an expression evaluates to, through an identifier and an
- * assertion (`const args = [...rest, props] as const`).
- */
-const arrayLiteralOf = (
-  ts: TsApi,
-  checker: TypeChecker | undefined,
-  expression: import('typescript').Expression,
-  depth = 0,
-): import('typescript').ArrayLiteralExpression | undefined => {
-  if (depth > 4 || !checker) return undefined;
-  const inner = unwrapExpression(ts, expression);
-  if (ts.isArrayLiteralExpression(inner)) return inner;
-  let asserted: import('typescript').Expression = expression;
-  while (ts.isParenthesizedExpression(asserted)) asserted = asserted.expression;
-  if (ts.isAsExpression(asserted) || ts.isSatisfiesExpression(asserted)) {
-    const value = asserted.expression;
-    if (ts.isArrayLiteralExpression(value)) return value;
-  }
-  if (!ts.isIdentifier(inner)) return undefined;
-  const symbol = checker.getSymbolAtLocation(inner);
-  for (const declaration of symbol?.declarations ?? []) {
-    if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
-      return arrayLiteralOf(ts, checker, declaration.initializer, depth + 1);
-    }
-  }
-  return undefined;
-};
 
-/**
- * The width a tuple delivers: the slots it REQUIRES and the slots it can have.
- * A `[number?]` allows 0 or 1, and a `[...T[]]` tail allows any number - the
- * type is a bound, never the delivered count. Reading the maximum as fact
- * checked the wrong parameter: `const prefix: [number?] = [];
- * decorate(...prefix, props)` handed `props` to parameter 0 while the verdict
- * was read at parameter 1, and the build shipped a runtime-built attribute.
- */
-const tupleWidthOf = (
-  ts: TsApi,
-  checker: TypeChecker | undefined,
-  expression: import('typescript').Expression,
-): { min: number; max: number } => {
-  const typeNode = tupleTypeNodeOf(ts, checker, expression);
-  if (typeNode && ts.isTupleTypeNode(typeNode)) {
-    let min = 0;
-    let max = 0;
-    let rest = false;
-    for (const element of typeNode.elements) {
-      const optional = ts.isOptionalTypeNode(element) || (ts.isNamedTupleMember(element) && element.questionToken !== undefined);
-      const dotted = ts.isRestTypeNode(element) || (ts.isNamedTupleMember(element) && element.dotDotDotToken !== undefined);
-      if (dotted) {
-        rest = true;
-        continue;
-      }
-      max += 1;
-      if (!optional) min += 1;
-    }
-    return { min, max: rest ? Number.POSITIVE_INFINITY : max };
-  }
-  // `as const` is a TypeReference named `const`, not a tuple: the literal itself
-  // says whether the values can be enumerated (`[...rest, props]` cannot).
-  const literal = arrayLiteralOf(ts, checker, expression);
-  if (literal) {
-    if (literal.elements.some((element) => ts.isSpreadElement(element))) {
-      return { min: 0, max: Number.POSITIVE_INFINITY };
-    }
-    return { min: literal.elements.length, max: literal.elements.length };
-  }
-  if (!checker) return { min: 0, max: 0 };
-  let min = 0;
-  let max = 0;
-  for (const property of checker.getTypeAtLocation(unwrapExpression(ts, expression)).getProperties()) {
-    if (!/^\d+$/.test(property.name)) continue;
-    const index = Number(property.name) + 1;
-    max = Math.max(max, index);
-    if (!(property.flags & ts.SymbolFlags.Optional)) min = Math.max(min, index);
-  }
-  return { min, max };
-};
 
-/** The largest numeric member a container stores, plus one. */
-const storedLength = (holds: Holds | undefined): number => {
-  if (!holds) return 0;
-  let count = 0;
-  for (const name of holds.named.keys()) if (/^\d+$/.test(name)) count = Math.max(count, Number(name) + 1);
-  return count;
-};
-
-/**
- * The elements of a tuple spread argument (`decorate(...args)`), when the
- * argument is an array literal or a `const` bound to one: the positions the call
- * receives are then known, so the callee's summary still applies.
- */
-const tupleElementsOf = (
-  ts: TsApi,
-  checker: TypeChecker | undefined,
-  expression: import('typescript').Expression,
-  depth = 0,
-): readonly import('typescript').Expression[] | undefined => {
-  if (depth > 4) return undefined;
-  const inner = unwrapExpression(ts, expression);
-  if (ts.isArrayLiteralExpression(inner)) return inner.elements;
-  if (!ts.isIdentifier(inner) || !checker) return undefined;
-  const symbol = checker.getSymbolAtLocation(inner);
-  const declaration = symbol?.declarations?.[0] ?? symbol?.valueDeclaration;
-  if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) return undefined;
-  return tupleElementsOf(ts, checker, declaration.initializer, depth + 1);
-};
-
-/** A write one summarized function performs into one of its parameters. */
-type ParameterWrite = 'raw' | 'unknown';
-
-/**
- * The parameter writes of a function, as call-site argument indexes: `writes`
- * holds the positions written under a key the function spells (or under one it
- * cannot read), and `rest` marks a rest parameter whose writes may hit any
- * argument from `index` on. `unreadable` names positions whose binding this
- * summary cannot follow at all — a destructured parameter writes through its
- * elements without any parameter symbol to map back.
- */
-interface ParameterSummary {
-  readonly writes: Map<number, ParameterWrite>;
-  readonly rest?: { readonly index: number; readonly verdict: ParameterWrite };
-  readonly unreadable?: ReadonlySet<number>;
-}
-
-/**
- * The function a call target denotes, when it is one this program declares:
- * `decorate(…)`, `helpers.decorate(…)` through a namespace import, and the same
- * reached through a re-export. A package import, a dynamic value or a method of
- * an object stays undefined - nothing here proves what it does.
- */
-const callableOf = (
-  ts: TsApi,
-  checker: TypeChecker,
-  callee: import('typescript').Expression,
-): import('typescript').FunctionLikeDeclaration | undefined => {
-  const target = unwrapExpression(ts, callee);
-  const ident = ts.isIdentifier(target)
-    ? target
-    : ts.isPropertyAccessExpression(target) && !target.questionDotToken
-      ? target.name
-      : undefined;
-  if (!ident) return undefined;
-  let symbol = checker.getSymbolAtLocation(ident);
-  if (!symbol) return undefined;
-  if (symbol.flags & ts.SymbolFlags.Alias) {
-    try {
-      symbol = checker.getAliasedSymbol(symbol);
-    } catch {
-      return undefined;
-    }
-  }
-  for (const declaration of symbol.declarations ?? []) {
-    if (
-      ts.isFunctionDeclaration(declaration) ||
-      ts.isFunctionExpression(declaration) ||
-      ts.isArrowFunction(declaration) ||
-      ts.isMethodDeclaration(declaration) ||
-      ts.isConstructorDeclaration(declaration)
-    ) {
-      return declaration;
-    }
-    if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
-      const init = unwrapExpression(ts, declaration.initializer);
-      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return init;
-    }
-  }
-  return undefined;
-};
-
-/**
- * What a call can write into its arguments, read from the callee's own body.
- *
- * A helper that reads its parameter (`read(props)`), or writes only a key it
- * spells (`touch(a) { a.title = … }`), cannot add the policed attribute, so the
- * spread stays provable; one that writes a key it cannot read
- * (`decorate(obj, name) { obj[name] = … }`), hands the parameter to another
- * unresolved call, or returns it, can. `undefined` means the body could not be
- * read at all (an unresolvable callee, a cycle, a package import) and the call
- * is a handoff into code this analysis never sees.
- */
-const parameterWritesOf = (
-  ts: TsApi,
-  checker: TypeChecker | undefined,
-  callee: import('typescript').Expression,
-  attribute: string,
-  depth = 0,
-  visiting: Set<Node> = new Set(),
-): ParameterSummary | undefined => {
-  if (!checker || depth > 4) return undefined;
-  const fn = callableOf(ts, checker, callee);
-  // A cycle re-entered while its own summary is still being computed proves
-  // nothing about this call, so it is a handoff, not an empty summary.
-  if (!fn || visiting.has(fn)) return undefined;
-  const policed = attribute.toLowerCase();
-  /** Parameter symbol -> its argument index, and whether it is the rest one. */
-  const parameters = new Map<unknown, { index: number; rest: boolean }>();
-  /** Positions bound by a pattern (`{ props }`), whose writes have no symbol to follow. */
-  const unreadable = new Set<number>();
-  fn.parameters.forEach((parameter, index) => {
-    if (!ts.isIdentifier(parameter.name)) {
-      unreadable.add(index);
-      return;
-    }
-    const symbol = checker.getSymbolAtLocation(parameter.name);
-    if (symbol) parameters.set(symbol, { index, rest: parameter.dotDotDotToken !== undefined });
-  });
-  /**
-   * True when `node` is the `this` of the summarized function itself. An arrow
-   * inherits the receiver (so the walk continues past it); any other function or
-   * class on the way up has one of its own, and `this` there is not an argument.
-   */
-  const thisOfCallee = (node: Node): boolean => {
-    let current: Node | undefined = node.parent;
-    while (current) {
-      if (ts.isClassLike(current)) return false;
-      if (isFunctionLike(ts, current)) {
-        if (current === fn) return true;
-        if (!ts.isArrowFunction(current)) return false;
-      }
-      current = current.parent;
-    }
-    return false;
-  };
-  const writes = new Map<number, ParameterWrite>();
-  const state: {
-    writes: Map<number, ParameterWrite>;
-    rest?: { index: number; verdict: ParameterWrite };
-    unreadable?: ReadonlySet<number>;
-  } = { writes };
-  if (unreadable.size) state.unreadable = unreadable;
-  const mark = (slot: { index: number; rest: boolean }, verdict: ParameterWrite): void => {
-    if (slot.rest) {
-      if (state.rest?.verdict !== 'raw') state.rest = { index: slot.index, verdict };
-      return;
-    }
-    if (writes.get(slot.index) !== 'raw') writes.set(slot.index, verdict);
-  };
-  const judgeKey = (slot: { index: number; rest: boolean }, key: string | undefined | 'unknown'): void => {
-    if (key === 'unknown') mark(slot, 'unknown');
-    else if (typeof key === 'string' && key.toLowerCase() === policed) mark(slot, 'raw');
-  };
-  /** The argument index when it is a literal (`items[1]`) or a const bound to one. */
-  const elementIndex = (expression: import('typescript').Expression): number | undefined => {
-    const key = staticElementKey(ts, checker, expression);
-    if (key === undefined || !/^\d+$/.test(key)) return undefined;
-    return Number(key);
-  };
-  /** The parameter slot a write target or argument denotes, when it is one. */
-  const slotOf = (expression: import('typescript').Expression | undefined): { index: number; rest: boolean } | undefined => {
-    if (!expression) return undefined;
-    const inner = unwrapExpression(ts, expression);
-    // `this` is the receiver, which is argument 0 of a method call on the object.
-    if (inner.kind === ts.SyntaxKind.ThisKeyword) {
-      return thisOfCallee(inner) ? { index: 0, rest: false } : undefined;
-    }
-    if (ts.isIdentifier(inner)) {
-      const symbol = checker.getSymbolAtLocation(inner);
-      const slot = symbol ? parameters.get(symbol) : undefined;
-      return slot ? { ...slot } : undefined;
-    }
-    // `items[1]` on a rest parameter is the ARGUMENT at restIndex + 1, not a
-    // key of the rest array.
-    if (ts.isElementAccessExpression(inner)) {
-      const base = slotOf(inner.expression);
-      if (base?.rest) {
-        const at = elementIndex(inner.argumentExpression);
-        if (at !== undefined) return { index: base.index + at, rest: false };
-      }
-    }
-    return undefined;
-  };
-  /** True when the expression reads a rest parameter at a runtime index. */
-  const unknownRestOf = (expression: import('typescript').Expression | undefined): { index: number; rest: boolean } | undefined => {
-    if (!expression) return undefined;
-    const inner = unwrapExpression(ts, expression);
-    if (!ts.isElementAccessExpression(inner)) return undefined;
-    const base = slotOf(inner.expression);
-    return base?.rest && elementIndex(inner.argumentExpression) === undefined ? base : undefined;
-  };
-
-  // A callee that reads `arguments` reaches positions its parameter list does
-  // not name, so no argument index bounds it.
-  let usesArguments = false;
-  const scanArguments = (node: Node): void => {
-    if (usesArguments) return;
-    // `foo.arguments` is a property NAME, not the implicit binding.
-    if (
-      ts.isIdentifier(node) &&
-      node.text === 'arguments' &&
-      !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
-    ) {
-      usesArguments = true;
-      return;
-    }
-    ts.forEachChild(node, scanArguments);
-  };
-  if (fn.body) scanArguments(fn.body);
-  if (usesArguments) return undefined;
-
-  /**
-   * True when the reference is used the one way this summary bounds it: as the
-   * base of a property/element access (a read, or a write judged below) or as a
-   * direct argument of a call (judged below). Every other use - `return o`,
-   * `x = o`, `{ o }`, `[o]`, `o === y` - hands the object to code this body does
-   * not own, and the caller may write any key through it.
-   */
-  /**
-   * True when the VALUE of `node` is only inspected: an `if`/loop condition, a
-   * conditional's test, `!x`, `typeof x`, or an operand of `&&`/`||`/`??` that
-   * is itself inspected. `const target = input || {}` is NOT such a position -
-   * the expression evaluates to `input`, and the binding then writes through it.
-   */
-  const testedUse = (node: Node): boolean => {
-    const parent = node.parent;
-    if (!parent) return false;
-    if (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent) || ts.isNonNullExpression(parent)) {
-      return testedUse(parent);
-    }
-    if (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) {
-      return parent.expression === node;
-    }
-    if (ts.isConditionalExpression(parent)) return parent.condition === node;
-    if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) return true;
-    if (ts.isTypeOfExpression(parent)) return true;
-    if (
-      ts.isBinaryExpression(parent) &&
-      (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
-        parent.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
-        parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
-    ) {
-      return testedUse(parent);
-    }
-    return false;
-  };
-  const boundedUse = (node: Node): boolean => {
-    const parent = node.parent;
-    if (!parent) return false;
-    if (
-      (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
-      parent.expression === node
-    ) {
-      return true;
-    }
-    // Truthiness tests (`if (obj) …`, `obj ? … : …`, `!obj`, `typeof obj`) read
-    // the value and hand it nowhere. A logical expression is only safe when the
-    // EXPRESSION ITSELF is tested: `const target = input || {}` stores `input`.
-    if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) return true;
-    if (ts.isTypeOfExpression(parent)) return true;
-    // `void obj` evaluates the value and DISCARDS it - `void _unused;` is how a
-    // parameter says it is deliberately unused, so it is a read like `typeof`.
-    if (ts.isVoidExpression(parent)) return true;
-    return testedUse(node) || (ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === node));
-  };
-
-  visiting.add(fn);
-  const visit = (node: Node): void => {
-    if (ts.isIdentifier(node)) {
-      const symbol = checker.getSymbolAtLocation(node);
-      const slot = symbol ? parameters.get(symbol) : undefined;
-      if (slot && !boundedUse(node)) mark(slot, 'unknown');
-    }
-    // `this` IS the receiver, so handing it on (`return this`, `store(this)`,
-    // `{ receiver: this }`) gives the caller's object to code this body does not
-    // own. A write through it (`this[key] = v`) is judged below by `slotOf`.
-    if (node.kind === ts.SyntaxKind.ThisKeyword && thisOfCallee(node) && !boundedUse(node)) {
-      mark({ index: 0, rest: false }, 'unknown');
-    }
-    // A write through any spelling: `o[k] = v`, `delete o[k]`, a mutator call.
-    if (
-      ts.isBinaryExpression(node) &&
-      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-    ) {
-      const left = node.left;
-      if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) {
-        const slot = slotOf(left.expression);
-        if (slot) {
-          judgeKey(slot, ts.isPropertyAccessExpression(left) ? left.name.text : staticElementKey(ts, checker, left.argumentExpression) ?? 'unknown');
-        } else {
-          // `items[k][name]` can hit any argument from `k` on.
-          const open = unknownRestOf(left.expression);
-          if (open) mark(open, 'unknown');
-        }
-      }
-    }
-    if (ts.isDeleteExpression(node)) {
-      const target = node.expression;
-      if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
-        const slot = slotOf(target.expression);
-        if (slot) judgeKey(slot, ts.isPropertyAccessExpression(target) ? target.name.text : staticElementKey(ts, checker, target.argumentExpression) ?? 'unknown');
-      }
-    }
-    if (ts.isCallExpression(node)) {
-      // An OPTIONAL call is a call: `inner?.(o)` hands the parameter to a body
-      // this summary has to read exactly like `inner(o)` when `inner` exists.
-      // The parameter leaves this body: either the callee's own summary maps
-      // back onto this function's parameters, or it is a handoff.
-      const forwarded = node.arguments
-        .map((argument, index) => ({ index, slot: slotOf(argument) }))
-        .filter((entry): entry is { index: number; slot: { index: number; rest: boolean } } => entry.slot !== undefined);
-      const receiver = ts.isPropertyAccessExpression(node.expression) ? slotOf(node.expression.expression) : undefined;
-      const calleeSummary = forwarded.length || receiver ? parameterWritesOf(ts, checker, node.expression, attribute, depth + 1, visiting) : undefined;
-      for (const entry of forwarded) {
-        const verdict = calleeSummary === undefined ? 'unknown' : calleeSummary.writes.get(entry.index) ?? (entry.slot.rest ? calleeSummary.rest?.verdict : undefined);
-        if (verdict) mark(entry.slot, verdict);
-      }
-      if (receiver) {
-        // A method on the parameter: its own summary maps argument 0 onto the
-        // receiver, anything unresolved could write the receiver outright.
-        const verdict = calleeSummary === undefined ? 'unknown' : calleeSummary.writes.get(0) ?? calleeSummary.rest?.verdict;
-        if (verdict) mark(receiver, verdict);
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(fn.body ?? fn);
-  visiting.delete(fn);
-  return state;
-};
 
 /**
  * A write into a spread object after its declaration: a direct property write,
@@ -1745,30 +1285,18 @@ const parameterWritesOf = (
  * policed attribute; a key computed at runtime (or an assign/defineProperties
  * whose source is opaque) can, so it is refused. The object literal a spread
  * starts as is not what the element renders once anything writes into it.
+ *
+ * A CALL that receives the object is NOT judged here: the macro lane proves a
+ * spread by shape and never reads a callee summary, and the strict lane judges
+ * that shape on the emitted artifact (`RETAINED_ATTRIBUTE`), which is its
+ * published contract. No entry point passes an option, so there is none.
  */
-export interface SpreadMutationOptions {
-  /**
-   * Judge a CALL that receives the spread object — at ANY argument position
-   * (`decorate(props, props, attr)`), through a tuple spread (`decorate(...args)`),
-   * through a container that holds it (`{ props }`), or as a method receiver
-   * (`props.update()`, including a write through `this` in the callee) — as a
-   * write into it. Macro mode passes `true`: the object is handed to a binding
-   * this module never sees, and a key composed at runtime
-   * (`['data','testid'].join(…)`) is invisible to the artifact scan, so the
-   * static rule is the only net. The strict lane leaves it off and judges these
-   * shapes on the emitted artifact (`RETAINED_ATTRIBUTE`), which is its
-   * published contract.
-   */
-  readonly calls?: boolean;
-}
-
 export const findSpreadMutation = (
   ts: TsApi,
   checker: TypeChecker | undefined,
   sourceFile: SourceFile,
   declaration: Node,
   attribute: string,
-  options: SpreadMutationOptions = {},
 ): SpreadMutation | undefined => {
   const model = referenceModelOf(ts, checker, sourceFile, declaration);
   if (!model.self.size) return undefined;
@@ -1794,105 +1322,6 @@ export const findSpreadMutation = (
     // `unknown` means the chain continues past the cap: it may be the object,
     // so the write is judged instead of dropped.
     return reach.self === true || reach.unknown === true;
-  };
-  /**
-   * The positions a call receives the object at: the argument index for a plain
-   * argument, `'container'` when the callee gets a container that holds it (it
-   * can reach the object through the member, so the position is unprovable), and
-   * `spread` when a spread argument may carry it at an index this analysis
-   * cannot name.
-   */
-  const receivedPositions = (
-    call: import('typescript').CallExpression,
-  ): { positions: Map<number, 'self' | 'container'>; spread: boolean } => {
-    const positions = new Map<number, 'self' | 'container'>();
-    let spread = false;
-    /**
-     * The position the NEXT argument lands at. Counting the tuple from zero
-     * made `decorate(false, ...args)` hand `props` to the callee's SECOND
-     * parameter while the verdict was read at the first: the flag was judged,
-     * the object was written, and the spread stayed provable.
-     */
-    let next = 0;
-    /** True once an argument consumed positions this analysis cannot name. */
-    let open = false;
-    const offer = (at: number, reach: Reach): void => {
-      // A container that stores nothing the analysis can follow (`{}`, an
-      // options object) cannot hand the object on, so it is not a position.
-      if (!carriesObject(reach)) return;
-      // An argument after an unnameable spread could be at any position: the
-      // callee's summary cannot be mapped onto it, so the call proves nothing.
-      if (open) {
-        spread = true;
-        return;
-      }
-      positions.set(at, reach.self ? 'self' : 'container');
-    };
-    for (const argument of call.arguments) {
-      if (!ts.isSpreadElement(argument)) {
-        offer(next, reachOf(context, argument));
-        next += 1;
-        continue;
-      }
-      // `decorate(...args)` hands over a tuple: with the elements in hand the
-      // positions are still known, and a nested hole in that tuple is not.
-      const elements = tupleElementsOf(ts, checker, argument.expression);
-      if (!elements) {
-        if (carriesObject(reachOf(context, argument.expression))) spread = true;
-        open = true;
-        continue;
-      }
-      // The elements are what the CALLEE receives, so their reach is read at
-      // the call, not at the literal that first spelled them: `const args =
-      // [{}, key]; args[0] = props; decorate(...args)` hands over `props`, and
-      // reading the initializer kept the empty object the tuple started as.
-      const container = reachOf(context, argument.expression);
-      if (container.holds?.opaque) {
-        if (carriesObject(container)) spread = true;
-        open = true;
-        continue;
-      }
-      // The values the call receives are the ones the ARRAY really holds: what
-      // the model stored (the literal plus every write), floored by the type's
-      // required slots and bounded by what the type allows. A `[number?]`
-      // initialized `[]` delivers NOTHING, so `props` lands on parameter 0 -
-      // reading the type's one slot as fact judged the parameter after it.
-      const width = tupleWidthOf(ts, checker, argument.expression);
-      if (width.max === Number.POSITIVE_INFINITY) {
-        // A rest tail makes the width unknowable: no position is nameable.
-        if (carriesObject(container)) spread = true;
-        open = true;
-        continue;
-      }
-      // The literal's own slots count even when they carry nothing the walk
-      // follows: `[42]` is one argument, and `[]` is none.
-      const total = Math.min(
-        Math.max(elements.length, storedLength(container.holds), width.min),
-        Math.max(width.max, width.min),
-      );
-      let shifted = false;
-      for (let at = 0; at < total; at++) {
-        const element = elements[at];
-        if (element && ts.isSpreadElement(element)) {
-          if (carriesObject(reachOf(context, element.expression))) spread = true;
-          shifted = true;
-        }
-        const reach = container.holds
-          ? readMember(container.holds, String(at))
-          : element && !ts.isSpreadElement(element)
-            ? reachOf(context, element)
-            : {};
-        if (!carriesObject(reach)) continue;
-        if (shifted) {
-          spread = true;
-          continue;
-        }
-        offer(next + at, reach);
-      }
-      if (shifted) open = true;
-      else if (!open) next += total;
-    }
-    return { positions, spread };
   };
   const visit = (node: Node): void => {
     if (found) return;
@@ -1936,61 +1365,7 @@ export const findSpreadMutation = (
         }
       }
       if (assign) found = { kind: 'written', node };
-      if (!found && !mutator && !assign && options.calls) {
-        // Passing the object to a call hands it to a different binding:
-        // `decorate(props, attr)` writes `obj[name]` inside the callee, where
-        // neither the object nor the key is the one written here. The callee's
-        // OWN summary decides: a helper that only reads the object, or writes a
-        // key it spells, cannot add the attribute and keeps the spread
-        // provable; one that writes a key it cannot read, or hands the object
-        // on to code this analysis never sees, can.
-        //
-        // EVERY position is judged: `decorate(props, props, attr)` writes the
-        // second one, and matching only the first argument let that through.
-        const { positions, spread } = receivedPositions(node);
-        // A method call ON the object (`props.update(…)`) can mutate its own
-        // receiver the same way, including through `this` inside the method.
-        const receiver = ts.isPropertyAccessExpression(node.expression)
-          ? reachOf(context, node.expression.expression)
-          : {};
-        const summary =
-          positions.size || spread || carriesObject(receiver)
-            ? parameterWritesOf(ts, checker, node.expression, attribute)
-            : undefined;
-        const verdictAt = (index: number, how: 'self' | 'container'): ParameterWrite | undefined => {
-          // A container is not the object the callee was handed: it can reach it
-          // through the member, so the position proves nothing.
-          if (how === 'container') return 'unknown';
-          if (summary === undefined) return 'unknown';
-          if (summary.unreadable?.has(index)) return 'unknown';
-          return summary.writes.get(index) ?? summary.rest?.verdict;
-        };
-        for (const [index, how] of positions) {
-          const verdict = verdictAt(index, how);
-          if (!verdict) continue;
-          found = { kind: verdict === 'raw' ? 'raw' : 'written', node: node.arguments[index] ?? node };
-          break;
-        }
-        if (!found && spread) found = { kind: 'written', node };
-        // A receiver that stores nothing (`[1, 2].join(…)`, a fresh `{}`) cannot
-        // hand the object on, so its method writes nothing of ours.
-        if (!found && carriesObject(receiver)) {
-          // Only the OBJECT itself keeps its own summary; a container receiver
-          // (`holder.update()`) proves nothing about the member it stores. A
-          // reach that is both is the object, and its member map is the object's
-          // own: the summary decides.
-          const verdict: ParameterWrite | undefined =
-            receiver.self !== true
-              ? 'unknown'
-              : summary === undefined
-                ? 'unknown'
-                : summary.unreadable?.has(0)
-                  ? 'unknown'
-                  : summary.writes.get(0) ?? summary.rest?.verdict;
-          if (verdict === 'raw') found = { kind: 'raw', node: node.expression };
-          else if (verdict === 'unknown') found = { kind: 'written', node: node.expression };
-        }
-      }
+
     }
     ts.forEachChild(node, visit);
   };
@@ -2249,32 +1624,91 @@ export function analyzeStamps(
   };
 
   /**
+   * True when `owner` CONSUMES `target` as a write: an assignment, a delete, an
+   * update expression, or the head of a `for…of`/`for…in`. A position the
+   * language writes through is not a read, whatever the value type says - a
+   * `Record<string, number>` makes `props[key]++` look like a `number`, and an
+   * index signature made every such write invisible.
+   */
+  const writeTarget = (owner: Node, target: Node): boolean => {
+    if (owner === undefined) return true;
+    if (ts.isBinaryExpression(owner) && owner.left === target) {
+      return (
+        owner.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && owner.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      );
+    }
+    if (ts.isDeleteExpression(owner)) return owner.expression === target;
+    if (ts.isPrefixUnaryExpression(owner) || ts.isPostfixUnaryExpression(owner)) {
+      return (
+        owner.operand === target &&
+        (owner.operator === ts.SyntaxKind.PlusPlusToken || owner.operator === ts.SyntaxKind.MinusMinusToken)
+      );
+    }
+    if (ts.isForOfStatement(owner) || ts.isForInStatement(owner)) return owner.initializer === target;
+    // A member that is CALLED hands the object to the callee as its receiver
+    // (`props.assign(…)`): the callee can write through `this`.
+    if (ts.isCallExpression(owner)) return owner.expression === target;
+    return false;
+  };
+
+  /**
+   * True when the literal declares `name` as an ORDINARY property. A getter or a
+   * setter runs code the analysis cannot see - reading `props.title` can write
+   * `this[key]` - and a method is not data either. A spread in the literal can
+   * supply the member from a place this file cannot read.
+   */
+  const plainPropertyOf = (
+    literal: import('typescript').ObjectLiteralExpression,
+    name: string,
+  ): boolean => {
+    let plain = false;
+    for (const property of literal.properties) {
+      if (ts.isSpreadAssignment(property)) return false;
+      const spelled =
+        ts.isPropertyAssignment(property) ||
+        ts.isShorthandPropertyAssignment(property) ||
+        ts.isMethodDeclaration(property) ||
+        ts.isGetAccessorDeclaration(property) ||
+        ts.isSetAccessorDeclaration(property)
+          ? ts.isShorthandPropertyAssignment(property)
+            ? property.name.text
+            : staticPropertyName(ts, checker, property.name)
+          : undefined;
+      if (spelled !== name) continue;
+      plain = ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property);
+    }
+    return plain;
+  };
+
+  /**
    * A reference read only as a spread: `{...obj}` in JSX or inside a literal,
    * or a read of one of its PRIMITIVE members (`props.title` in the text of the
-   * element). A primitive cannot be written back into the object, so the read
-   * is data; anything object-valued stays unproven, because that value can be
+   * element) at a key this file can spell, from a position that does not write,
+   * and only when the literal declares that member as an ordinary property. The
+   * read then is data; anything else stays unproven, because the member can be
    * written under a runtime key.
    */
-  const spreadRead = (node: Node): boolean => {
+  const spreadRead = (
+    node: Node,
+    literal: import('typescript').ObjectLiteralExpression,
+  ): boolean => {
     const parent = node.parent;
     if (parent === undefined) return false;
     if (ts.isJsxSpreadAttribute(parent) && parent.expression === node) return true;
     if (ts.isSpreadAssignment(parent) && parent.expression === node) return true;
     if (!ts.isPropertyAccessExpression(parent) && !ts.isElementAccessExpression(parent)) return false;
     if (parent.expression !== node) return false;
-    const owner = parent.parent;
-    const written =
-      owner !== undefined &&
-      ((ts.isBinaryExpression(owner) &&
-        owner.left === parent &&
-        owner.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-        owner.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
-        ts.isDeleteExpression(owner) ||
-        // A member that is CALLED hands the object to the callee as its
-        // receiver (`props.assign(…)`): the callee can write through `this`,
-        // and an index signature makes the read look like a primitive.
-        (ts.isCallExpression(owner) && owner.expression === parent));
-    if (written || !checker) return false;
+    // The member must be named here: `props[key]` names nothing, and the write
+    // it usually carries is invisible to a type-based test.
+    const name = ts.isPropertyAccessExpression(parent)
+      ? parent.name.text
+      : ts.isStringLiteralLike(parent.argumentExpression)
+        ? parent.argumentExpression.text
+        : undefined;
+    if (name === undefined) return false;
+    if (writeTarget(parent.parent, parent)) return false;
+    if (!plainPropertyOf(literal, name)) return false;
+    if (!checker) return false;
     return isPrimitiveValue(ts, checker.getTypeAtLocation(parent));
   };
 
@@ -2347,8 +1781,22 @@ export function analyzeStamps(
     if (!ts.isVariableDeclarationList(declaration.parent) || (declaration.parent.flags & ts.NodeFlags.Const) === 0) {
       return undefined;
     }
-    if (!uses.every(spreadRead)) return undefined;
-    return provenLiteral(declaration.initializer, depth + 1);
+    // `export const props = {…}` leaves the object reachable from every importer:
+    // the uses in THIS file still look clean while the importer writes it. The
+    // clause form (`export { props }`) is a use, and `spreadRead` already
+    // refuses it.
+    const statement = declaration.parent.parent;
+    if (
+      statement !== undefined &&
+      ts.isVariableStatement(statement) &&
+      statement.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
+    ) {
+      return undefined;
+    }
+    const literal = provenLiteral(declaration.initializer, depth + 1);
+    if (!literal) return undefined;
+    if (!uses.every((use) => spreadRead(use, literal))) return undefined;
+    return literal;
   };
 
   const classifySpread = (
