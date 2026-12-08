@@ -408,4 +408,36 @@ test.describe('a guard proves the value it names, not its spelling', () => {
     const control = probe(`function render() { keyOf(key); }\nconst holder = { render };\nconst key = 'w1';\nconst view = holder.render();\nvoid view;`);
     expect(control.proveKey(control.target('keyOf')).ok).toBe(true);
   });
+
+  test('the closure is matched by the function it denotes, not by the name it is called with', () => {
+    // The member is called `run`; the function it holds is `render`. The
+    // receiver's key does not make the call happen any later.
+    const renamed = probe(`function render() { keyOf(key); }\nconst holder = { run: render };\nconst view = holder.run();\nconst key = 'w1';\nvoid view;`);
+    const renamedVerdict = renamed.proveKey(renamed.target('keyOf'));
+    expect(renamedVerdict.ok).toBe(false);
+    expect((renamedVerdict as { reason: string }).reason).toContain('temporal dead zone');
+    // The computed spelling of the same member is the same member.
+    const computed = probe(`function render() { keyOf(key); }\nconst holder = { run: render };\nconst view = holder['run']();\nconst key = 'w1';\nvoid view;`);
+    expect(computed.proveKey(computed.target('keyOf')).ok).toBe(false);
+    // A property whose value is the closure is the closure.
+    const property = probe(`function render() { keyOf(key); }\nconst holder = { outer: { inner: render } };\nconst view = holder.outer.inner();\nconst key = 'w1';\nvoid view;`);
+    expect(property.proveKey(property.target('keyOf')).ok).toBe(false);
+    // Control: the same object, the call after the key exists.
+    const control = probe(`function render() { keyOf(key); }\nconst holder = { run: render };\nconst key = 'w1';\nconst view = holder.run();\nvoid view;`);
+    expect(control.proveKey(control.target('keyOf')).ok).toBe(true);
+  });
+
+  test('a same-named member of another object is not the closure', () => {
+    // `holder.render` is a method of `holder`; the closure is the function
+    // `render` declared in the component. Calling the method says nothing
+    // about the closure's key.
+    const p = probe(`function render() { keyOf(key); }\nconst holder = { render() { return 'safe'; } };\nconst note = holder.render();\nconst key = 'w1';\nvoid note;\nconst view = render();\nvoid view;`);
+    expect(p.proveKey(p.target('keyOf')).ok).toBe(true);
+    // An independent function that happens to be called `render` too.
+    const shadow = probe(`function render() { keyOf(key); }\nconst other = { render: () => 'safe' };\nconst note = other.render();\nconst key = 'w1';\nvoid note;\nconst view = render();\nvoid view;`);
+    expect(shadow.proveKey(shadow.target('keyOf')).ok).toBe(true);
+    // …and the closure's own call before the key still refuses.
+    const refused = probe(`function render() { keyOf(key); }\nconst holder = { render() { return 'safe'; } };\nconst note = holder.render();\nconst view = render();\nconst key = 'w1';\nvoid note;\nvoid view;`);
+    expect(refused.proveKey(refused.target('keyOf')).ok).toBe(false);
+  });
 });

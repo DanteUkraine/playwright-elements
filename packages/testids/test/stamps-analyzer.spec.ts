@@ -1124,24 +1124,46 @@ test.describe('a pattern keeps the reference it picks, a rest keeps them all', (
   const spread = (body: string): string =>
     `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
 
-  test('a rest element collects the members the pattern does not name', () => {
+  test('an object rest keeps the members the pattern does not pick', () => {
+    // `props` is not picked by name, so the rest object holds it: a write
+    // through the rest object reaches the spread object.
     expect(codes(spread(`const key = ${RUNTIME_KEY};
 const props: Record<string, string> = { title: "safe" };
-const holder = { title: "other", props };
-const { title, ...rest } = holder;
+const dictionary: Record<string, string> = { greeting: "Before" };
+const holder = { props, dictionary };
+const { dictionary: picked, ...rest } = holder;
+void picked;
 rest.props[key] = "rest-member";`))).toEqual(['UNSAFE_SPREAD']);
-    // An array rest keeps the elements it collects as well.
+    // The member the pattern DOES pick is not in the rest object, so a write
+    // through the rest object to the independent dictionary hits nothing.
     expect(codes(spread(`const key = ${RUNTIME_KEY};
 const props: Record<string, string> = { title: "safe" };
-const tuple = [props];
+const dictionary: Record<string, string> = { greeting: "Before" };
+const holder = { props, dictionary };
+const { props: extracted, ...rest } = holder;
+void extracted;
+rest.dictionary[key] = "After";`))).toEqual([]);
+  });
+
+  test('an array rest drops its prefix and renumbers what it collects', () => {
+    // `tail[0]` is the element AFTER the one the pattern picked by position -
+    // the second element, which is the spread object here.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const dictionary: Record<string, string> = { greeting: "Before" };
+const tuple = [{ greeting: "Before" }, props] as const;
 const [first, ...tail] = tuple;
 void first;
-tail[0][key] = "array-rest";`))).toEqual(['UNSAFE_SPREAD']);
-    // …and a rest over ordinary data stays ordinary.
-    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
-const holder = { props, other: { title: "x" } };
-const { other, ...rest } = holder;
-rest.other.title = "updated";`))).toEqual([]);
+tail[0][key] = "rest-offset";`))).toEqual(['UNSAFE_SPREAD']);
+    // …and when the element it collects is the dictionary, the write is
+    // ordinary data: the prefix stays behind, it is not re-indexed onto it.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const dictionary: Record<string, string> = { greeting: "Before" };
+const tuple = [props, dictionary] as const;
+const [first, ...tail] = tuple;
+void first;
+tail[0][key] = "After";`))).toEqual([]);
   });
 
   test('a nested pattern follows the member it picks', () => {
@@ -1183,5 +1205,154 @@ const deep = ${chain};
 const args = [1, ...deep];
 function decorate(obj: Record<string, string>, name: string) { obj[name] = "opaque-tuple"; }
 decorate(...(args as unknown as [Record<string, string>, string]));`))).toEqual(['UNSAFE_SPREAD']);
+  });
+});
+
+/**
+ * Round-13 shapes of the same graph. Each one is a route the browser really
+ * takes from the spread object to a write, and each one was invisible: the
+ * object sat in a container reached through an ALIAS, in an object pattern's
+ * DEFAULT, in the target of an ASSIGNMENT pattern, behind a GETTER, at a tuple
+ * position the literal never spelled, and inside an array rest's renumbered
+ * window. Beside every route sits the control that spells a safe key, so the
+ * rule is bound to the write and not to the shape of the code.
+ */
+test.describe('a spread object travels through an alias, a default, a getter and a tuple', () => {
+  const RUNTIME_KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+  const head = `const key = ${RUNTIME_KEY};\nconst props: Record<string, string> = { title: "safe" };`;
+
+  test('A: an alias of the container is the same container', () => {
+    // `alias.attrs = props` stores the object where `holder.attrs` reads it:
+    // an alias names the SAME container, it does not copy it.
+    expect(codes(spread(`${head}
+const holder = { attrs: {} as Record<string, string> };
+const alias = holder;
+alias.attrs = props;
+holder.attrs[key] = "alias-container-write";`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: the same alias stores the object, and the write spells a key
+    // that cannot be the attribute.
+    expect(codes(spread(`${head}
+const holder = { attrs: {} as Record<string, string> };
+const alias = holder;
+alias.attrs = props;
+holder.attrs.title = "safe-update";`))).toEqual([]);
+  });
+
+  test('B: a destructuring default can be the object', () => {
+    // `source.attrs` is undefined, so `attrs` IS props.
+    expect(codes(spread(`${head}
+const source: { attrs?: Record<string, string> } = {};
+const { attrs = props } = source;
+attrs[key] = "destructuring-default";`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: the default is an independent object.
+    expect(codes(spread(`${head}
+const independent: Record<string, string> = { title: "x" };
+const source: { attrs?: Record<string, string> } = {};
+const { attrs = independent } = source;
+attrs.title = "safe-update";`))).toEqual([]);
+  });
+
+  test('C: an assignment pattern hands its target the member it picks', () => {
+    expect(codes(spread(`${head}
+let target: Record<string, string> = {};
+;({ props: target } = { props });
+target[key] = "destructuring-write";`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: the assignment pattern picks an independent member.
+    expect(codes(spread(`${head}
+const independent: Record<string, string> = { title: "x" };
+let target: Record<string, string> = {};
+;({ props: target } = { props: independent });
+target.title = "safe-update";`))).toEqual([]);
+  });
+
+  test('D: a getter hands over the value it returns', () => {
+    expect(codes(spread(`${head}
+const holder = { get attrs() { return props } };
+holder.attrs[key] = "getter-container";`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: the getter returns an independent object.
+    expect(codes(spread(`${head}
+const independent: Record<string, string> = { title: "x" };
+const holder = { get attrs() { return independent } };
+holder.attrs.title = "safe-update";`))).toEqual([]);
+  });
+
+  test('E: a tuple member written after the literal is what the call receives', () => {
+    expect(codes(spread(`${head}
+function decorate(name: string, obj?: Record<string, string>) {
+  if (obj) obj[name] = "tuple-extended";
+}
+const args: [string, Record<string, string>?] = [key];
+args[1] = props;
+decorate(...args);`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: the same extended tuple, a callee that writes `title`.
+    expect(codes(spread(`${head}
+function decorate(name: string, obj?: Record<string, string>) {
+  if (obj) obj.title = "safe-update";
+  void name;
+}
+const args: [string, Record<string, string>?] = [key];
+args[1] = props;
+decorate(...args);`))).toEqual([]);
+  });
+
+  test('F: an array rest with a tuple extension keeps its own indices', () => {
+    // `tail[0]` is index 1 of the source array, and that element is props.
+    expect(codes(spread(`${head}
+const tuple = [{ greeting: "Before" }, props] as const;
+const [first, ...tail] = tuple;
+void first;
+tail[0][key] = "rest-offset";`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: the element the rest collects is an independent object.
+    expect(codes(spread(`${head}
+const dictionary: Record<string, string> = { greeting: "Before" };
+const tuple = [props, dictionary] as const;
+const [first, ...tail] = tuple;
+void first;
+tail[0][key] = "After";`))).toEqual([]);
+  });
+});
+
+/**
+ * The P2 mirror image: a rest object that already lost the spread object must
+ * not be refused for writing its OWN members under a computed key. A rest of a
+ * container is a new container, but the reference it kept is what can be
+ * written - and only that.
+ */
+test.describe('a rest object without the spread object stays provable', () => {
+  const head = `const key = document.documentElement.dataset.token ?? "greeting";
+const props = { title: "safe" };
+const dictionary: Record<string, string> = { greeting: "Before" };`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+
+  test('object rest: the picked member is gone, the dictionary write is data', () => {
+    expect(codes(spread(`${head}
+const holder = { props, dictionary };
+const { props: extracted, ...rest } = holder;
+void extracted;
+function update(dst: typeof rest) { dst.dictionary[key] = "After"; }
+update(rest);`))).toEqual([]);
+    // The negative pair: with the object left inside the rest, the same write
+    // reaches it.
+    expect(codes(spread(`${head}
+const holder = { props, dictionary };
+const { dictionary: picked, ...rest } = holder;
+void picked;
+rest.props[key] = "rest-member";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('array rest: the prefix is dropped, so tail[0] is the second element', () => {
+    expect(codes(spread(`${head}
+const [first, ...tail] = [props, dictionary] as const;
+void first;
+tail[0][key] = "After";`))).toEqual([]);
+    // The negative pair is the rest-offset shape above: with the object in the
+    // collected window, the same write reaches it.
+    expect(codes(spread(`${head}
+const [first, ...tail] = [dictionary, props] as const;
+void first;
+tail[0][key] = "rest-offset";`))).toEqual(['UNSAFE_SPREAD']);
   });
 });
