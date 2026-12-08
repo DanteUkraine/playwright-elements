@@ -1011,3 +1011,177 @@ const holder: Record<string, Record<string, string>> = { [slot]: props };
 holder.wrapped.title = "updated";`))).toEqual([]);
   });
 });
+
+/**
+ * Round-12 shapes: four routes the object took into a write while the analyzer
+ * stayed silent, and the false positive that refused a spread reading an
+ * independent dictionary. The rule they share: an unknown NAME is not an
+ * unknown VALUE, and running out of analysis is uncertainty, never "nothing".
+ */
+test.describe('the reach model separates an unknown name from an unknown value', () => {
+  const RUNTIME_KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+
+  test('a tuple member replaced before the call is what the callee receives', () => {
+    // `args` is a const; `args[0]` is not. Reading the initializer saw `{}`
+    // while the callee received `props` and wrote a computed key into it.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+function decorate(obj: Record<string, string>, name: string) { obj[name] = "updated-tuple"; }
+const args: [Record<string, string>, string] = [{}, key];
+args[0] = props;
+decorate(...args);`))).toEqual(['UNSAFE_SPREAD']);
+    // The positive control: the same mutable tuple, a callee that spells its key.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+function decorate(obj: Record<string, string>, name: string) { obj.title = "safe-update"; void name; }
+const args: [Record<string, string>, string] = [{}, key];
+args[0] = props;
+decorate(...args);`))).toEqual([]);
+  });
+
+  test('a member under a computed name keeps the value it stores', () => {
+    // The NAME is unknown; the value (`{ props }`) is not. Dropping the whole
+    // container to "unknowable" lost the nested member the write goes through.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const slot = document.documentElement.dataset.slot ?? "wrapped";
+const holder = { [slot]: { props } };
+holder[slot].props[key] = "nested-computed";`))).toEqual(['UNSAFE_SPREAD']);
+    // A computed name follows the member one level down as well.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const slot = document.documentElement.dataset.slot ?? "wrapped";
+const holder = { [slot]: { inner: { props } } };
+holder[slot].inner.props[key] = "nested-twice";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a destructured member is the member it picks', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { props };
+const { props: target } = holder;
+target[key] = "picked-member";`))).toEqual(['UNSAFE_SPREAD']);
+    // An array pattern picks by index, and a renamed member by its property.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = [{ props }];
+const [first] = holder;
+first.props[key] = "picked-index";`))).toEqual(['UNSAFE_SPREAD']);
+    // A member that stores ordinary data is not the object.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { props, other: { title: "other" } };
+const { other: picked } = holder;
+picked.title = "updated";`))).toEqual([]);
+  });
+
+  test('a chain past the depth cap is uncertain, not empty', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const page = { layout: { sidebar: { contents: { panel: { view: { attrs: { props } } } } } } };
+page.layout.sidebar.contents.panel.view.attrs.props[key] = "deep-container";`))).toEqual(['UNSAFE_SPREAD']);
+    // Longer than the cap, with the object at the very end.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const a = { b: { c: { d: { e: { f: { g: { h: { i: { j: { k: { l: { m: { n: { o: { p: { q: { props } } } } } } } } } } } } } } } } } };
+a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.props[key] = "deeper-than-the-cap";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a write into an independent dictionary cannot refuse the spread', () => {
+    // `dictionaries[locale][token]` is a computed READ of plain data: no member
+    // of it stores the object, so nothing here can add the attribute.
+    expect(codes(spread(`const props = { title: "safe" };
+const locale = document.documentElement.dataset.locale ?? "en";
+const token = document.documentElement.dataset.token ?? "greeting";
+const dictionaries: Record<string, Record<string, string>> = { en: { greeting: "Before" } };
+dictionaries[locale][token] = "After";`))).toEqual([]);
+    // The literal form, handed to a function that updates one spelled member.
+    expect(codes(spread(`const props = { title: "safe" };
+const locale = document.documentElement.dataset.locale ?? "en";
+const dictionaries = { [locale]: { greeting: "Before" } };
+function update(input: Record<string, { greeting: string }>) { input.en.greeting = "After"; }
+update(dictionaries);`))).toEqual([]);
+    // A container that DOES store the object under a computed name is still a
+    // write, through the same read: the escape above must not reopen the hole.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const slot = document.documentElement.dataset.slot ?? "en";
+const dictionaries = { [slot]: props };
+dictionaries[slot][key] = "stored";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+});
+
+/**
+ * Round-12 shapes of the member graph: the bindings a pattern can pick, the
+ * rest element that collects every member a pattern does not name, and the
+ * value the walk could not read. Each one is a route from the spread object to
+ * a write, so each one is refused; a spelled ordinary key stays provable.
+ */
+test.describe('a pattern keeps the reference it picks, a rest keeps them all', () => {
+  const RUNTIME_KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+
+  test('a rest element collects the members the pattern does not name', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { title: "other", props };
+const { title, ...rest } = holder;
+rest.props[key] = "rest-member";`))).toEqual(['UNSAFE_SPREAD']);
+    // An array rest keeps the elements it collects as well.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const tuple = [props];
+const [first, ...tail] = tuple;
+void first;
+tail[0][key] = "array-rest";`))).toEqual(['UNSAFE_SPREAD']);
+    // …and a rest over ordinary data stays ordinary.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const holder = { props, other: { title: "x" } };
+const { other, ...rest } = holder;
+rest.other.title = "updated";`))).toEqual([]);
+  });
+
+  test('a nested pattern follows the member it picks', () => {
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { inner: { props } };
+const { inner: { props: target } } = holder;
+target[key] = "nested-pattern";`))).toEqual(['UNSAFE_SPREAD']);
+    // An array pattern nested in an object pattern is the same route.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const holder = { rows: [{ props }] };
+const { rows: [first] } = holder;
+first.props[key] = "nested-array";`))).toEqual(['UNSAFE_SPREAD']);
+    // A nested pattern over ordinary data is not a write.
+    expect(codes(spread(`const props: Record<string, string> = { title: "safe" };
+const holder = { inner: { props, other: { title: "x" } } };
+const { inner: { other } } = holder;
+other.title = "updated";`))).toEqual([]);
+  });
+
+  test('a value the walk could not read keeps every name it binds open', () => {
+    // 18 nested members: past the cap, so the chain is `unknown` - it may be
+    // the object, a container, or plain data, and a pattern over it inherits
+    // that uncertainty instead of dropping the link.
+    const literal = (levels: number): string => `${"{ a: ".repeat(levels)}{ props: {} }${" }".repeat(levels)}`;
+    const chain = ["deep", ...Array.from({ length: 18 }, (_, index) => `a`), "props"].join(".");
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const base = ${literal(18)};
+const deep = ${chain};
+const { title } = deep;
+title[key] = "unknown-picked";`))).toEqual(['UNSAFE_SPREAD']);
+    // The same unreadable value spread into an array makes every position open.
+    expect(codes(spread(`const key = ${RUNTIME_KEY};
+const props: Record<string, string> = { title: "safe" };
+const base = ${literal(18)};
+const deep = ${chain};
+const args = [1, ...deep];
+function decorate(obj: Record<string, string>, name: string) { obj[name] = "opaque-tuple"; }
+decorate(...(args as unknown as [Record<string, string>, string]));`))).toEqual(['UNSAFE_SPREAD']);
+  });
+});

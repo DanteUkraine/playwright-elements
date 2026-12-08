@@ -88,6 +88,15 @@ const unwrapExpression = (ts: TsApi, expression: import('typescript').Expression
 };
 
 /**
+ * How deep one expression is followed before the answer becomes "unknown".
+ * Every chain longer than this is reported as possibly-the-object, never as
+ * "nothing there": a silent empty answer is what let a write seven members down
+ * reach the spread unnoticed. The cap only bounds the walk, it never concludes
+ * that a chain is safe.
+ */
+const MAX_REACH_DEPTH = 16;
+
+/**
  * The literal a name is bound to, when it is a `const` and the initializer is a
  * literal. A `let`/`var`/parameter is NOT one value: the read happens at the
  * use, and `let name = "title"; name = attr; obj[name] = …` writes a key the
@@ -440,22 +449,76 @@ type BindingKey = unknown;
  * members, the reach of THAT member. The member's reach is kept, not just its
  * name: `const holder = { inner: { props } }` stores a container in `inner`, so
  * `holder.inner` is a container too and `holder.inner.props` is the object.
- *
- * `'any'` means at least one member the analysis cannot name (`{...other}`), and
- * then every member read could be the object.
  */
 interface Reach {
   readonly self?: true;
+  /**
+   * The walk ran out of room, so this may be ANYTHING - the object included.
+   * It is not `self`: claiming the expression IS the object turned a deep
+   * container literal into the object itself, and every member read through it
+   * then answered "undefined". A write target that is unknown is judged (it may
+   * be the object); a declaration that is unknown stays unknown.
+   */
+  readonly unknown?: true;
   readonly holds?: Holds;
 }
 
-/** What a container stores: its members, or `'any'` when one cannot be named. */
-type Holds = ReadonlyMap<string, Reach> | 'any';
+/**
+ * What a container stores.
+ *
+ * `named` holds the members whose name the analysis can spell. `unnamed` holds
+ * the VALUES of members whose name it cannot (`{ [slot]: props }`): a read with
+ * a runtime-computed name may hit one of them, and so may a read with a spelled
+ * name, because `slot` can evaluate to exactly that name. An unknown NAME says
+ * where to look; an unknown VALUE (`opaque`) says the container may hold
+ * anything. Only the second makes every read unprovable - collapsing both into
+ * one flag lost the nested member `{ [slot]: { props } }` stores, and refused
+ * every dictionary read at a computed key whose value was plain data.
+ *
+ * `opaque` marks a member set the analysis cannot bound at all: a union of
+ * containers that stores itself past the depth cap, or a spread of one. Every
+ * read of an opaque container can be the object.
+ */
+interface Holds {
+  readonly named: Map<string, Reach>;
+  readonly unnamed: Reach[];
+  opaque: boolean;
+}
+
+const holdsOf = (named: Map<string, Reach> = new Map(), unnamed: Reach[] = [], opaque = false): Holds => ({
+  named,
+  unnamed,
+  opaque,
+});
+
+/** A copy the reference model can grow without touching the reach it came from. */
+const cloneHolds = (holds: Holds): Holds => holdsOf(new Map(holds.named), [...holds.unnamed], holds.opaque);
+
+/**
+ * The member `name` denotes. A name the analysis cannot read may be ANY named
+ * member, so the read is their union; an unnamed member can sit under any name,
+ * so it joins every read; an opaque set cannot be bounded at all, so the read is
+ * `unknown` - it may be the object, or anything else.
+ */
+const readMember = (holds: Holds, name: string | undefined): Reach => {
+  // An unbounded member set stores anything under any name.
+  if (holds.opaque) return { unknown: true };
+  const parts: Reach[] = [];
+  if (name === undefined) parts.push(...holds.named.values());
+  else {
+    const named = holds.named.get(name);
+    if (named) parts.push(named);
+  }
+  parts.push(...holds.unnamed);
+  return parts.reduce<Reach>((left, right) => unionOf(left, right), {});
+};
 
 /** The bindings a write can reach the spread object through. */
 interface ReferenceModel {
   readonly self: Set<BindingKey>;
-  readonly holds: Map<BindingKey, Map<string, Reach> | 'any'>;
+  readonly holds: Map<BindingKey, Holds>;
+  /** Bindings whose value the walk could not read: any member of them is open. */
+  readonly unknown: Set<BindingKey>;
 }
 
 interface ReachContext {
@@ -498,11 +561,20 @@ const reachOf = (
   expression: import('typescript').Expression | undefined,
   depth = 0,
 ): Reach => {
-  if (!expression || depth > 6) return {};
+  if (!expression) return {};
+  // Exhausting the cap is UNCERTAINTY, not an empty answer: the chain goes on
+  // past what this walk read, and returning "nothing" dropped the link to the
+  // spread object (`page.layout.…attrs.props[key] = v` was invisible seven
+  // members down). `unknown` is the top of the lattice - it may be the object,
+  // a container, or plain data - and it can only make the analysis stricter.
+  if (depth > MAX_REACH_DEPTH) return { unknown: true };
   const { ts, checker, model } = context;
   const inner = unwrapExpression(ts, expression);
   if (ts.isIdentifier(inner)) {
     const key = bindingKeyOf(ts, checker, inner);
+    // An unreadable binding is the top of the lattice: nothing below it can be
+    // excluded, so every member read through it stays open.
+    if (model.unknown.has(key)) return { unknown: true };
     const self = model.self.has(key);
     const holds = model.holds.get(key);
     // A binding can be both (`const alias = flag ? props : { props }`): the
@@ -512,42 +584,36 @@ const reachOf = (
   }
   if (ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) {
     const base = reachOf(context, inner.expression, depth + 1);
+    // A member of something unreadable is unreadable too.
+    if (base.unknown) return { unknown: true };
     // `base.self` alone means the expression IS the object, and a member of the
     // object is a value inside it, never the object. A reach that is both (a
     // conditional whose branches disagree) still stores members, so the member
     // is read through `holds`.
     if (!base.holds) return {};
-    if (base.holds === 'any') return { self: true };
     const name = ts.isPropertyAccessExpression(inner)
       ? inner.name.text
       : staticElementKey(ts, checker, inner.argumentExpression);
     // An unnamed member of a container could be the object; a named one only
     // when that member stores it - directly, or inside a nested container, which
-    // is why the member's own reach is what comes back.
-    if (name === undefined) return { self: true };
-    return base.holds.get(name) ?? {};
+    // is why the member's own reach is what comes back. `readMember` answers for
+    // both, and keeps an unknown NAME (a union of what is stored) apart from an
+    // unbounded VALUE (the object).
+    return readMember(base.holds, name);
   }
   if (ts.isObjectLiteralExpression(inner)) {
-    const held = new Map<string, Reach>();
-    let any = false;
+    const named = new Map<string, Reach>();
+    const unnamed: Reach[] = [];
+    let opaque = false;
     for (const property of inner.properties) {
       if (ts.isSpreadAssignment(property)) {
         // `{...props}` copies the object's VALUES, not the object itself: only
         // a container spread carries a reference on.
         const spread = reachOf(context, property.expression, depth + 1);
-        if (spread.holds === 'any') any = true;
-        else if (spread.holds) for (const [name, reach] of spread.holds) held.set(name, reach);
-        continue;
-      }
-      const name =
-        ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)
-          ? staticPropertyName(ts, checker, property.name)
-          : undefined;
-      if (name === undefined) {
-        // A member whose NAME is computed at runtime (`{ [slot]: props }`) can
-        // store the object under any key: `holder[slot]` may then be the object,
-        // and so may a member the analysis never spells.
-        if (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) any = true;
+        if (!spread.holds) continue;
+        for (const [name, reach] of spread.holds.named) named.set(name, reach);
+        unnamed.push(...spread.holds.unnamed);
+        opaque = opaque || spread.holds.opaque;
         continue;
       }
       const value = ts.isPropertyAssignment(property)
@@ -557,27 +623,54 @@ const reachOf = (
           : undefined;
       if (!value) continue;
       const reach = reachOf(context, value, depth + 1);
-      if (reach.self || reach.holds) held.set(name, reach);
+      if (!reach.self && !reach.holds && !reach.unknown) continue;
+      const name = staticPropertyName(ts, checker, property.name);
+      if (name === undefined) {
+        // A member whose NAME is computed at runtime (`{ [slot]: props }`)
+        // stores its value under any key. The VALUE is still known, so it is
+        // kept as an unnamed member: collapsing the container to "unknowable"
+        // lost the nested member `holder[slot].props[key] = v` writes through.
+        unnamed.push(reach);
+        continue;
+      }
+      named.set(name, reach);
     }
     // An object literal is a container even when it stores nothing the analysis
     // can follow: `{ inner: { props: {} } }` has to keep its shape, otherwise a
     // later `holder.inner.props = props` has no member to be recorded in.
-    return any ? { holds: 'any' } : { holds: held };
+    return { holds: holdsOf(named, unnamed, opaque) };
   }
   if (ts.isArrayLiteralExpression(inner)) {
-    const held = new Map<string, Reach>();
-    let any = false;
+    const named = new Map<string, Reach>();
+    const unnamed: Reach[] = [];
+    let opaque = false;
+    let shifted = false;
     inner.elements.forEach((element, index) => {
       if (ts.isSpreadElement(element)) {
-        // Elements after a spread move to an index this analysis cannot name.
+        // A spread copies the container's MEMBERS into this array: `[1, ...tail]`
+        // makes tail's elements this array's elements, at positions the shift
+        // moves one on. An array spread of the object itself (`[...props]`)
+        // copies its VALUES, so it carries no reference.
         const spread = reachOf(context, element.expression, depth + 1);
-        if (spread.self || spread.holds) any = true;
+        shifted = true;
+        // An unreadable element set makes every position in this array open.
+        if (spread.unknown || !spread.holds) {
+          opaque = spread.unknown === true;
+          return;
+        }
+        if (spread.holds.opaque) {
+          opaque = true;
+          return;
+        }
+        unnamed.push(...spread.holds.named.values(), ...spread.holds.unnamed);
         return;
       }
       const reach = reachOf(context, element, depth + 1);
-      if (reach.self || reach.holds) held.set(String(index), reach);
+      if (!reach.self && !reach.holds && !reach.unknown) return;
+      if (shifted) unnamed.push(reach);
+      else named.set(String(index), reach);
     });
-    return any ? { holds: 'any' } : { holds: held };
+    return { holds: holdsOf(named, unnamed, opaque) };
   }
   // A conditional (or `??`/`||`/`&&`) evaluates to ONE of its branches: every
   // branch can be the value the element spreads, so the reach is their union.
@@ -609,8 +702,11 @@ const reachOf = (
  * through either branch resolves.
  */
 function unionReach(left: Reach, right: Reach, seen: Map<unknown, Set<unknown>>, depth: number): Reach {
-  if (!left.self && !left.holds) return right;
-  if (!right.self && !right.holds) return left;
+  if (!left.self && !left.holds && !left.unknown) return right;
+  if (!right.self && !right.holds && !right.unknown) return left;
+  // "Anything" absorbs both the object and the containers: the union of an open
+  // branch with a known one is still open.
+  if (left.unknown === true || right.unknown === true) return { unknown: true };
   const self = left.self === true || right.self === true;
   const holds = unionHolds(left.holds, right.holds, seen, depth);
   const selfPart = self ? { self: true as const } : {};
@@ -623,7 +719,8 @@ const unionOf = (left: Reach, right: Reach): Reach => unionReach(left, right, ne
 /**
  * The members either container stores. A name only one of them stores keeps
  * that reach: the other branch's absent member is `undefined`, which can never
- * be the object.
+ * be the object. An unnamed member keeps its reach too - either branch may hold
+ * it under the key a later read computes.
  */
 function unionHolds(
   left: Holds | undefined,
@@ -633,21 +730,24 @@ function unionHolds(
 ): Holds | undefined {
   if (left === undefined) return right;
   if (right === undefined) return left;
-  if (left === 'any' || right === 'any') return 'any';
   if (left === right) return left;
   // Two containers that store each other have no finite union: the top of the
   // lattice is the honest answer, and a member read then resolves to the object.
-  if (depth > 6) return 'any';
+  if (depth > MAX_REACH_DEPTH || left.opaque || right.opaque) return holdsOf(new Map(), [], true);
   const known = seen.get(left);
-  if (known?.has(right)) return 'any';
+  if (known?.has(right)) return holdsOf(new Map(), [], true);
   if (known) known.add(right);
   else seen.set(left, new Set([right]));
-  const merged = new Map(left);
-  for (const [name, reach] of right) {
-    const already = merged.get(name);
-    merged.set(name, already === undefined ? reach : unionReach(already, reach, seen, depth + 1));
+  const named = new Map(left.named);
+  for (const [name, reach] of right.named) {
+    const already = named.get(name);
+    named.set(name, already === undefined ? reach : unionReach(already, reach, seen, depth + 1));
   }
-  return merged;
+  const unnamed = [...left.unnamed];
+  for (const reach of right.unnamed) {
+    if (!unnamed.some((knownReach) => sameReach(knownReach, reach))) unnamed.push(reach);
+  }
+  return holdsOf(named, unnamed);
 }
 
 /**
@@ -661,6 +761,7 @@ function unionHolds(
  */
 const sameReach = (left: Reach, right: Reach, seen: Map<unknown, Set<unknown>> = new Map(), depth = 0): boolean => {
   if (left === right) return true;
+  if ((left.unknown === true) !== (right.unknown === true)) return false;
   if ((left.self === true) !== (right.self === true)) return false;
   if (left.holds === undefined || right.holds === undefined) return left.holds === right.holds;
   return sameHolds(left.holds, right.holds, seen, depth);
@@ -673,17 +774,21 @@ const sameHolds = (
   depth = 0,
 ): boolean => {
   if (left === right) return true;
-  if (left === 'any' || right === 'any') return false;
-  if (depth > 6 || left.size !== right.size) return false;
+  if (left.opaque !== right.opaque) return false;
+  if (left.named.size !== right.named.size) return false;
+  if (left.unnamed.length !== right.unnamed.length) return false;
+  if (depth > MAX_REACH_DEPTH) return false;
   const known = seen.get(left);
   if (known?.has(right)) return true;
   if (known) known.add(right);
   else seen.set(left, new Set([right]));
-  for (const [name, reach] of left) {
-    const other = right.get(name);
+  for (const [name, reach] of left.named) {
+    const other = right.named.get(name);
     if (other === undefined || !sameReach(reach, other, seen, depth + 1)) return false;
   }
-  return true;
+  // A union appends in the order its branches were walked, so the same set can
+  // arrive in another order: compare every member against an equal one.
+  return left.unnamed.every((reach) => right.unnamed.some((other) => sameReach(reach, other, seen, depth + 1)));
 };
 
 /**
@@ -692,12 +797,14 @@ const sameHolds = (
  * them all. An empty literal stores nothing, so it reaches nothing.
  */
 const carriesObject = (reach: Reach, seen: Set<unknown> = new Set()): boolean => {
-  if (reach.self === true) return true;
-  if (!reach.holds) return false;
-  if (reach.holds === 'any') return true;
-  if (seen.has(reach.holds)) return false;
-  seen.add(reach.holds);
-  for (const member of reach.holds.values()) if (carriesObject(member, seen)) return true;
+  if (reach.self === true || reach.unknown === true) return true;
+  const holds = reach.holds;
+  if (!holds) return false;
+  if (holds.opaque) return true;
+  if (seen.has(holds)) return false;
+  seen.add(holds);
+  for (const member of holds.named.values()) if (carriesObject(member, seen)) return true;
+  for (const member of holds.unnamed) if (carriesObject(member, seen)) return true;
   return false;
 };
 
@@ -707,19 +814,27 @@ const carriesObject = (reach: Reach, seen: Set<unknown> = new Set()): boolean =>
  * member recorded through a nested assignment (`holder.inner.props = props`)
  * when a later pass re-reads the declaration that owns the literal.
  */
-const mergeInto = (target: Map<string, Reach>, source: Holds): boolean => {
-  if (source === 'any') return false;
+const mergeInto = (target: Holds, source: Holds): boolean => {
   let changed = false;
-  for (const [name, reach] of source) {
-    const known = target.get(name);
+  if (source.opaque && !target.opaque) {
+    target.opaque = true;
+    changed = true;
+  }
+  for (const [name, reach] of source.named) {
+    const known = target.named.get(name);
     if (known === undefined) {
-      target.set(name, reach);
+      target.named.set(name, reach);
       changed = true;
       continue;
     }
     const merged = unionOf(known, reach);
     if (sameReach(known, merged)) continue;
-    target.set(name, merged);
+    target.named.set(name, merged);
+    changed = true;
+  }
+  for (const reach of source.unnamed) {
+    if (target.unnamed.some((known) => sameReach(known, reach))) continue;
+    target.unnamed.push(reach);
     changed = true;
   }
   return changed;
@@ -741,7 +856,7 @@ const referenceModelOf = (
   sourceFile: SourceFile,
   declaration: Node,
 ): ReferenceModel => {
-  const model: ReferenceModel = { self: new Set(), holds: new Map() };
+  const model: ReferenceModel = { self: new Set(), holds: new Map(), unknown: new Set() };
   const own = (declaration as { name?: Node }).name;
   // The object itself, by its own binding. An unresolved name still gets a key
   // of its own (`name:props`), which can only make the analysis stricter.
@@ -750,6 +865,11 @@ const referenceModelOf = (
   /** Records what `key` now denotes; true when the model learned something. */
   const record = (key: BindingKey, reach: Reach): boolean => {
     let changed = false;
+    if (reach.unknown === true) {
+      if (model.unknown.has(key)) return false;
+      model.unknown.add(key);
+      return true;
+    }
     if (reach.self === true && !model.self.has(key)) {
       model.self.add(key);
       changed = true;
@@ -757,21 +877,79 @@ const referenceModelOf = (
     if (reach.holds === undefined) return changed;
     const known = model.holds.get(key);
     if (known === undefined) {
-      model.holds.set(key, reach.holds === 'any' ? 'any' : new Map(reach.holds));
-      return true;
-    }
-    if (known === 'any') return changed;
-    if (reach.holds === 'any') {
-      model.holds.set(key, 'any');
+      model.holds.set(key, cloneHolds(reach.holds));
       return true;
     }
     return mergeInto(known, reach.holds) || changed;
   };
+  /**
+   * Binds what a declaration introduces. An identifier takes the whole reach.
+   * A PATTERN takes one member per bound name (`const { props: target } =
+   * holder`, `const [first] = args`): only identifiers were followed, so a
+   * destructured name lost the member it picks and a write through it reached
+   * the spread unseen. A rest element collects every member the names do not -
+   * a container this walk cannot shape - so it proves nothing either way.
+   */
+  const bindDeclaration = (name: Node, initializer: import('typescript').Expression): void => {
+    const reach = reachOf(context, initializer);
+    if (ts.isIdentifier(name)) {
+      if (record(bindingKeyOf(ts, checker, name), reach)) changed = true;
+      return;
+    }
+    /**
+     * Binds one name per member. `element` is either a pattern (the target of
+     * a nested binding, which binds its own names) or one binding element.
+     */
+    const bind = (element: Node, value: Reach, depth: number): void => {
+      if (depth > MAX_REACH_DEPTH) return;
+      if (ts.isObjectBindingPattern(element) || ts.isArrayBindingPattern(element)) {
+        for (const child of element.elements) bind(child, value, depth);
+        return;
+      }
+      if (!ts.isBindingElement(element)) return;
+      if (element.dotDotDotToken) {
+        // `const { title, ...rest } = holder` copies every member the names do
+        // not spell - the container's whole member set, references included.
+        // Following only named elements lost `rest.props[key] = …`.
+        if (!ts.isIdentifier(element.name)) return;
+        if (value.unknown || value.holds?.opaque) {
+          if (record(bindingKeyOf(ts, checker, element.name), value.unknown ? value : { unknown: true })) changed = true;
+        } else if (value.holds) {
+          if (record(bindingKeyOf(ts, checker, element.name), { holds: cloneHolds(value.holds) })) changed = true;
+        }
+        return;
+      }
+      if (value.unknown) {
+        if (ts.isIdentifier(element.name) && record(bindingKeyOf(ts, checker, element.name), value)) changed = true;
+        return;
+      }
+      if (!value.holds) return;
+      let member: Reach = {};
+      if (ts.isObjectBindingPattern(element.parent)) {
+        const key = element.propertyName ?? element.name;
+        const property = ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)
+          ? staticPropertyName(ts, checker, key)
+          : undefined;
+        member = readMember(value.holds, property);
+      } else if (ts.isArrayBindingPattern(element.parent)) {
+        const index = element.parent.elements.indexOf(element as import('typescript').BindingElement);
+        if (index < 0) return;
+        member = readMember(value.holds, String(index));
+      } else return;
+      if (ts.isIdentifier(element.name)) {
+        if (record(bindingKeyOf(ts, checker, element.name), member)) changed = true;
+      } else {
+        bind(element.name, member, depth + 1);
+      }
+    };
+    bind(name, reach, 0);
+  };
+  let changed = false;
   for (let pass = 0; pass < 6; pass++) {
-    let changed = false;
+    changed = false;
     const visit = (node: Node): void => {
-      if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name)) {
-        if (record(bindingKeyOf(ts, checker, node.name), reachOf(context, node.initializer))) changed = true;
+      if (ts.isVariableDeclaration(node) && node.initializer) {
+        bindDeclaration(node.name, node.initializer);
       }
       // `alias = props` hands the object to a binding the declaration list never
       // named: an uninitialized `let alias: typeof props` was invisible, and a
@@ -793,30 +971,34 @@ const referenceModelOf = (
           const name = ts.isPropertyAccessExpression(left)
             ? left.name.text
             : staticElementKey(ts, checker, left.argumentExpression);
-          // An unnamed member (`holder[slot] = props`) can store the object
-          // under any key, which no single member records.
+          const base = reachOf(context, left.expression);
           if (name !== undefined) {
-            const base = reachOf(context, left.expression);
-            // `'any'` already means "any key may be the object": the write is
-            // what the call-site analysis refuses, not this record.
-            if (base.holds !== 'any') {
-              if (base.holds !== undefined) {
-                const known = base.holds.get(name);
-                const merged = known === undefined ? reach : unionOf(known, reach);
-                if (known === undefined || !sameReach(known, merged)) {
-                  (base.holds as Map<string, Reach>).set(name, merged);
-                  changed = true;
-                }
-              } else {
-                // A base the model does not know as a container (`holder` before
-                // its literal is read) gets a container of its own, keyed by the
-                // same binding, so the member is not lost.
-                const root = ts.isIdentifier(left.expression) ? bindingKeyOf(ts, checker, left.expression) : undefined;
-                if (root !== undefined) {
-                  model.holds.set(root, new Map<string, Reach>([[name, reach]]));
-                  changed = true;
-                }
+            // An opaque member set already means "any key may be the object":
+            // the write is what the call-site analysis refuses, not this record.
+            if (base.holds !== undefined && !base.holds.opaque) {
+              const known = base.holds.named.get(name);
+              const merged = known === undefined ? reach : unionOf(known, reach);
+              if (known === undefined || !sameReach(known, merged)) {
+                base.holds.named.set(name, merged);
+                changed = true;
               }
+            } else if (base.holds === undefined) {
+              // A base the model does not know as a container (`holder` before
+              // its literal is read) gets a container of its own, keyed by the
+              // same binding, so the member is not lost.
+              const root = ts.isIdentifier(left.expression) ? bindingKeyOf(ts, checker, left.expression) : undefined;
+              if (root !== undefined) {
+                model.holds.set(root, holdsOf(new Map<string, Reach>([[name, reach]])));
+                changed = true;
+              }
+            }
+          } else if (base.holds !== undefined && !base.holds.opaque) {
+            // `holder[slot] = props`: the member's NAME is unknown, so the value
+            // is recorded as an unnamed member - a read at any computed key, and
+            // a read at the name `slot` finally evaluates to, still finds it.
+            if (!base.holds.unnamed.some((known) => sameReach(known, reach))) {
+              base.holds.unnamed.push(reach);
+              changed = true;
             }
           }
         }
@@ -1178,8 +1360,12 @@ export const findSpreadMutation = (
     else if (typeof key === 'string' && key.toLowerCase() === policed) found = { kind: 'raw', node };
   };
   /** The spread object a write target's base denotes, if it is the object itself. */
-  const targetIsObject = (target: import('typescript').Expression | undefined): boolean =>
-    reachOf(context, target).self === true;
+  const targetIsObject = (target: import('typescript').Expression | undefined): boolean => {
+    const reach = reachOf(context, target);
+    // `unknown` means the chain continues past the cap: it may be the object,
+    // so the write is judged instead of dropped.
+    return reach.self === true || reach.unknown === true;
+  };
   /**
    * The positions a call receives the object at: the argument index for a plain
    * argument, `'container'` when the callee gets a container that holds it (it
@@ -1227,6 +1413,16 @@ export const findSpreadMutation = (
         open = true;
         continue;
       }
+      // The elements are what the CALLEE receives, so their reach is read at
+      // the call, not at the literal that first spelled them: `const args =
+      // [{}, key]; args[0] = props; decorate(...args)` hands over `props`, and
+      // reading the initializer kept the empty object the tuple started as.
+      const container = reachOf(context, argument.expression);
+      if (container.holds?.opaque) {
+        if (carriesObject(container)) spread = true;
+        open = true;
+        continue;
+      }
       let shifted = false;
       elements.forEach((element, at) => {
         if (ts.isSpreadElement(element)) {
@@ -1234,7 +1430,7 @@ export const findSpreadMutation = (
           shifted = true;
           return;
         }
-        const reach = reachOf(context, element);
+        const reach = container.holds ? readMember(container.holds, String(at)) : reachOf(context, element);
         if (!carriesObject(reach)) return;
         if (shifted) {
           spread = true;
