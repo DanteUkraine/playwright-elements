@@ -306,75 +306,44 @@ stamp into a file the project already includes.
 
 **Spreads in production.** The stamp is removed in production, so any OTHER
 spread on that DOM element is the last thing that could still write the
-attribute. Macro mode applies the strict lane's rule there: a spread the
-analysis can read (an inline literal, a `const`-bound literal, nested spreads)
-must not name the attribute in any case spelling (`RAW_ATTRIBUTE`); a key
-computed at runtime — `{ [["data", "testid"].join("-")]: "marker" }` — cannot be
-excluded at all (`RAW_ATTRIBUTE`); every other spread on a DOM element is
-`UNSAFE_SPREAD`. The literal a spread starts as is not the evidence: a write
-into that object after its declaration — directly, through an alias, `delete`,
-`Object.assign` or a `Reflect` mutator whose key the analysis cannot read — is
-judged at the level of the key (`RAW_ATTRIBUTE` when it names the attribute,
-`UNSAFE_SPREAD` when the key cannot be read), and so is a `let` key that was
-reassigned. A CALL that receives the object is decided by the callee's own
-parameter summary when the callee is a function this program declares: a helper
-that only reads the object, or writes a key it spells (`function touch(a) {
-a.title = … }`), cannot add the attribute and keeps the spread provable, while
-one that writes a key it cannot read (`function decorate(o, name) { o[name] =
-… }`) or hands the object on to code the analysis never sees is a write. A rest
-parameter maps a static element index onto the ARGUMENT, so `items[1][key]`
-writes the second argument. Every POSITION counts — `decorate(props, props, key)`
-writes the second argument — and so does every way the object travels: a tuple
-spread keeps the indices its elements carry (`const args = [props, key] as const;
-decorate(...args)`) and the WIDTH it really delivers — what the literal and its
-writes put there, floored by the type's required slots and bounded by what the
-type allows. A type is a bound, never a fact: `const prefix: [number?] = [];
-decorate(...prefix, props)` delivers NOTHING, so `props` is parameter 0 (the one
-that writes), while `[42]` shifts it onto the next parameter; a rest tail
-(`[...T[]]`) makes the width unknowable and every position open. A member written
-after the literal (`const args: [string, Record<string, string>?] = [key];
-args[1] = props; decorate(...args)`) is a position, a spread the analysis cannot
-enumerate is refused, a container that stores the object is followed
-(`const holder = { props }; holder.props[key] = …` writes `props`), a second name
-bound to that container is the SAME container (`const alias = holder;
-alias.attrs = props; holder.attrs[key] = …` writes `props`) — an alias is not a
-copy, and that covers a binding introduced by ASSIGNMENT (`let alias;
-alias = holder`) and an alias of a MEMBER (`const alias = state.holder`), an
-object pattern's DEFAULT runs only when the member may be undefined (`const
-{ attrs = props } = source` binds either value when `source` may lack `attrs`; a
-source that always carries it never binds `props`, and a member stored as
-`undefined` still does), an assignment pattern hands each target its member
-(`({ props: target } = { props })`), a getter hands over the value it returns,
-including one read through `this` (`{ attrs: props, get active() { return
-this.attrs } }` hands over the receiver's member), an object rest drops the
-members the
-pattern picks (`const { props: extracted, ...rest } = holder` leaves the
-dictionary, so `rest.dictionary[key] = …` is ordinary data), an array rest drops
-its prefix and RENUMBERS (`const [first, ...tail] = [{ greeting: 'Before' },
-props]` → `tail[0]` is `props`), and a method call on the object is judged
-through `this` inside the callee (`update() { Reflect.set(this, key, …) }`). A
-helper that writes a key it spells stays provable behind a truthiness guard
-(`if (obj) obj.title = …`), because a truthiness test reads the parameter
-instead of handing it on; `void obj` evaluates the value and drops it, so a
-parameter that spells `void _unused;` is read too. The exemption belongs to the POSITION, not to the
-operator: `const target = input || {}` is a handoff, so a write through `target`
-is judged like a write through `input`. Bindings are matched by IDENTITY, not by name: a local
-`const props` in another function is a different object, so writing to it cannot
-refuse the spread, while a write to the same binding is still judged. Ordinary props and the order they
-are evaluated in are untouched, and on a component an opaque spread stays legal
-prop forwarding. The
-verified form is the ONE-argument helper, and the adapter writes the lane's
-verdict into that call — `{...omitTestIdAttribute(rest)}` becomes
-`omitTestIdAttribute(rest, void 0, true)` while stripping and `..., false` in the
-E2E lane — because the helper's runtime default reads `process.env`, which a
-browser bundle never has. A call with an explicit attribute or strip argument is
-not rewritten (the adapter does not control that decision), so it is
-`UNSAFE_SPREAD` on a DOM element — and an OPTIONAL call
-(`omitTestIdAttribute?.(rest)`) is refused for the same reason. The stripping
-copy carries the object's own enumerable properties, symbol keys included, and
-keeps an own `__proto__` key as a plain property, so `Object.hasOwn` answers the
-same in both lanes. Import it from
-`@playwright-elements/testids/strippable`.
+attribute. Macro mode proves that spread by SHAPE, never by tracing the runtime
+value. Exactly three forms are accepted:
+
+1. an inline object literal with statically known keys — `{...{ title: props.title }}`
+   (nested spreads are judged the same way);
+2. a local `const` bound to such a literal whose every other use is a spread or
+   a read of one of its PRIMITIVE members (`{props.title}`);
+3. `{...omitTestIdAttribute(props)}` — the one-argument form of the package
+   helper, which the adapter rewrites to strip in production and keep in E2E.
+
+Everything else is `UNSAFE_SPREAD` with `file:line:col`, and the message names
+both migrations: enumerate the fields (`{...{ id: props.id }}`) or call the
+helper. Passing the object to a call, aliasing it, writing through a member,
+storing it in a container, exporting it, a parameter, a `let`, a class field, a
+loop binding or an object-valued member read all move it to that explicit path.
+An explicitly given reserved key is `RAW_ATTRIBUTE` in any case spelling: a JSX
+attribute, a literal key (`{ 'data-testid': 'x' }`, `{ ['DATA-TESTID']: 'x' }`),
+a computed key whose name cannot be read, and a static write
+(`props['data-testid'] = 'x'`). On a component an opaque spread stays ordinary
+prop forwarding.
+
+```tsx
+import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';
+
+// Not proven (the object reaches a call): refused in both lanes.
+decorate(props);
+<li {...props} {...testIdProps('watchlist.row', rowId)} />;
+
+// The explicit form: the route stays, the reserved key is stripped.
+decorate(props);
+<li {...omitTestIdAttribute(props)} {...testIdProps('watchlist.row', rowId)} />;
+```
+
+The RC2 rule traced writes through tuples, defaults, getters and foreign calls
+to decide this; six of those shapes leaked into a production DOM, and a
+false refusal blocked valid builds. A shape outside the three above is a build
+failure with a one-line fix instead of a guess, and the business props, effects
+and their order are unchanged by the migration.
 
 **Production dependencies.** The generated registry is the typed mirror of the
 stamps, not an application dependency: a production module that imports it

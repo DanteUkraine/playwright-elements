@@ -426,64 +426,24 @@ in code; the DOM check covers the instances actually rendered.
   two files are saved at once the verdict is the current set in EITHER request
   order - the module that takes a path another file just released answers 200
   even when it is asked first.
-- Every other spread on a DOM element is held to the strict lane's rule, because
-  in production the stamp is gone and the spread is the only thing left that
-  could write the attribute: a spread the analysis can read must not name the
-  attribute in any case spelling (`RAW_ATTRIBUTE`), a key computed at runtime
-  (`{ [["data", "testid"].join("-")]: "marker" }`) cannot be excluded at all
-  (`RAW_ATTRIBUTE`), and any other spread there is `UNSAFE_SPREAD`. The literal a
-  spread starts as is not the evidence: a write into that object after its
-  declaration - directly, through an alias, `delete`, `Object.assign` or a
-  `Reflect` mutator whose key the analysis cannot read - is judged at the level
-  of the key (`RAW_ATTRIBUTE` when it names the attribute, `UNSAFE_SPREAD` when
-  the key cannot be read), and so is a `let` key that was reassigned. A CALL
-  that receives the object is judged by the callee's own parameter summary when
-  the callee is a function this program declares: a helper that only reads the
-  object, or writes a key it spells, keeps the spread provable, and one that
-  writes a key it cannot read (`function decorate(o, name) { o[name] = … }`) or
-  hands the object on does not. Every POSITION counts (`decorate(props, props,
-  key)` writes the second argument), and so does every way the object travels: a
-  tuple spread keeps its indices (`const args = [props, key] as const;
-  decorate(...args)`) AND the WIDTH it really delivers - what the literal and
-  its writes put there, floored by the type's required slots and bounded by what
-  the type allows. A type is a bound, never a fact: `const prefix: [number?] =
-  []; decorate(...prefix, props)` delivers NOTHING, so `props` is parameter 0
-  (the one that writes), while `[42]` shifts it onto the next parameter; a rest
-  tail (`[...T[]]`) makes the width unknowable and every position open. A member
-  written after the literal (`const args: [string, Record<string, string>?] =
-  [key]; args[1] = props; decorate(...args)`) is a position, a spread the
-  analysis cannot enumerate is refused, a container that stores the object is
-  followed
-  (`const holder = { props }; holder.props[key] = …` writes `props`), a second
-  name bound to that container is the SAME container (`const alias = holder;
-  alias.attrs = props; holder.attrs[key] = …` writes `props`) - an alias is not
-  a copy, and that covers a binding introduced by ASSIGNMENT (`let alias;
-  alias = holder`) and an alias of a MEMBER (`const alias = state.holder`), an
-  object pattern's DEFAULT runs only when the member may be undefined
-  (`const { attrs = props } = source` binds either value when `source` may lack
-  `attrs`; a source that always carries it never binds `props`, and a member
-  stored as `undefined` still does), an assignment pattern hands each target its
-  member (`({ props: target } = { props })`), a getter hands over the value it
-  returns, including one read through `this` (`{ attrs: props, get active() {
-  return this.attrs } }` hands over the receiver's member), an object rest keeps
-  the members the
-  pattern does not pick and drops the ones it does (so `rest.dictionary[key] = …`
-  after `const { props: extracted, ...rest } = holder` is ordinary data, while
-  `rest.props[key] = …` is a write), an array rest drops its prefix and
-  RENUMBERS (`const [first, ...tail] = [{ greeting: 'Before' }, props]` →
-  `tail[0]` is `props`), and a method call on the object is judged through
-  `this` inside the callee (`update() { Reflect.set(this, key, …) }`). A helper
-  that writes a key it spells stays provable behind a truthiness guard
-  (`if (obj) obj.title = …` reads the parameter, it does not hand it on, and
-  `void obj` evaluates and drops it the same way) - the
-  exemption belongs to the POSITION, not to the operator, so `const target =
-  input || {}` is a handoff and a write through `target` is judged like a write
-  through `input`.
-  Bindings are matched by IDENTITY, not by name: a local `const props` in
-  another function is a different object, so writing to it cannot refuse the
-  spread, while a write to the same binding is still judged. Ordinary props and
-  the order they are evaluated in are untouched. On a component an opaque spread
-  stays legal prop forwarding.
+- Every other spread on a DOM element is PROVEN by shape, never by tracing a
+  runtime value. Exactly three forms are accepted: an inline object literal with
+  statically known keys (`{...{ title: props.title }}`, nested spreads judged the
+  same way), a local `const` bound to such a literal whose every other use is a
+  spread or a read of one of its PRIMITIVE members (`{props.title}`), and
+  `{...omitTestIdAttribute(props)}`. Everything else is `UNSAFE_SPREAD` with
+  `file:line:col` - and the message names BOTH migrations: enumerate the fields
+  (`{...{ id: props.id }}`) or call the helper. An explicitly given reserved key
+  is still `RAW_ATTRIBUTE` in any case spelling: a JSX attribute, a literal key
+  (`{ 'data-testid': 'x' }`, `{ ['DATA-TESTID']: 'x' }`), a computed key whose
+  name cannot be read, and a static write (`props['data-testid'] = 'x'`). On a
+  component an opaque spread stays ordinary prop forwarding.
+- Why the narrowing: the previous rule traced the object to decide whether a
+  write could reach it, so a tuple's runtime width, a destructuring default that
+  cannot run, the order of a getter's properties, a rest offset or a write inside
+  a foreign call decided whether the attribute shipped - and six of those shapes
+  leaked into a production DOM. A shape that is not one of the three above is now
+  a build failure with a one-line fix, not a guess.
 - The verified form is `{...omitTestIdAttribute(rest)}` with EXACTLY one
   argument, and the adapter writes the lane's verdict into the call
   (`rest, void 0, true` in a stripping build, `false` in the E2E lane): the

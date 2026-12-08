@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] — `@playwright-elements/testids` 1.1.0 next RC
+
+### Changed
+
+- **Macro mode proves a DOM spread by SHAPE, not by tracing a runtime value.**
+  Only three forms are accepted for a non-stamp spread on a DOM element: an
+  inline object literal with statically known keys, a local `const` bound to such
+  a literal whose every other use is a spread (or a read of one of its primitive
+  members), and `{...omitTestIdAttribute(props)}`. Everything else is
+  `UNSAFE_SPREAD` with `file:line:col` and both migrations in the message.
+  The RC2 analysis modelled tuple width, destructuring defaults, getter order,
+  rest offsets and writes inside foreign calls to decide the same question; six
+  of those shapes shipped the attribute into a production DOM while the CLI and
+  both builds exited 0, and one of them refused a valid build. A shape outside
+  the three above is now a build failure with a one-line fix.
+- **`RAW_ATTRIBUTE` is unchanged for an explicitly given reserved key** in any
+  case spelling: a JSX attribute, a literal key, a computed key whose name cannot
+  be read, and a static write (`props['data-testid'] = 'x'`).
+
+### Fixed
+
+- **Strict lane: no member value is assumed at a call.** `keyInitRefusal` no
+  longer reads the last assignment to a member as proof of what a call runs. One
+  write anywhere in the file - a conditional one, or one inside a function nobody
+  calls - makes the target unprovable, and `.bind()`, an alias and a conditional
+  callee are refused the same way. Production no longer ships a page whose E2E
+  lane throws `Cannot access … before initialization`.
+
+### Migration (RC2 → this release)
+
+Every row keeps the business props, effects and their order; only the spread
+changes. `omitTestIdAttribute` already covers the read order, getters, symbols
+and an own `__proto__`.
+
+| RC2 shape | Explicit form |
+| --- | --- |
+| `decorate(...args, props)` (tuple width and offsets) | `{...omitTestIdAttribute(props)}` |
+| `const { attrs = props } = source` | `{...omitTestIdAttribute(props)}` |
+| `holder.attrs[key] = …` through a getter or a container | `{...omitTestIdAttribute(props)}` |
+| `const holder = { props }` before the spread | `{...omitTestIdAttribute(props)}` |
+| `props.attrs[key] = …` (object-valued member) | `{...{ attrs: props.attrs }}` or the helper |
+| a class field, a loop binding, a parameter, a `let` | the helper, or enumerate the fields |
+| `props.title = …` then `{...props}` | the helper (the write itself stays) |
+| strict: a key captured from an outer scope | pass it as a parameter: `function render(key: string)`, called as `render(key)` |
+
+---
+
 ## [1.21.0] - 2026-12-03
 
 The framework package now ships the `@playwright-elements/testids` 1.1.0 API.

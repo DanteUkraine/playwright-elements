@@ -147,91 +147,49 @@ and the plugin, so generator and transformer always agree):
   `MACRO_KEY_BINDING`, `MACRO_KEY_TYPE`, `MACRO_ANALYSIS` (keyed stamp without a
   checker — never a silent pass), `UNANALYZED_MODULE` (unanalyzed bundled TSX),
   `UNSTRIPPED_MACRO` / `RETAINED_TEST_ID` (artifact scan in a stripping build).
-- The object a non-stamp spread reads is judged AT THE SPREAD, in the macro lane
-  only: a mutator whose key the analysis cannot read
-  (`Reflect.set(props, attr, …)`, `Object.defineProperty(props, attr, …)`), a
-  `let` key that was reassigned (`let name = 'title'; name = attr;
-  props[name] = …`), and a CALL that receives the object are writes. A call is
-  decided by the callee's own parameter summary when the callee is a function the
-  program declares — a helper that only reads the object, or writes a key it
-  spells (`function touch(a) { a.title = … }`), cannot add the attribute and
-  keeps the spread provable, while one that writes a key it cannot read
-  (`function decorate(o, name) { o[name] = … }`), hands the object on (a return,
-  a store, `arguments`, an unresolved call), or is re-entered through a cycle
-  does not — and by the argument index otherwise, so a rest parameter maps
-  `items[1]` onto the SECOND argument. EVERY position is judged, not only the
-  first: `decorate(props, props, attr)` writes the second one, and the positions
-  are counted LEFT TO RIGHT with every preceding argument accounted for, so
-  `decorate(false, ...args)` hands the object to parameter 1 — the position the
-  callee writes — not to the flag. So is every way the object can travel: a
-  TUPLE spread keeps the indices its elements carry after that offset
-  (`const args = [props, key] as const; decorate(false, ...args)`), and it reads
-  those elements AT THE CALL, not at the literal that first spelled them
-  (`const args = [{}, key]; args[0] = props; decorate(...args)` hands over
-  `props`), a spread this analysis cannot enumerate is refused outright (as is
-  any argument after it: its position is unknowable — and the WIDTH a tuple
-  delivers is the one it really has: what the literal and its writes put there,
-  floored by the type's required slots and bounded by what the type allows. A
-  type is a bound, never a fact: `const prefix: [number?] = [];
-  decorate(...prefix, props)` delivers NOTHING, so `props` is parameter 0 (the
-  one that writes), while `[42]` shifts it onto the next parameter; a rest tail
-  (`[...T[]]`) makes the width unknowable and every position open), a CONTAINER
-  that stores the object is followed
-  at any depth (`const holder = { inner: { props } }; holder.inner.props[key] =
-  …` mutates props, `holder.other = …` does not), a member picked by
-  DESTRUCTURING is the member it picks (`const { props: target } = holder`,
-  `const [first] = [holderEntry]`, a nested pattern too), an
-  alias bound by ASSIGNMENT is the same object (`let alias: typeof props;
-  alias = props; alias[key] = …`, and `holder.inner = { props }` stores it — as
-  does a member ASSIGNED a container two levels down, `holder.inner.props =
-  props`, which is what `holder.inner.props[key] = …` then writes through), a
-  container bound to a second name is the SAME container (`const alias = holder;
-  alias.attrs = props; holder.attrs[key] = …` writes props: an alias is not a
-  copy — and that covers a binding introduced by ASSIGNMENT (`let alias;
-  alias = holder`) and an alias of a MEMBER (`const alias = state.holder`), a
-  getter reading `this` (`{ attrs: props, get active() { return this.attrs } }`
-  hands over the receiver's member), an OBJECT PATTERN's DEFAULT runs only when
-  the member may be undefined (`const { attrs = props } = source` binds either
-  value when `source` may lack `attrs`; a source that always carries it never
-  binds `props`, and a member stored as `undefined` still does), an ASSIGNMENT
-  pattern hands each target its member
-  (`({ props: target } = { props })`, `[first, ...tail] = …`, a nested pattern
-  and a member target too), a GETTER hands over the value it returns
-  (`const holder = { get attrs() { return props } }`; every `return` joins the
-  union), an object REST keeps the members the pattern does not pick and drops
-  the ones it does (`const { props: extracted, ...rest } = holder` → `rest`
-  holds the dictionary only, so `rest.dictionary[key] = …` stays ordinary data,
-  while `rest.props[key] = …` after `const { title, ...rest } = holder` is a
-  write into props), and an ARRAY REST drops its prefix and RENUMBERS the window
-  it keeps (`const [first, ...tail] = [{ greeting: 'Before' }, props]` → `tail[0]`
-  is props; with `[props, dictionary]` it is the dictionary), a
-  CONDITIONAL container is the union of its branches (`left ? { first: props } :
-  { second: props }` reports the object under BOTH names; keeping the first
-  branch lost the second, and `??`, `||` and `&&` pick one of two values the
-  same way), and a member whose NAME is computed at runtime (`{ [slot]: props }`)
-  keeps its VALUE: the container records it as an unnamed member, an unknown
-  name reads every named member plus every unnamed one, and a spelled name reads
-  the same union (because `slot` may evaluate to it) — so
-  `holder[slot].props[key] = …` is refused while a dictionary read at a computed
-  key (`dictionaries[locale][token] = 'After'`) stays ordinary data. An unknown
-  NAME is not an unknown VALUE: only an unbounded member set (a union past the
-  depth cap) makes every read unprovable, and running out of depth is
-  UNCERTAINTY, never an empty answer — a chain longer than the walk
-  (`page.layout.…attrs.props[key] = …`) resolves to "may be anything" and the
-  write is judged. A container may store ITSELF (`holder.self = holder`): the
-  reference is recorded and every comparison over the shape is cycle-safe, so
-  the analysis always TERMINATES (a cycle that never writes props stays
-  provable, a write reached through it is refused), and
-  a method call on the object is judged through `this` inside the callee
-  (`update() { Reflect.set(this, key, …) }`, `this[key] = …`, `return this`),
-  where `this` is the receiver — argument 0. An OPTIONAL call is a call
-  (`decorate?.(props, key)`, `props.update?.(key)`, `inner?.(first)`): nothing
-  here can prove the callee is undefined, so it is judged exactly like the plain
-  form. Bindings are matched by IDENTITY (the symbol the checker resolves),
-  not by name: a local `const props` in another function is a different object,
-  so a write to it cannot refuse the spread, while the same binding in the same
-  scope is still judged. The strict lane keeps its own published contract for
-  calls (the artifact scan); see §5.
+- A non-stamp spread on a DOM element is PROVEN by shape, never by tracing the
+  runtime value. Exactly three forms are accepted:
+  1. an inline object literal with statically known keys,
+     `{...{ title: props.title }}` (nested spreads are judged by the same rule);
+  2. a local `const` bound to such a literal whose every OTHER use is a spread
+     (`{...props}` or a nested `{...props}`) or a read of one of its PRIMITIVE
+     members (`{props.title}`); a `const` binding alone proves nothing;
+  3. `{...omitTestIdAttribute(props)}` - the one-argument form of the package
+     helper, resolved by symbol, which the adapter rewrites to strip in
+     production and keep in E2E.
+  Everything else is `UNSAFE_SPREAD` with `file:line:col` and BOTH migrations in
+  the message. So passing the object to a call, aliasing it, writing through a
+  member, storing it in a container, exporting it, a parameter, a `let`, a
+  class field, a loop binding or an object-valued member read all move the
+  object to the explicit path - and none of the tuple width, the reachability
+  of a destructuring default, the order of a getter's properties, a rest offset
+  or a write inside a foreign call has to be modelled to decide it. On a
+  COMPONENT an opaque spread stays ordinary prop forwarding; a key the analysis
+  CAN read must still not be the attribute.
+- `RAW_ATTRIBUTE` is kept for an explicitly given reserved key, in any case
+  spelling: a JSX attribute, a literal key (`{ 'data-testid': 'x' }`,
+  `{ ['DATA-TESTID']: 'x' }`), a computed key whose name cannot be read
+  (`{ [attr]: 'x' }`), and a static write (`props['data-testid'] = 'x'`).
+- Outside every analyzed tsconfig the analysis has no checker, so a name is
+  resolved only when it means ONE binding in the file; the helper needs a
+  checker (it is matched by symbol), so a module Vite bundles outside the
+  program must either use an inline literal or be added to a tsconfig.
+- Migration, RC2 -> final (the business result is unchanged in every row):
+
+  | shape that lost automatic proof | explicit form |
+  | --- | --- |
+  | `decorate(...args, props)` (tuple width, offsets) | `{...omitTestIdAttribute(props)}` |
+  | `const { attrs = props } = source` (default reachability) | `{...omitTestIdAttribute(props)}` |
+  | `holder.attrs[key] = …` through a getter or container | `{...omitTestIdAttribute(props)}` |
+  | `const holder = { props }` after a store | `{...omitTestIdAttribute(props)}` |
+  | `props.attrs[key] = …` (object-valued member) | `{...{ attrs: props.attrs }}` or the helper |
+  | `new Holder().attrs[key] = …` (class field) | the helper |
+  | `for (const item of [props]) item[key] = …` | the helper |
+  | `props.title = …` then `{...props}` | the helper (the write itself stays) |
+  | a parameter or a `let` holding props | enumerate the fields, or the helper |
+
+  The helper's semantics cover the read order, getters, symbols and an own
+  `__proto__`; it is the only automatic rewrite of business props.
 - Path grammar (`validateStampPath`): dot-separated segments, each
   `[a-z][a-zA-Z0-9]*`; no empty segments; `constructor`/`prototype`/`__proto__`
   reserved; ≤32 segments, ≤256 chars. File name/line/scan order never matter.
@@ -686,11 +644,20 @@ export default defineConfig({
   member nested in another literal) is the closure and is refused before the
   key exists, while an independent method that happens to be called `render`
   (`const holder = { render() { return 'safe' } }; holder.render()`) is a
-  different function and keeps both lanes green. The member is read AT THE CALL:
-  `holder.render = render` decides what `holder.render()` runs (a member reached
-  through another container, `state.holder.run()`, and a bound copy,
-  `const run = holder.run.bind(holder)`, too), so the literal's arrow proves
-  nothing once it is overwritten.
+  different function and keeps both lanes green. There is NO proof of a
+  member's value at the call: one assignment anywhere in the file (`holder.render
+  = render` after the literal, inside a branch, or inside a function nobody
+  calls) means the member could hold the closure, so the early call is refused -
+  a conditional write of a safe function does not prove the original is
+  unreachable, and an assignment in an uncalled function changes nothing at
+  runtime. `.bind()` fixes the function at the bind point, `holder['run']()` and
+  `const launch = holder.run` are the same member, and a target this build cannot
+  name (a conditional callee, a call result) is refused too. The migration is one
+  line: pass the prepared key as a parameter, `function render(key: string)`,
+  called as `render(key)` after the key exists - the supported forms inside the
+  function are a literal, a parameter of that function, or a local `const`
+  initialized before the stamp in the same execution, and a dynamic `string` key
+  still needs its whitespace guard in both modes.
 - **Registries and module evaluation.** A hand-written registry needs positive
   evidence: an object/array literal of statically named plain data or
   package-builder calls (`sid`/`factory`/`bareFactory`/`unsafeId`/`ns`/
