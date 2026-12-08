@@ -62,10 +62,16 @@ jobs:
       # so the plain run is skipped where the gate runs: running both took
       # 16 min + 35+ min on ubuntu/Node 22 and the gate was killed by its own
       # timeout while every test was passing. Other runners keep the plain run.
+      #
+      # The 45 min budget matches the gate below: the suite now runs TWO
+      # fresh-tarball harnesses (round 15 and round 16), each packing the
+      # package, installing it into a clean consumer and building both lanes.
+      # On a macOS runner that pushed the plain run past the old 25 min while
+      # every test was passing - the step, not a test, was what failed.
       - name: Run test ids package tests
         if: matrix.platform != 'ubuntu-latest' || matrix.node != '22'
         run: npm run test:unit --workspace @playwright-elements/testids
-        timeout-minutes: 25
+        timeout-minutes: 45
       - name: Coverage gate (package)
         if: matrix.platform == 'ubuntu-latest' && matrix.node == '22'
         run: npm run ci:check-coverage
@@ -112,7 +118,7 @@ jobs:
         timeout-minutes: 15
       - name: Run test ids package tests
         run: bun run --filter=@playwright-elements/testids test:unit
-        timeout-minutes: 25
+        timeout-minutes: 45
       - name: Run integration tests
         run: bun run integration:test
         timeout-minutes: 15
