@@ -29,6 +29,7 @@ interface MergedCoverage {
 
 interface CoverageModule {
   lineCoverageOf(data: unknown): number;
+  dumpClassOf(text: string): 'suite' | 'child';
   mergeBatchReports(reports: readonly Record<string, unknown>[]): {
     readonly coverage: MergedCoverage;
     readonly chunkBest: Map<string, number>;
@@ -92,4 +93,20 @@ test('a merge that loses a batch is reported with both numbers', async () => {
   const merged = module.mergeBatchReports([first()]);
   const lost = module.lostLinesOf(merged.coverage, both.chunkBest, (file) => file);
   expect(lost.join('\n')).toContain('one chunk reported 3 covered lines, the merged report 2');
+});
+
+/**
+ * The gate never batches a suite dump with a child dump: the worker executes
+ * `lib/cli/stamps.js` densely while one spawned CLI covers a narrow path, and
+ * one c8 batch over both loses the worker's ranges (measured: 97.07% apart,
+ * 94.17% mixed, over the same dumps). The classifier is the whole fix, so it is
+ * pinned here instead of only in a comment.
+ */
+test('a dump is classified by the worker that wrote it, not by its name', async () => {
+  const module = await load();
+  // A Playwright worker dump carries the spec modules it loaded …
+  expect(module.dumpClassOf('{"result":[{"url":"file:///repo/packages/testids/test/stamps-analyzer.spec.ts"}]}')).toBe('suite');
+  // … and a spawned CLI never loads a test file at all.
+  expect(module.dumpClassOf('{"result":[{"url":"file:///repo/packages/testids/lib/cli/stamps.js"}]}')).toBe('child');
+  expect(module.dumpClassOf('{"result":[]}')).toBe('child');
 });

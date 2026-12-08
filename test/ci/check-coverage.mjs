@@ -49,6 +49,22 @@ const REPORT_FLAGS = [
 ];
 
 /**
+ * Which kind of process wrote a dump.
+ *
+ * A SUITE dump comes from the Playwright worker that ran the in-process specs:
+ * it executes `lib/cli/stamps.js` from `analyzeStamps` down, so its record for
+ * that file is dense. A CHILD dump comes from one spawned `generate-registry`
+ * (or one Vite build): it executes a narrow path, so its record for the same
+ * file is mostly empty. Merging both into ONE c8 batch loses the worker's
+ * ranges: measured on a 1257-dump run, the CLI group reports 97.07% when the
+ * classes are reported apart and 94.17% when they share batches — the same
+ * range-merging failure as the batch-size note above, triggered by the size
+ * difference between the records instead of their count. The classes never
+ * mix, and the batch size stays small inside each one.
+ */
+export const dumpClassOf = (text) => (text.includes('/packages/testids/test/') ? 'suite' : 'child');
+
+/**
  * Covered lines in one file record of a coverage report.
  *
  * Read through istanbul's model, NOT from a `data.l` map: `c8 report
@@ -103,6 +119,11 @@ const main = () => {
   const dumps = readdirSync(dumpDir)
     .filter((name) => name.endsWith('.json'))
     .sort();
+  const batchesOf = (names) => {
+    const found = [];
+    for (let start = 0; start < names.length; start += CHUNK_SIZE) found.push(names.slice(start, start + CHUNK_SIZE));
+    return found;
+  };
 
   if (!dumps.length) {
     console.error(`FAIL: no V8 coverage dumps found in ${dumpDir}`);
@@ -116,13 +137,22 @@ const main = () => {
 
   const reports = [];
 
+  // Classify before batching: a suite dump and a child dump describe disjoint
+  // executions of the same file, and c8 loses the denser record when the two
+  // share a batch (see `dumpClassOf`).
+  const classes = { suite: [], child: [] };
+  for (const name of dumps) {
+    classes[dumpClassOf(readFileSync(join(dumpDir, name), 'utf8'))].push(name);
+  }
+  const batches = [...batchesOf(classes.suite), ...batchesOf(classes.child)];
+
   try {
-    for (let start = 0; start < dumps.length; start += CHUNK_SIZE) {
-      const index = start / CHUNK_SIZE;
+    for (let index = 0; index < batches.length; index += 1) {
+      const batch = batches[index];
       const chunkDir = join(scratch, `dumps-${index}`);
       const reportDir = join(scratch, `report-${index}`);
       mkdirSync(chunkDir, { recursive: true });
-      for (const name of dumps.slice(start, start + CHUNK_SIZE)) cpSync(join(dumpDir, name), join(chunkDir, name));
+      for (const name of batch) cpSync(join(dumpDir, name), join(chunkDir, name));
       // c8 can die on a large batch (SIGSEGV, exit 139) without writing a report;
       // that is the tool failing, not the suite, so the batch is retried — and a
       // report that is merely incomplete is caught by the union invariant below.

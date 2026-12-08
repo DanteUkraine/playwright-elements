@@ -24,6 +24,11 @@
 # uncovered), which is what made this gate report a different number for the
 # same tree. Do not replace the chunked merge with one `c8 report` call.
 #
+# Dumps are also reported in two classes (the suite worker, and the child
+# processes it spawns): one batch never mixes them, because c8 drops the denser
+# record when a mostly-empty record of the same file shares its batch. See
+# `dumpClassOf` in check-coverage.mjs.
+#
 # Usage:
 #   test/ci/check-coverage.sh                  # run the suite, then gate
 #   test/ci/check-coverage.sh --report-only    # reuse PE_COVERAGE_DIR dumps
