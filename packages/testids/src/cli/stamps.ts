@@ -519,7 +519,27 @@ interface ReferenceModel {
   readonly holds: Map<BindingKey, Holds>;
   /** Bindings whose value the walk could not read: any member of them is open. */
   readonly unknown: Set<BindingKey>;
+  /**
+   * `const alias = holder` names the SAME container. Copying the container's
+   * member map gave the alias a map of its own, so `alias.attrs = props` was
+   * recorded on the copy and `holder.attrs[key] = …` read the original empty
+   * member: the write reached the object and the analysis never saw it.
+   */
+  readonly sameAs: Map<BindingKey, BindingKey>;
 }
+
+/** The binding an alias finally names, following `const a = b` chains. */
+const aliasTargetOf = (model: ReferenceModel, key: BindingKey): BindingKey => {
+  const seen = new Set<BindingKey>();
+  let current = key;
+  while (!seen.has(current)) {
+    seen.add(current);
+    const next = model.sameAs.get(current);
+    if (next === undefined) return current;
+    current = next;
+  }
+  return current;
+};
 
 interface ReachContext {
   readonly ts: TsApi;
@@ -548,6 +568,70 @@ const bindingKeyOf = (
 };
 
 /**
+ * The expressions a function RETURNS, without descending into a nested function
+ * (a getter that returns `props` is the member's value; a callback inside it is
+ * not).
+ */
+const returnedExpressionsOf = (
+  ts: TsApi,
+  fn: import('typescript').FunctionLikeDeclaration,
+): import('typescript').Expression[] => {
+  const found: import('typescript').Expression[] = [];
+  const visit = (node: Node): void => {
+    if (node !== fn && isFunctionLike(ts, node)) return;
+    if (ts.isReturnStatement(node) && node.expression) found.push(node.expression);
+    ts.forEachChild(node, visit);
+  };
+  if (fn.body) visit(fn.body);
+  return found;
+};
+
+/**
+ * What a rest element collects. An OBJECT rest drops the members the pattern
+ * names and keeps the references it does not; an ARRAY rest drops the prefix
+ * and RENUMBERS the window it keeps, because `tail[0]` is the element at the
+ * rest's own position - not the element at index 0.
+ */
+const shiftedHolds = (holds: Holds, from: number): Holds => {
+  const named = new Map<string, Reach>();
+  for (const [name, reach] of holds.named) {
+    if (!/^\d+$/.test(name)) {
+      named.set(name, reach);
+      continue;
+    }
+    const index = Number(name);
+    if (index >= from) named.set(String(index - from), reach);
+  }
+  return holdsOf(named, [...holds.unnamed], holds.opaque);
+};
+
+const restOfPattern = (
+  ts: TsApi,
+  checker: TypeChecker | undefined,
+  element: import('typescript').BindingElement,
+  holds: Holds,
+): Holds => {
+  const parent = element.parent;
+  if (!ts.isArrayBindingPattern(parent)) {
+    const excluded = new Set<string>();
+    for (const other of parent.elements) {
+      if (!ts.isBindingElement(other) || other === element) continue;
+      const key = other.propertyName ?? other.name;
+      const name =
+        ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)
+          ? staticPropertyName(ts, checker, key)
+          : undefined;
+      if (name !== undefined) excluded.add(name);
+    }
+    const named = new Map<string, Reach>();
+    for (const [name, reach] of holds.named) if (!excluded.has(name)) named.set(name, reach);
+    return holdsOf(named, [...holds.unnamed], holds.opaque);
+  }
+  const index = parent.elements.indexOf(element);
+  return shiftedHolds(holds, index < 0 ? 0 : index);
+};
+
+/**
  * The object a write reaches through `expression`.
  *
  * A container is not the object, so a write THROUGH the container itself
@@ -571,7 +655,9 @@ const reachOf = (
   const { ts, checker, model } = context;
   const inner = unwrapExpression(ts, expression);
   if (ts.isIdentifier(inner)) {
-    const key = bindingKeyOf(ts, checker, inner);
+    // An alias names the container it was bound to, so the read is the read of
+    // that binding.
+    const key = aliasTargetOf(model, bindingKeyOf(ts, checker, inner));
     // An unreadable binding is the top of the lattice: nothing below it can be
     // excluded, so every member read through it stays open.
     if (model.unknown.has(key)) return { unknown: true };
@@ -614,6 +700,21 @@ const reachOf = (
         for (const [name, reach] of spread.holds.named) named.set(name, reach);
         unnamed.push(...spread.holds.unnamed);
         opaque = opaque || spread.holds.opaque;
+        continue;
+      }
+      if (ts.isGetAccessorDeclaration(property)) {
+        // A getter hands over the value it RETURNS: `{ get attrs() { return
+        // props } }` stores props under `attrs`, so a write through
+        // `holder.attrs[key]` reaches the spread object. Every return joins the
+        // union - the getter may take either branch.
+        let returned: Reach = {};
+        for (const expression of returnedExpressionsOf(ts, property)) {
+          returned = unionOf(returned, reachOf(context, expression, depth + 1));
+        }
+        if (!returned.self && !returned.holds && !returned.unknown) continue;
+        const getterName = staticPropertyName(ts, checker, property.name);
+        if (getterName === undefined) unnamed.push(returned);
+        else named.set(getterName, returned);
         continue;
       }
       const value = ts.isPropertyAssignment(property)
@@ -856,7 +957,7 @@ const referenceModelOf = (
   sourceFile: SourceFile,
   declaration: Node,
 ): ReferenceModel => {
-  const model: ReferenceModel = { self: new Set(), holds: new Map(), unknown: new Set() };
+  const model: ReferenceModel = { self: new Set(), holds: new Map(), unknown: new Set(), sameAs: new Map() };
   const own = (declaration as { name?: Node }).name;
   // The object itself, by its own binding. An unresolved name still gets a key
   // of its own (`name:props`), which can only make the analysis stricter.
@@ -864,6 +965,9 @@ const referenceModelOf = (
   const context: ReachContext = { ts, checker, model };
   /** Records what `key` now denotes; true when the model learned something. */
   const record = (key: BindingKey, reach: Reach): boolean => {
+    // An alias and the binding it names are one entry: `alias.attrs = props`
+    // has to be visible through `holder.attrs`, so both resolve to the same key.
+    key = aliasTargetOf(model, key);
     let changed = false;
     if (reach.unknown === true) {
       if (model.unknown.has(key)) return false;
@@ -893,7 +997,18 @@ const referenceModelOf = (
   const bindDeclaration = (name: Node, initializer: import('typescript').Expression): void => {
     const reach = reachOf(context, initializer);
     if (ts.isIdentifier(name)) {
-      if (record(bindingKeyOf(ts, checker, name), reach)) changed = true;
+      const target = bindingKeyOf(ts, checker, name);
+      // `const alias = holder` does not copy the container: the alias names the
+      // same object, so a member stored through either is stored for both.
+      const source = unwrapExpression(ts, initializer);
+      if (ts.isIdentifier(source)) {
+        const origin = bindingKeyOf(ts, checker, source);
+        if (origin !== target && model.sameAs.get(target) !== origin) {
+          model.sameAs.set(target, origin);
+          changed = true;
+        }
+      }
+      if (record(target, reach)) changed = true;
       return;
     }
     /**
@@ -908,14 +1023,16 @@ const referenceModelOf = (
       }
       if (!ts.isBindingElement(element)) return;
       if (element.dotDotDotToken) {
-        // `const { title, ...rest } = holder` copies every member the names do
-        // not spell - the container's whole member set, references included.
-        // Following only named elements lost `rest.props[key] = …`.
+        // `const { title, ...rest } = holder` keeps the members the names do
+        // not pick - references included - and drops the ones they do.
+        // `const [first, ...tail] = tuple` drops the prefix and renumbers what
+        // it keeps, so `tail[0]` is the element after `first`.
         if (!ts.isIdentifier(element.name)) return;
         if (value.unknown || value.holds?.opaque) {
           if (record(bindingKeyOf(ts, checker, element.name), value.unknown ? value : { unknown: true })) changed = true;
         } else if (value.holds) {
-          if (record(bindingKeyOf(ts, checker, element.name), { holds: cloneHolds(value.holds) })) changed = true;
+          const holds = restOfPattern(ts, checker, element, value.holds);
+          if (record(bindingKeyOf(ts, checker, element.name), { holds })) changed = true;
         }
         return;
       }
@@ -936,6 +1053,9 @@ const referenceModelOf = (
         if (index < 0) return;
         member = readMember(value.holds, String(index));
       } else return;
+      // A DEFAULT runs when the member is undefined (`const { attrs = props }`),
+      // so the bound name may be either value: the union keeps both routes.
+      if (element.initializer) member = unionOf(member, reachOf(context, element.initializer, depth + 1));
       if (ts.isIdentifier(element.name)) {
         if (record(bindingKeyOf(ts, checker, element.name), member)) changed = true;
       } else {
@@ -943,6 +1063,84 @@ const referenceModelOf = (
       }
     };
     bind(name, reach, 0);
+  };
+  /**
+   * `({ props: target } = { props })` and `[first, ...tail] = …` hand each
+   * target the member it picks, exactly like a declaration pattern: the same
+   * member map, the same defaults, the same rest window.
+   */
+  const bindAssignmentTarget = (target: import('typescript').Expression, value: Reach, depth: number): void => {
+    if (depth > MAX_REACH_DEPTH) return;
+    const inner = unwrapExpression(ts, target);
+    if (ts.isIdentifier(inner)) {
+      if (record(bindingKeyOf(ts, checker, inner), value)) changed = true;
+      return;
+    }
+    if (ts.isObjectLiteralExpression(inner) || ts.isArrayLiteralExpression(inner)) {
+      bindAssignmentPattern(inner, value, depth + 1);
+      return;
+    }
+    if ((ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) && !inner.questionDotToken) {
+      // `({ props: holder.attrs } = …)` stores the object in that member.
+      const name = ts.isPropertyAccessExpression(inner)
+        ? inner.name.text
+        : staticElementKey(ts, checker, inner.argumentExpression);
+      const base = reachOf(context, inner.expression, depth + 1);
+      if (name !== undefined && base.holds !== undefined && !base.holds.opaque) {
+        base.holds.named.set(name, unionOf(base.holds.named.get(name) ?? {}, value));
+      }
+    }
+  };
+  const bindAssignmentPattern = (
+    pattern: import('typescript').ObjectLiteralExpression | import('typescript').ArrayLiteralExpression,
+    value: Reach,
+    depth: number,
+  ): void => {
+    const holds = value.holds;
+    if (depth > MAX_REACH_DEPTH || !holds) return;
+    if (ts.isObjectLiteralExpression(pattern)) {
+      const excluded = new Set<string>();
+      for (const property of pattern.properties) {
+        if (ts.isSpreadAssignment(property) || !property.name) continue;
+        const name = staticPropertyName(ts, checker, property.name);
+        if (name !== undefined) excluded.add(name);
+      }
+      for (const property of pattern.properties) {
+        if (ts.isSpreadAssignment(property)) {
+          const named = new Map<string, Reach>();
+          for (const [name, reach] of holds.named) if (!excluded.has(name)) named.set(name, reach);
+          const rest = holdsOf(named, [...holds.unnamed], holds.opaque);
+          bindAssignmentTarget(property.expression as import('typescript').Expression, { holds: rest }, depth + 1);
+          continue;
+        }
+        const name = property.name ? staticPropertyName(ts, checker, property.name) : undefined;
+        const assigned = ts.isPropertyAssignment(property)
+          ? property.initializer
+          : ts.isShorthandPropertyAssignment(property)
+            ? property.name
+            : undefined;
+        if (!assigned) continue;
+        let member = readMember(holds, name);
+        const inner = unwrapExpression(ts, assigned);
+        if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+          member = unionOf(member, reachOf(context, inner.right, depth + 1));
+          bindAssignmentTarget(inner.left as import('typescript').Expression, member, depth + 1);
+          continue;
+        }
+        bindAssignmentTarget(assigned as import('typescript').Expression, member, depth + 1);
+      }
+      return;
+    }
+    pattern.elements.forEach((element, index) => {
+      if (ts.isOmittedExpression(element)) return;
+      if (ts.isSpreadElement(element)) {
+        if (ts.isIdentifier(element.expression)) {
+          if (record(bindingKeyOf(ts, checker, element.expression), { holds: shiftedHolds(holds, index) })) changed = true;
+        }
+        return;
+      }
+      bindAssignmentTarget(element, readMember(holds, String(index)), depth + 1);
+    });
   };
   let changed = false;
   for (let pass = 0; pass < 6; pass++) {
@@ -957,7 +1155,16 @@ const referenceModelOf = (
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
         const reach = reachOf(context, node.right);
         const left = node.left;
-        if ((reach.self || reach.holds) && ts.isIdentifier(left)) {
+        const unwrappedLeft = unwrapExpression(ts, left);
+        if (
+          (reach.self || reach.holds || reach.unknown) &&
+          (ts.isObjectLiteralExpression(unwrappedLeft) || ts.isArrayLiteralExpression(unwrappedLeft))
+        ) {
+          // `({ props: target } = { props })` is a pattern on the LEFT of `=`:
+          // the target receives the member, so a write through it is a write
+          // into the spread object.
+          bindAssignmentPattern(unwrappedLeft, reach, 0);
+        } else if ((reach.self || reach.holds) && ts.isIdentifier(left)) {
           if (record(bindingKeyOf(ts, checker, left), reach)) changed = true;
         } else if (
           (reach.self || reach.holds) &&
@@ -1009,6 +1216,33 @@ const referenceModelOf = (
     if (!changed) break;
   }
   return model;
+};
+
+/**
+ * How many arguments a tuple spread delivers, read from the TYPE: a member
+ * written after the literal (`args[1] = props` on a `[string, Record<string,
+ * string>?]`) is a position the literal never spelled, and counting only the
+ * elements of the initializer dropped it.
+ */
+const tupleLengthOf = (
+  checker: TypeChecker | undefined,
+  expression: import('typescript').Expression,
+): number => {
+  if (!checker) return 0;
+  let count = 0;
+  for (const property of checker.getTypeAtLocation(expression).getProperties()) {
+    if (!/^\d+$/.test(property.name)) continue;
+    count = Math.max(count, Number(property.name) + 1);
+  }
+  return count;
+};
+
+/** The largest numeric member a container stores, plus one. */
+const storedLength = (holds: Holds | undefined): number => {
+  if (!holds) return 0;
+  let count = 0;
+  for (const name of holds.named.keys()) if (/^\d+$/.test(name)) count = Math.max(count, Number(name) + 1);
+  return count;
 };
 
 /**
@@ -1240,6 +1474,23 @@ const parameterWritesOf = (
     ) {
       return true;
     }
+    // A TRUTHINESS test reads the value and hands it nowhere: `if (obj) …`,
+    // `obj ? … : …`, `!obj`, `obj && …`. Treating it as a handoff refused a
+    // helper that only writes a key it spells behind an optional-parameter
+    // guard, which is exactly how such a helper is written.
+    if (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) {
+      return parent.expression === node;
+    }
+    if (ts.isConditionalExpression(parent)) return parent.condition === node;
+    if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) return true;
+    if (
+      ts.isBinaryExpression(parent) &&
+      (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+    ) {
+      return true;
+    }
     return ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === node);
   };
 
@@ -1438,8 +1689,18 @@ export const findSpreadMutation = (
         }
         offer(next + at, reach);
       });
+      // The positions the call receives include the members written after the
+      // literal: the tuple's TYPE length and whatever the model stored decide,
+      // not the initializer's element list.
+      const total = shifted ? elements.length : Math.max(elements.length, tupleLengthOf(checker, argument.expression), storedLength(container.holds));
+      if (!shifted) {
+        for (let at = elements.length; at < total; at++) {
+          const reach = container.holds ? readMember(container.holds, String(at)) : {};
+          if (carriesObject(reach)) offer(next + at, reach);
+        }
+      }
       if (shifted) open = true;
-      else if (!open) next += elements.length;
+      else if (!open) next += total;
     }
     return { positions, spread };
   };
