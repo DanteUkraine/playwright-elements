@@ -521,14 +521,17 @@ const locationId = defineTestId('weather.locationName');
   test the SAME SYMBOL the stamp reads (a shadowed binding or a different
   `let` alias proves nothing - guards match by symbol, const-to-const chains
   only), and the checked binding must be IMMUTABLE (`const`, or a parameter
-  that is never assigned; a reassigned parameter or `let` ships an unguarded
-  value). The guard is app code and runs in BOTH lanes, so an invalid key
+  that is never written - an assignment, `++`/`--`, a `delete`, a destructuring
+  target (`[key] = …`, `({ key } = …)`) and a `for (key of …)` head all count;
+  a reassigned parameter or `let` ships an unguarded value). The guard is app code and runs in BOTH lanes, so an invalid key
   throws in production too. A `keyCodec` `number` segment must be provably
   finite (`NaN`/`Infinity` are invalid): a literal is checked, a dynamic value
   needs a NEGATED `Number.isFinite(x)` guard (`if (!Number.isFinite(x)) throw …`,
   or `Number.isFinite(x) === false`) in the same unconditional position on the
   same immutable symbol - a positive
-  guard has the wrong polarity and lets NaN through. The public factories keep their
+  guard has the wrong polarity and lets NaN through, and `Number` must resolve
+  to the GLOBAL constructor (a local `const Number = { isFinite: () => true }`
+  is app data shaped like a guard, so it proves nothing). The public factories keep their
   runtime behavior. Composite `keyCodec` keys keep their wire format; compute
   them outside the JSX. A stamp-only registry
   import leaves the graph entirely, so the codec travels only inside stamps.

@@ -165,11 +165,15 @@ and the plugin, so generator and transformer always agree):
   `decorate(false, ...args)` hands the object to parameter 1 — the position the
   callee writes — not to the flag. So is every way the object can travel: a
   TUPLE spread keeps the indices its elements carry after that offset
-  (`const args = [props, key] as const; decorate(false, ...args)`), a spread
-  this analysis cannot enumerate is refused outright (as is any argument after
-  it: its position is unknowable), a CONTAINER that stores the object is
-  followed at any depth (`const holder = { inner: { props } };
-  holder.inner.props[key] = …` mutates props, `holder.other = …` does not), an
+  (`const args = [props, key] as const; decorate(false, ...args)`), and it reads
+  those elements AT THE CALL, not at the literal that first spelled them
+  (`const args = [{}, key]; args[0] = props; decorate(...args)` hands over
+  `props`), a spread this analysis cannot enumerate is refused outright (as is
+  any argument after it: its position is unknowable), a CONTAINER that stores
+  the object is followed at any depth (`const holder = { inner: { props } };
+  holder.inner.props[key] = …` mutates props, `holder.other = …` does not), a
+  member picked by DESTRUCTURING is the member it picks (`const { props: target }
+  = holder`, `const [first] = [holderEntry]`, a nested pattern too), an
   alias bound by ASSIGNMENT is the same object (`let alias: typeof props;
   alias = props; alias[key] = …`, and `holder.inner = { props }` stores it — as
   does a member ASSIGNED a container two levels down, `holder.inner.props =
@@ -177,9 +181,17 @@ and the plugin, so generator and transformer always agree):
   CONDITIONAL container is the union of its branches (`left ? { first: props } :
   { second: props }` reports the object under BOTH names; keeping the first
   branch lost the second, and `??`, `||` and `&&` pick one of two values the
-  same way), a member whose NAME is computed at runtime (`{ [slot]: props }`)
-  makes the container one of unknowable shape, so `holder[slot][key] = …` is
-  refused — and a container may store ITSELF (`holder.self = holder`): the
+  same way), and a member whose NAME is computed at runtime (`{ [slot]: props }`)
+  keeps its VALUE: the container records it as an unnamed member, an unknown
+  name reads every named member plus every unnamed one, and a spelled name reads
+  the same union (because `slot` may evaluate to it) — so
+  `holder[slot].props[key] = …` is refused while a dictionary read at a computed
+  key (`dictionaries[locale][token] = 'After'`) stays ordinary data. An unknown
+  NAME is not an unknown VALUE: only an unbounded member set (a union past the
+  depth cap) makes every read unprovable, and running out of depth is
+  UNCERTAINTY, never an empty answer — a chain longer than the walk
+  (`page.layout.…attrs.props[key] = …`) resolves to "may be anything" and the
+  write is judged. A container may store ITSELF (`holder.self = holder`): the
   reference is recorded and every comparison over the shape is cycle-safe, so
   the analysis always TERMINATES (a cycle that never writes props stays
   provable, a write reached through it is refused), and
@@ -624,14 +636,16 @@ export default defineConfig({
   `RAW_ATTRIBUTE` or `UNSAFE_SPREAD`.
   Attribute names and keys are compared as the DOM compares them
   (`DATA-TESTID` counts).
-- **Open blockers in the strict lane** (recorded, NOT fixed): the rewrite and
-  the runtime guard still disagree on three shapes, so a production build
-  passes while the `PE_TESTIDS=on` E2E lane throws at render time — a key
-  destructured and then reassigned, a guard that shadows `Number.isFinite` with
-  a local of that name, and a key read before its initialization through a
-  function. Do not ship strict mode with a guarantee that covers those shapes
-  until they are closed; macro mode is unaffected (its key contract is judged by
-  the project analysis in both lanes).
+- **A strict guard proves the value it names.** Three shapes passed the proof
+  and threw in the `PE_TESTIDS=on` lane while production rendered clean: a key
+  reassigned through a destructuring pattern (`[key] = …`, `({ key } = …)`,
+  `for (key of …)` — an assignment target is not always an identifier), a guard
+  calling a local `Number` that shadows the global (`const Number = { isFinite:
+  () => true }`), and a closure called through an object member
+  (`holder.render()`) before the key is initialized. Each is `SIDE_EFFECT` in
+  BOTH lanes now and the diagnostic names the broken proof; the global
+  `Number.isFinite` guard (either polarity spelling) and a parameter nobody
+  writes keep working.
 - **Registries and module evaluation.** A hand-written registry needs positive
   evidence: an object/array literal of statically named plain data or
   package-builder calls (`sid`/`factory`/`bareFactory`/`unsafeId`/`ns`/
@@ -800,8 +814,9 @@ export default defineConfig({
   expected stamps in the E2E lane, `a b c` → `b a c`).
 - DOM-only mode (default, no plugin) remains for other bundlers/frameworks.
   webpack/Babel adapter is a future addition — do not claim it works.
-- Tests: `test/macro-round8.spec.ts` (the round-8 reproductions repeated from a
-  freshly packed tarball: artifact, real Chromium DOM, both dev request orders),
+- Tests: `test/macro-round8.spec.ts` … `test/macro-round12.spec.ts` (each
+  round's reproductions repeated from a freshly packed tarball: the CLI exit
+  codes, both build lanes, artifact text and the real Chromium DOM),
   `test/vite-prove.spec.ts` (the proof rules), `test/vite-transform.spec.ts`
   (through the adapter), `test/vite-plugin.spec.ts`, `test/vite-hooks.spec.ts`,
   `test/vite-analysis.spec.ts`, `test/vite-collect.spec.ts`,

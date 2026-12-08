@@ -73,8 +73,12 @@ npm run integration:test    # needs `npm run integration:server` running on :345
   `test/ci/check-coverage.mjs`, which merges the V8 dumps in batches. A single
   `c8 report` call over the whole dump directory (~1000 dumps: the suite spawns
   the CLI hundreds of times) silently loses executed ranges and reports a lower
-  number for the same tree. Never replace the chunked merge with one call, and
-  never lower a `coverage` min to clear a red gate.
+  number for the same tree. A batch also never mixes a suite dump (the worker
+  that ran the in-process specs) with a child dump (one spawned CLI or Vite
+  build): their records for one file differ by size, and c8 drops the dense one
+  — 97.07% against 94.17% for the same dumps. Never replace the chunked merge
+  with one call, never batch the two classes together, and never lower a
+  `coverage` min to clear a red gate.
 - Nothing under `test/` is generated output. `generateIndexFile` runs only
   against temp directories (`test/index.generator.spec.playwright.ts`,
   `test/index.generator.cli.spec.playwright.ts`), and the types spec asserts its

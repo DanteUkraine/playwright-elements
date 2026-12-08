@@ -203,6 +203,33 @@ purpose. The migration block at the end says what to adjust.
 - **The dev server never serves a stale module.** The plugin answered with the
   plan it built at startup, so a request after an edit returned the old text; the
   content on disk decides now.
+- **The spread analysis keeps the object through four more routes.** A tuple
+  member replaced after its declaration (`const args = [{}, key]; args[0] =
+  props; decorate(...args)`) was read from the initializer, a member under a
+  computed name (`{ [slot]: { props } }`) lost the value it stores, a
+  destructured member (`const { props: target } = holder`) was not followed, and
+  a chain longer than the walk
+  (`page.layout.…attrs.props[key] = …`) answered "nothing" instead of
+  uncertainty. All four built with exit 0 and rendered a runtime-built
+  `data-testid` in production; `generate`, `check` and BOTH lanes report
+  `UNSAFE_SPREAD` now. An unknown NAME is kept apart from an unknown VALUE, and
+  running out of depth is uncertainty, never a proof of absence.
+- **A write into an independent dictionary no longer refuses a spread.** A
+  computed read that updates plain data (`dictionaries[locale][token] =
+  'After'`, or an object literal `{ [locale]: { greeting } }` handed to a
+  helper) made the container "unknowable", so a component spreading `props`
+  failed both builds with `UNSAFE_SPREAD` while production rendered nothing
+  suspicious. The unnamed member now keeps its value: a computed read returns
+  the members the container really stores, and only an unbounded member set
+  makes every read unprovable.
+- **A strict guard proves the value it names.** Three shapes passed the proof
+  and threw in the `PE_TESTIDS=on` lane while production rendered clean: a key
+  reassigned through a destructuring pattern (`[key] = …`, `({ key } = …)`,
+  `for (key of …)`), a guard calling a local `Number` that shadows the global
+  (`const Number = { isFinite: () => true }`), and a closure called through an
+  object member (`holder.render()`) before the key is initialized. Each is
+  `SIDE_EFFECT` in both lanes now, and the diagnostic names the broken proof;
+  the global `Number.isFinite` guard and an unwritten parameter keep working.
 - **The coverage gate measures the run that happened.** The package suite spawns
   the CLI hundreds of times, so a run leaves ~1000 V8 dumps; merging them in one
   `c8 report` call silently dropped executed ranges and reported the CLI group
@@ -238,14 +265,15 @@ purpose. The migration block at the end says what to adjust.
 - The strict build fails where `1.1.0-rc1` passed. That is the intended
   contract.
 
-### Known limitations of the strict lane
+### The strict lane's guard contract
 
-The strict rewrite and its runtime guard still disagree on three shapes, so a
-production build passes while the `PE_TESTIDS=on` lane throws at render time: a
-key destructured and then reassigned, a guard that shadows `Number.isFinite`
-with a local of that name, and a key read before its initialization through a
-function. Do not rely on strict mode covering those shapes until they are closed;
-macro mode is unaffected (its key contract is judged in both lanes).
+A guard only counts when it proves the value the stamp reads: the tested binding
+must be immutable (no assignment, `++`/`--`, `delete`, destructuring target or
+`for (key of …)` head), `Number` must be the global constructor rather than a
+local shadow, and a closure that reads the key must not run before that key is
+initialized — including through an object member. A shape outside that contract
+fails the build with `SIDE_EFFECT` in both lanes instead of shipping a page that
+works in production and throws in the `PE_TESTIDS=on` lane.
 
 ### Migration from 1.1.0-rc1
 

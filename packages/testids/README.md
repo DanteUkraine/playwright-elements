@@ -734,14 +734,18 @@ be UNCONDITIONAL (only blocks between the `if` and the stamp's container),
 test the SAME SYMBOL the stamp reads (a shadowed binding or a different `let`
 alias proves nothing - guards match by symbol, const-to-const chains only),
 and the checked binding must be IMMUTABLE (`const`, or a parameter that is
-never assigned; a reassigned parameter or `let` ships an unguarded value). The
+never written - an assignment, `++`/`--`, a `delete`, a destructuring target
+(`[key] = …`, `({ key } = …)`) and a `for (key of …)` head all count; a
+reassigned parameter or `let` ships an unguarded value). The
 guard is app code: it survives and runs in BOTH modes, so an invalid key throws
 in production too instead of rendering. A `keyCodec` `number` segment must be
 provably finite (`NaN`/`Infinity` are invalid): a literal is checked, a dynamic
 value needs a NEGATED `Number.isFinite(x)` guard (`if (!Number.isFinite(x))
 throw …`, or `Number.isFinite(x) === false`) in the same unconditional
-position - a positive guard has the wrong
-polarity and lets NaN through. The public factories keep their current
+position - a positive guard has the wrong polarity and lets NaN through, and
+`Number` must resolve to the GLOBAL constructor (a local
+`const Number = { isFinite: () => true }` is app data shaped like a guard, so
+it proves nothing). The public factories keep their current
 runtime behavior and the wire format of valid IDs is unchanged. For composite
 keys (`keyCodec`) compute the key outside the JSX
 (`const key = \`${symbol}-\${point.openTime}\``) and pass the binding; a
