@@ -491,9 +491,6 @@ const holdsOf = (named: Map<string, Reach> = new Map(), unnamed: Reach[] = [], o
   opaque,
 });
 
-/** A copy the reference model can grow without touching the reach it came from. */
-const cloneHolds = (holds: Holds): Holds => holdsOf(new Map(holds.named), [...holds.unnamed], holds.opaque);
-
 /**
  * The member `name` denotes. A name the analysis cannot read may be ANY named
  * member, so the read is their union; an unnamed member can sit under any name,
@@ -632,6 +629,24 @@ const restOfPattern = (
 };
 
 /**
+ * True when a destructured member may be `undefined`, so its pattern default
+ * can run: the container does not carry the name at all, the member stores
+ * nothing the walk can follow (an explicit `undefined`), or the container's
+ * member set is unbounded (`opaque`/`unknown`).
+ */
+const mayBeUndefined = (holds: Holds, name: string | undefined, member: Reach): boolean => {
+  if (holds.opaque || name === undefined) return true;
+  // Not carried by name: the pattern reads `undefined` (an unnamed member
+  // could still be under that name, which is the same answer).
+  const stored = holds.named.get(name);
+  if (stored === undefined) return true;
+  if (stored.unknown === true) return true;
+  // A stored member the walk could not read (`{}`) may be any value - an
+  // explicit `undefined` included.
+  return member.self !== true && member.holds === undefined;
+};
+
+/**
  * The object a write reaches through `expression`.
  *
  * A container is not the object, so a write THROUGH the container itself
@@ -644,6 +659,12 @@ const reachOf = (
   context: ReachContext,
   expression: import('typescript').Expression | undefined,
   depth = 0,
+  /**
+   * The container `this` denotes inside a getter of an object literal:
+   * `{ attrs: props, get active() { return this.attrs } }` hands over `props`,
+   * and without the receiver `this.attrs` read as nothing at all.
+   */
+  self?: Holds,
 ): Reach => {
   if (!expression) return {};
   // Exhausting the cap is UNCERTAINTY, not an empty answer: the chain goes on
@@ -654,6 +675,7 @@ const reachOf = (
   if (depth > MAX_REACH_DEPTH) return { unknown: true };
   const { ts, checker, model } = context;
   const inner = unwrapExpression(ts, expression);
+  if (inner.kind === ts.SyntaxKind.ThisKeyword) return self ? { holds: self } : {};
   if (ts.isIdentifier(inner)) {
     // An alias names the container it was bound to, so the read is the read of
     // that binding.
@@ -669,7 +691,7 @@ const reachOf = (
     return self ? { self: true, holds } : { holds };
   }
   if (ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) {
-    const base = reachOf(context, inner.expression, depth + 1);
+    const base = reachOf(context, inner.expression, depth + 1, self);
     // A member of something unreadable is unreadable too.
     if (base.unknown) return { unknown: true };
     // `base.self` alone means the expression IS the object, and a member of the
@@ -688,9 +710,11 @@ const reachOf = (
     return readMember(base.holds, name);
   }
   if (ts.isObjectLiteralExpression(inner)) {
-    const named = new Map<string, Reach>();
-    const unnamed: Reach[] = [];
-    let opaque = false;
+    // The container exists BEFORE its members are read, so a getter can resolve
+    // `this` to it: `{ attrs: props, get active() { return this.attrs } }`.
+    const holds = holdsOf();
+    const named = holds.named;
+    const unnamed = holds.unnamed;
     for (const property of inner.properties) {
       if (ts.isSpreadAssignment(property)) {
         // `{...props}` copies the object's VALUES, not the object itself: only
@@ -699,7 +723,7 @@ const reachOf = (
         if (!spread.holds) continue;
         for (const [name, reach] of spread.holds.named) named.set(name, reach);
         unnamed.push(...spread.holds.unnamed);
-        opaque = opaque || spread.holds.opaque;
+        holds.opaque = holds.opaque || spread.holds.opaque;
         continue;
       }
       if (ts.isGetAccessorDeclaration(property)) {
@@ -709,7 +733,7 @@ const reachOf = (
         // union - the getter may take either branch.
         let returned: Reach = {};
         for (const expression of returnedExpressionsOf(ts, property)) {
-          returned = unionOf(returned, reachOf(context, expression, depth + 1));
+          returned = unionOf(returned, reachOf(context, expression, depth + 1, holds));
         }
         if (!returned.self && !returned.holds && !returned.unknown) continue;
         const getterName = staticPropertyName(ts, checker, property.name);
@@ -739,7 +763,7 @@ const reachOf = (
     // An object literal is a container even when it stores nothing the analysis
     // can follow: `{ inner: { props: {} } }` has to keep its shape, otherwise a
     // later `holder.inner.props = props` has no member to be recorded in.
-    return { holds: holdsOf(named, unnamed, opaque) };
+    return { holds };
   }
   if (ts.isArrayLiteralExpression(inner)) {
     const named = new Map<string, Reach>();
@@ -780,8 +804,8 @@ const reachOf = (
   // reached the object unseen.
   if (ts.isConditionalExpression(inner)) {
     return unionOf(
-      reachOf(context, inner.whenTrue, depth + 1),
-      reachOf(context, inner.whenFalse, depth + 1),
+      reachOf(context, inner.whenTrue, depth + 1, self),
+      reachOf(context, inner.whenFalse, depth + 1, self),
     );
   }
   if (
@@ -791,8 +815,8 @@ const reachOf = (
       inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
   ) {
     return unionOf(
-      reachOf(context, inner.left, depth + 1),
-      reachOf(context, inner.right, depth + 1),
+      reachOf(context, inner.left, depth + 1, self),
+      reachOf(context, inner.right, depth + 1, self),
     );
   }
   return {};
@@ -981,7 +1005,12 @@ const referenceModelOf = (
     if (reach.holds === undefined) return changed;
     const known = model.holds.get(key);
     if (known === undefined) {
-      model.holds.set(key, cloneHolds(reach.holds));
+      // The binding is that container, so it gets the SAME member map: an
+      // alias (`const alias = holder`, `alias = holder`, `const alias =
+      // state.holder`) must see a member stored through the other name. A copy
+      // made `alias.attrs = props` land on the copy while `holder.attrs[key]`
+      // read the original empty member.
+      model.holds.set(key, reach.holds);
       return true;
     }
     return mergeInto(known, reach.holds) || changed;
@@ -1042,20 +1071,25 @@ const referenceModelOf = (
       }
       if (!value.holds) return;
       let member: Reach = {};
+      let memberName: string | undefined;
       if (ts.isObjectBindingPattern(element.parent)) {
         const key = element.propertyName ?? element.name;
-        const property = ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)
+        memberName = ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)
           ? staticPropertyName(ts, checker, key)
           : undefined;
-        member = readMember(value.holds, property);
+        member = readMember(value.holds, memberName);
       } else if (ts.isArrayBindingPattern(element.parent)) {
         const index = element.parent.elements.indexOf(element as import('typescript').BindingElement);
         if (index < 0) return;
-        member = readMember(value.holds, String(index));
+        memberName = String(index);
+        member = readMember(value.holds, memberName);
       } else return;
-      // A DEFAULT runs when the member is undefined (`const { attrs = props }`),
-      // so the bound name may be either value: the union keeps both routes.
-      if (element.initializer) member = unionOf(member, reachOf(context, element.initializer, depth + 1));
+      // A DEFAULT runs only when the member is undefined (`const { attrs = props }`
+      // over a source whose `attrs` is always present never binds props), so it
+      // joins the value only when the member may be missing or holds nothing.
+      if (element.initializer && mayBeUndefined(value.holds, memberName, member)) {
+        member = unionOf(member, reachOf(context, element.initializer, depth + 1));
+      }
       if (ts.isIdentifier(element.name)) {
         if (record(bindingKeyOf(ts, checker, element.name), member)) changed = true;
       } else {
@@ -1123,7 +1157,7 @@ const referenceModelOf = (
         let member = readMember(holds, name);
         const inner = unwrapExpression(ts, assigned);
         if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-          member = unionOf(member, reachOf(context, inner.right, depth + 1));
+          if (mayBeUndefined(holds, name, member)) member = unionOf(member, reachOf(context, inner.right, depth + 1));
           bindAssignmentTarget(inner.left as import('typescript').Expression, member, depth + 1);
           continue;
         }
@@ -1165,7 +1199,18 @@ const referenceModelOf = (
           // into the spread object.
           bindAssignmentPattern(unwrappedLeft, reach, 0);
         } else if ((reach.self || reach.holds) && ts.isIdentifier(left)) {
-          if (record(bindingKeyOf(ts, checker, left), reach)) changed = true;
+          const target = bindingKeyOf(ts, checker, left);
+          const source = unwrapExpression(ts, node.right);
+          // `alias = holder` binds the same container, exactly like the
+          // declaration form.
+          if (ts.isIdentifier(source)) {
+            const origin = bindingKeyOf(ts, checker, source);
+            if (origin !== target && model.sameAs.get(target) !== origin) {
+              model.sameAs.set(target, origin);
+              changed = true;
+            }
+          }
+          if (record(target, reach)) changed = true;
         } else if (
           (reach.self || reach.holds) &&
           (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left))
@@ -1219,22 +1264,109 @@ const referenceModelOf = (
 };
 
 /**
- * How many arguments a tuple spread delivers, read from the TYPE: a member
- * written after the literal (`args[1] = props` on a `[string, Record<string,
- * string>?]`) is a position the literal never spelled, and counting only the
- * elements of the initializer dropped it.
+ * The type NODE that declares an expression's tuple shape: its annotation, or
+ * the assertion its initializer carries (`const args = [props, ...rest] as
+ * const`). The resolved TYPE cannot say it - every tuple inherits Array's
+ * numeric index, so an optional slot and a rest tail look the same there.
  */
-const tupleLengthOf = (
+const tupleTypeNodeOf = (
+  ts: TsApi,
   checker: TypeChecker | undefined,
   expression: import('typescript').Expression,
-): number => {
-  if (!checker) return 0;
-  let count = 0;
-  for (const property of checker.getTypeAtLocation(expression).getProperties()) {
-    if (!/^\d+$/.test(property.name)) continue;
-    count = Math.max(count, Number(property.name) + 1);
+  depth = 0,
+): import('typescript').TypeNode | undefined => {
+  if (depth > 4 || !checker) return undefined;
+  let node = expression;
+  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) return node.type;
+  if (!ts.isIdentifier(node)) return undefined;
+  const symbol = checker.getSymbolAtLocation(node);
+  for (const declaration of symbol?.declarations ?? []) {
+    if (!ts.isVariableDeclaration(declaration)) continue;
+    if (declaration.type) return declaration.type;
+    if (declaration.initializer) return tupleTypeNodeOf(ts, checker, declaration.initializer, depth + 1);
   }
-  return count;
+  return undefined;
+};
+
+/**
+ * The array literal an expression evaluates to, through an identifier and an
+ * assertion (`const args = [...rest, props] as const`).
+ */
+const arrayLiteralOf = (
+  ts: TsApi,
+  checker: TypeChecker | undefined,
+  expression: import('typescript').Expression,
+  depth = 0,
+): import('typescript').ArrayLiteralExpression | undefined => {
+  if (depth > 4 || !checker) return undefined;
+  const inner = unwrapExpression(ts, expression);
+  if (ts.isArrayLiteralExpression(inner)) return inner;
+  let asserted: import('typescript').Expression = expression;
+  while (ts.isParenthesizedExpression(asserted)) asserted = asserted.expression;
+  if (ts.isAsExpression(asserted) || ts.isSatisfiesExpression(asserted)) {
+    const value = asserted.expression;
+    if (ts.isArrayLiteralExpression(value)) return value;
+  }
+  if (!ts.isIdentifier(inner)) return undefined;
+  const symbol = checker.getSymbolAtLocation(inner);
+  for (const declaration of symbol?.declarations ?? []) {
+    if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
+      return arrayLiteralOf(ts, checker, declaration.initializer, depth + 1);
+    }
+  }
+  return undefined;
+};
+
+/**
+ * The width a tuple delivers: the slots it REQUIRES and the slots it can have.
+ * A `[number?]` allows 0 or 1, and a `[...T[]]` tail allows any number - the
+ * type is a bound, never the delivered count. Reading the maximum as fact
+ * checked the wrong parameter: `const prefix: [number?] = [];
+ * decorate(...prefix, props)` handed `props` to parameter 0 while the verdict
+ * was read at parameter 1, and the build shipped a runtime-built attribute.
+ */
+const tupleWidthOf = (
+  ts: TsApi,
+  checker: TypeChecker | undefined,
+  expression: import('typescript').Expression,
+): { min: number; max: number } => {
+  const typeNode = tupleTypeNodeOf(ts, checker, expression);
+  if (typeNode && ts.isTupleTypeNode(typeNode)) {
+    let min = 0;
+    let max = 0;
+    let rest = false;
+    for (const element of typeNode.elements) {
+      const optional = ts.isOptionalTypeNode(element) || (ts.isNamedTupleMember(element) && element.questionToken !== undefined);
+      const dotted = ts.isRestTypeNode(element) || (ts.isNamedTupleMember(element) && element.dotDotDotToken !== undefined);
+      if (dotted) {
+        rest = true;
+        continue;
+      }
+      max += 1;
+      if (!optional) min += 1;
+    }
+    return { min, max: rest ? Number.POSITIVE_INFINITY : max };
+  }
+  // `as const` is a TypeReference named `const`, not a tuple: the literal itself
+  // says whether the values can be enumerated (`[...rest, props]` cannot).
+  const literal = arrayLiteralOf(ts, checker, expression);
+  if (literal) {
+    if (literal.elements.some((element) => ts.isSpreadElement(element))) {
+      return { min: 0, max: Number.POSITIVE_INFINITY };
+    }
+    return { min: literal.elements.length, max: literal.elements.length };
+  }
+  if (!checker) return { min: 0, max: 0 };
+  let min = 0;
+  let max = 0;
+  for (const property of checker.getTypeAtLocation(unwrapExpression(ts, expression)).getProperties()) {
+    if (!/^\d+$/.test(property.name)) continue;
+    const index = Number(property.name) + 1;
+    max = Math.max(max, index);
+    if (!(property.flags & ts.SymbolFlags.Optional)) min = Math.max(min, index);
+  }
+  return { min, max };
 };
 
 /** The largest numeric member a container stores, plus one. */
@@ -1465,6 +1597,34 @@ const parameterWritesOf = (
    * `x = o`, `{ o }`, `[o]`, `o === y` - hands the object to code this body does
    * not own, and the caller may write any key through it.
    */
+  /**
+   * True when the VALUE of `node` is only inspected: an `if`/loop condition, a
+   * conditional's test, `!x`, `typeof x`, or an operand of `&&`/`||`/`??` that
+   * is itself inspected. `const target = input || {}` is NOT such a position -
+   * the expression evaluates to `input`, and the binding then writes through it.
+   */
+  const testedUse = (node: Node): boolean => {
+    const parent = node.parent;
+    if (!parent) return false;
+    if (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent) || ts.isNonNullExpression(parent)) {
+      return testedUse(parent);
+    }
+    if (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) {
+      return parent.expression === node;
+    }
+    if (ts.isConditionalExpression(parent)) return parent.condition === node;
+    if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) return true;
+    if (ts.isTypeOfExpression(parent)) return true;
+    if (
+      ts.isBinaryExpression(parent) &&
+      (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+    ) {
+      return testedUse(parent);
+    }
+    return false;
+  };
   const boundedUse = (node: Node): boolean => {
     const parent = node.parent;
     if (!parent) return false;
@@ -1474,24 +1634,12 @@ const parameterWritesOf = (
     ) {
       return true;
     }
-    // A TRUTHINESS test reads the value and hands it nowhere: `if (obj) …`,
-    // `obj ? … : …`, `!obj`, `obj && …`. Treating it as a handoff refused a
-    // helper that only writes a key it spells behind an optional-parameter
-    // guard, which is exactly how such a helper is written.
-    if (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) {
-      return parent.expression === node;
-    }
-    if (ts.isConditionalExpression(parent)) return parent.condition === node;
+    // Truthiness tests (`if (obj) …`, `obj ? … : …`, `!obj`, `typeof obj`) read
+    // the value and hand it nowhere. A logical expression is only safe when the
+    // EXPRESSION ITSELF is tested: `const target = input || {}` stores `input`.
     if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) return true;
-    if (
-      ts.isBinaryExpression(parent) &&
-      (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
-        parent.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
-        parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
-    ) {
-      return true;
-    }
-    return ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === node);
+    if (ts.isTypeOfExpression(parent)) return true;
+    return testedUse(node) || (ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === node));
   };
 
   visiting.add(fn);
@@ -1674,30 +1822,42 @@ export const findSpreadMutation = (
         open = true;
         continue;
       }
+      // The values the call receives are the ones the ARRAY really holds: what
+      // the model stored (the literal plus every write), floored by the type's
+      // required slots and bounded by what the type allows. A `[number?]`
+      // initialized `[]` delivers NOTHING, so `props` lands on parameter 0 -
+      // reading the type's one slot as fact judged the parameter after it.
+      const width = tupleWidthOf(ts, checker, argument.expression);
+      if (width.max === Number.POSITIVE_INFINITY) {
+        // A rest tail makes the width unknowable: no position is nameable.
+        if (carriesObject(container)) spread = true;
+        open = true;
+        continue;
+      }
+      // The literal's own slots count even when they carry nothing the walk
+      // follows: `[42]` is one argument, and `[]` is none.
+      const total = Math.min(
+        Math.max(elements.length, storedLength(container.holds), width.min),
+        Math.max(width.max, width.min),
+      );
       let shifted = false;
-      elements.forEach((element, at) => {
-        if (ts.isSpreadElement(element)) {
+      for (let at = 0; at < total; at++) {
+        const element = elements[at];
+        if (element && ts.isSpreadElement(element)) {
           if (carriesObject(reachOf(context, element.expression))) spread = true;
           shifted = true;
-          return;
         }
-        const reach = container.holds ? readMember(container.holds, String(at)) : reachOf(context, element);
-        if (!carriesObject(reach)) return;
+        const reach = container.holds
+          ? readMember(container.holds, String(at))
+          : element && !ts.isSpreadElement(element)
+            ? reachOf(context, element)
+            : {};
+        if (!carriesObject(reach)) continue;
         if (shifted) {
           spread = true;
-          return;
+          continue;
         }
         offer(next + at, reach);
-      });
-      // The positions the call receives include the members written after the
-      // literal: the tuple's TYPE length and whatever the model stored decide,
-      // not the initializer's element list.
-      const total = shifted ? elements.length : Math.max(elements.length, tupleLengthOf(checker, argument.expression), storedLength(container.holds));
-      if (!shifted) {
-        for (let at = elements.length; at < total; at++) {
-          const reach = container.holds ? readMember(container.holds, String(at)) : {};
-          if (carriesObject(reach)) offer(next + at, reach);
-        }
       }
       if (shifted) open = true;
       else if (!open) next += total;
