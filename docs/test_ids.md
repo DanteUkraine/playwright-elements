@@ -311,8 +311,12 @@ value. Exactly three forms are accepted:
 
 1. an inline object literal with statically known keys — `{...{ title: props.title }}`
    (nested spreads are judged the same way);
-2. a local `const` bound to such a literal whose every other use is a spread or
-   a read of one of its PRIMITIVE members (`{props.title}`);
+2. a module-PRIVATE local `const` bound to such a literal whose every other use
+   is a spread or a read of one of its PRIMITIVE members at a statically spelled
+   ordinary property (`{props.title}`) in a position that does not write — a
+   getter, a method, `props[key]` and `props[key]++` are not that read, and
+   `export const props = {…}` or `export { props }` hand the object to another
+   module, so both are refused;
 3. `{...omitTestIdAttribute(props)}` — the one-argument form of the package
    helper, which the adapter rewrites to strip in production and keep in E2E.
 

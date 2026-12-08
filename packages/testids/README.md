@@ -429,9 +429,13 @@ in code; the DOM check covers the instances actually rendered.
 - Every other spread on a DOM element is PROVEN by shape, never by tracing a
   runtime value. Exactly three forms are accepted: an inline object literal with
   statically known keys (`{...{ title: props.title }}`, nested spreads judged the
-  same way), a local `const` bound to such a literal whose every other use is a
-  spread or a read of one of its PRIMITIVE members (`{props.title}`), and
-  `{...omitTestIdAttribute(props)}`. Everything else is `UNSAFE_SPREAD` with
+  same way), a module-PRIVATE local `const` bound to such a literal whose every
+  other use is a spread or a read of one of its PRIMITIVE members at a statically
+  spelled, ordinary property (`{props.title}`, never a getter, a method, a
+  runtime key or a write position), and `{...omitTestIdAttribute(props)}`.
+  `export const props = {…}` and `export { props }` are refused like every other
+  route: an importer can write the object after this module proved it. Everything
+  else is `UNSAFE_SPREAD` with
   `file:line:col` - and the message names BOTH migrations: enumerate the fields
   (`{...{ id: props.id }}`) or call the helper. An explicitly given reserved key
   is still `RAW_ATTRIBUTE` in any case spelling: a JSX attribute, a literal key

@@ -13,29 +13,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Macro mode proves a DOM spread by SHAPE, not by tracing a runtime value.**
   Only three forms are accepted for a non-stamp spread on a DOM element: an
-  inline object literal with statically known keys, a local `const` bound to such
-  a literal whose every other use is a spread (or a read of one of its primitive
-  members), and `{...omitTestIdAttribute(props)}`. Everything else is
+  inline object literal with statically known keys, a module-private local `const`
+  bound to such a literal whose every other use is a spread (or a plain primitive
+  member read), and `{...omitTestIdAttribute(props)}`. Everything else is
   `UNSAFE_SPREAD` with `file:line:col` and both migrations in the message.
   The RC2 analysis modelled tuple width, destructuring defaults, getter order,
   rest offsets and writes inside foreign calls to decide the same question; six
   of those shapes shipped the attribute into a production DOM while the CLI and
   both builds exited 0, and one of them refused a valid build. A shape outside
   the three above is now a build failure with a one-line fix.
+- **The const has to stay inside its module, and the member read has to be a
+  plain one.** `export const props = {…}` and `export { props }` are refused:
+  the uses in the declaring file still look clean while an importer writes the
+  object (`props[key] = 'exported-props'`). A primitive member read counts only
+  when it names an ORDINARY property at a key this file spells, from a position
+  that does not write: a getter or a method in the literal, `props[key]`, and the
+  write positions `props[key]++`, `props[key] += 1`, `for (props[key] of …)` are
+  all `UNSAFE_SPREAD` (an `index signature` made each of them look like a
+  harmless `number`/`string` read).
 - **`RAW_ATTRIBUTE` is unchanged for an explicitly given reserved key** in any
   case spelling: a JSX attribute, a literal key, a computed key whose name cannot
   be read, and a static write (`props['data-testid'] = 'x'`).
 
 ### Fixed
 
-- **Strict lane: no member value is assumed at a call.** `keyInitRefusal` no
-  longer reads the last assignment to a member as proof of what a call runs. One
-  write anywhere in the file - a conditional one, or one inside a function nobody
-  calls - makes the target unprovable, and `.bind()`, an alias and a conditional
-  callee are refused the same way. Production no longer ships a page whose E2E
-  lane throws `Cannot access … before initialization`.
+- **Strict lane: the value a call runs is the value the binding HOLDS.** A member
+  is the value its literal spells only while no reachable write replaces it, and
+  a write through an alias of the receiver (`const alias = holder;
+  alias.run = render; holder.run()`) is that same write. A `let`/`var` binding
+  some assignment replaces is not its initializer either (`let launch = () =>
+  <h1>Safe</h1>; launch = render; launch()`), so production refuses instead of
+  shipping a page whose E2E lane throws `Cannot access … before initialization`.
+- **A write inside a function nothing can call does not change the receiver.**
+  The published RC1 shape
+  `const holder = { run: () => <h1>Safe</h1> }; function unused() { holder.run =
+  render } const view = holder.run(); const key = 'w1'; return
+  <main>{view}{render()}</main>` builds in both lanes again and keeps its
+  `app-retry-w1` stamp. An intermediate RC2 candidate refused it; that narrowing
+  is reverted, because the write never runs and the call order stays provable.
+  A write in a function this file CALLS (or references), at the top level, or in
+  a conditional still makes the target unprovable - the migration is the same
+  parameter form.
 
-### Migration (RC2 → this release)
+### Migration (RC2 candidate → this release)
 
 Every row keeps the business props, effects and their order; only the spread
 changes. `omitTestIdAttribute` already covers the read order, getters, symbols
@@ -50,7 +70,10 @@ and an own `__proto__`.
 | `props.attrs[key] = …` (object-valued member) | `{...{ attrs: props.attrs }}` or the helper |
 | a class field, a loop binding, a parameter, a `let` | the helper, or enumerate the fields |
 | `props.title = …` then `{...props}` | the helper (the write itself stays) |
+| `export const props = {…}` / `export { props }` | the helper, or keep the object module-private and pass the fields in |
+| `props.title` through a getter, a method, a runtime key or a write position | the helper |
 | strict: a key captured from an outer scope | pass it as a parameter: `function render(key: string)`, called as `render(key)` |
+| strict: a member or a `let` some reachable write replaces | the helper is not enough - pass the prepared key as a parameter |
 
 ---
 

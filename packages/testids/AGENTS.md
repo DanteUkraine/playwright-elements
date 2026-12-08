@@ -151,9 +151,13 @@ and the plugin, so generator and transformer always agree):
   runtime value. Exactly three forms are accepted:
   1. an inline object literal with statically known keys,
      `{...{ title: props.title }}` (nested spreads are judged by the same rule);
-  2. a local `const` bound to such a literal whose every OTHER use is a spread
-     (`{...props}` or a nested `{...props}`) or a read of one of its PRIMITIVE
-     members (`{props.title}`); a `const` binding alone proves nothing;
+  2. a module-PRIVATE local `const` bound to such a literal whose every OTHER
+     use is a spread (`{...props}` or a nested `{...props}`) or a read of one of
+     its PRIMITIVE members (`{props.title}`) at a statically spelled ORDINARY
+     property in a position that does not write - a getter, a method,
+     `props[key]`, `props[key]++`, `for (props[key] of …)` and an
+     `export const`/`export { props }` all leave the proof; a `const` binding
+     alone proves nothing;
   3. `{...omitTestIdAttribute(props)}` - the one-argument form of the package
      helper, resolved by symbol, which the adapter rewrites to strip in
      production and keep in E2E.
@@ -645,12 +649,18 @@ export default defineConfig({
   key exists, while an independent method that happens to be called `render`
   (`const holder = { render() { return 'safe' } }; holder.render()`) is a
   different function and keeps both lanes green. There is NO proof of a
-  member's value at the call: one assignment anywhere in the file (`holder.render
-  = render` after the literal, inside a branch, or inside a function nobody
-  calls) means the member could hold the closure, so the early call is refused -
-  a conditional write of a safe function does not prove the original is
-  unreachable, and an assignment in an uncalled function changes nothing at
-  runtime. `.bind()` fixes the function at the bind point, `holder['run']()` and
+  member's value at the call when a write can EXECUTE: an assignment after the
+  literal, one inside a branch, one in a function this file calls or references,
+  a write through an alias of the receiver (`const alias = holder; alias.run =
+  render`), or a `let` some assignment replaces (`let launch = () => <h1>Safe</h1>;
+  launch = render`) all make the member or the binding hold the closure, so the
+  early call is refused - a conditional write of a safe function does not prove
+  the original is unreachable. A write inside a function NOTHING references can
+  never run, so it decides nothing: the published RC1 shape
+  (`const holder = { run: () => <h1>Safe</h1> }; function unused() { holder.run =
+  render } const view = holder.run(); const key = 'w1'; return
+  <main>{view}{render()}</main>`) keeps both lanes green. `.bind()` fixes the
+  function at the bind point, `holder['run']()` and
   `const launch = holder.run` are the same member, and a target this build cannot
   name (a conditional callee, a call result) is refused too. The migration is one
   line: pass the prepared key as a parameter, `function render(key: string)`,
