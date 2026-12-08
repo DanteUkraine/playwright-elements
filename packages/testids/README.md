@@ -474,7 +474,8 @@ in code; the DOM check covers the instances actually rendered.
   `tail[0]` is `props`), and a method call on the object is judged through
   `this` inside the callee (`update() { Reflect.set(this, key, …) }`). A helper
   that writes a key it spells stays provable behind a truthiness guard
-  (`if (obj) obj.title = …` reads the parameter, it does not hand it on) - the
+  (`if (obj) obj.title = …` reads the parameter, it does not hand it on, and
+  `void obj` evaluates and drops it the same way) - the
   exemption belongs to the POSITION, not to the operator, so `const target =
   input || {}` is a handoff and a write through `target` is judged like a write
   through `input`.

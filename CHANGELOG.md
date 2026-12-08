@@ -284,13 +284,15 @@ purpose. The migration block at the end says what to adjust.
   writes put there, floored by the type's required slots and bounded by what the
   type allows; an unbounded rest tail makes every position open. `[42]` shifts
   `props` onto the next parameter and is refused again.
-- **A stored logical value is a handoff.** `const target = input || {}` kept the
-  parameter summary happy because `||`, `&&` and `??` counted as a safe read,
-  then wrote through `target`: production rendered
+- **A stored logical value is a handoff, `void obj` is a read.** `const target =
+  input || {}` kept the parameter summary happy because `||`, `&&` and `??`
+  counted as a safe read, then wrote through `target`: production rendered
   `data-testid="logical-callee-alias"` from a clean build. The exemption belongs
   to the POSITION, not to the operator - a logical expression in a truthiness
   test is a read, one that is stored or returned is a handoff - so
-  `if (input) input.title = …` stays provable.
+  `if (input) input.title = …` stays provable. `void _unused;`, the idiomatic
+  way to say a parameter is deliberately unused, is a read too (it shipped a
+  false `UNSAFE_SPREAD` in the same round).
 - **An alias covers assignment, a member and the getter's `this`.** Three routes
   shipped the attribute from a build that exited 0: `let alias; alias = holder`
   (only an initializer was recorded), `const alias = state.holder` (an alias of

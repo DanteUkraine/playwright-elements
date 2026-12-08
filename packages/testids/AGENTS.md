@@ -343,8 +343,8 @@ and the plugin, so generator and transformer always agree):
   transformer and the generator no longer disagree. Test files (`.spec.` /
   `.test.`) are excluded from the scan, exactly like the CLI.
 - A callee's parameter summary reads TRUTHINESS as a read, not as a handoff:
-  `if (obj) obj.title = …`, `obj ? … : …`, `!obj`, `typeof obj` and `obj && …`
-  inspect the value and hand it nowhere, so a helper written behind an
+  `if (obj) obj.title = …`, `obj ? … : …`, `!obj`, `typeof obj`, `void obj` and
+  `obj && …` inspect the value and hand it nowhere, so a helper written behind an
   optional-parameter guard stays provable. The exemption belongs to the
   POSITION, not to the operator: `const target = input || {}` evaluates to
   `input` and then writes through it, so a logical value that is STORED is a

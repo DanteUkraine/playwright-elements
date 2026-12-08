@@ -355,7 +355,8 @@ props]` → `tail[0]` is `props`), and a method call on the object is judged
 through `this` inside the callee (`update() { Reflect.set(this, key, …) }`). A
 helper that writes a key it spells stays provable behind a truthiness guard
 (`if (obj) obj.title = …`), because a truthiness test reads the parameter
-instead of handing it on. The exemption belongs to the POSITION, not to the
+instead of handing it on; `void obj` evaluates the value and drops it, so a
+parameter that spells `void _unused;` is read too. The exemption belongs to the POSITION, not to the
 operator: `const target = input || {}` is a handoff, so a write through `target`
 is judged like a write through `input`. Bindings are matched by IDENTITY, not by name: a local
 `const props` in another function is a different object, so writing to it cannot
