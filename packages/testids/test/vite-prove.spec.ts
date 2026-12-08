@@ -440,4 +440,24 @@ test.describe('a guard proves the value it names, not its spelling', () => {
     const refused = probe(`function render() { keyOf(key); }\nconst holder = { render() { return 'safe'; } };\nconst note = holder.render();\nconst view = render();\nconst key = 'w1';\nvoid note;\nvoid view;`);
     expect(refused.proveKey(refused.target('keyOf')).ok).toBe(false);
   });
+
+  test('the member a call reads is the value it holds at the call', () => {
+    // The literal spells a safe arrow; the assignment decides what the call
+    // actually runs.
+    const reassigned = probe(`function render() { keyOf(key); }\nconst holder = { render: () => 'safe' };\nholder.render = render;\nconst view = holder.render();\nconst key = 'w1';\nvoid view;`);
+    const verdict = reassigned.proveKey(reassigned.target('keyOf'));
+    expect(verdict.ok).toBe(false);
+    expect((verdict as { reason: string }).reason).toContain('temporal dead zone');
+    // The same member reached through another container.
+    const nested = probe(`function render() { keyOf(key); }\nconst holder = { run: render };\nconst state = { holder };\nconst view = state.holder.run();\nconst key = 'w1';\nvoid view;`);
+    expect(nested.proveKey(nested.target('keyOf')).ok).toBe(false);
+    // A bound copy of the member is the same function.
+    const bound = probe(`function render() { keyOf(key); }\nconst holder = { run: render };\nconst run = holder.run.bind(holder);\nconst view = run();\nconst key = 'w1';\nvoid view;`);
+    expect(bound.proveKey(bound.target('keyOf')).ok).toBe(false);
+    // Controls: the reassigned member is safe, and the call after the key.
+    const safe = probe(`function render() { keyOf(key); }\nconst holder = { render: () => 'safe' };\nholder.render = () => 'safe';\nconst view = holder.render();\nconst key = 'w1';\nvoid view;`);
+    expect(safe.proveKey(safe.target('keyOf')).ok).toBe(true);
+    const after = probe(`function render() { keyOf(key); }\nconst holder = { render: () => 'safe' };\nholder.render = render;\nconst key = 'w1';\nconst view = holder.render();\nvoid view;`);
+    expect(after.proveKey(after.target('keyOf')).ok).toBe(true);
+  });
 });

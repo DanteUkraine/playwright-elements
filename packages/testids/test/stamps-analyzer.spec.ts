@@ -1427,3 +1427,140 @@ const holder = { get attrs() { if (key) return other; return props; } };
 holder.attrs[key] = "getter-union";`))).toEqual(['UNSAFE_SPREAD']);
   });
 });
+
+/**
+ * Round-14 shapes: the width a spread really delivers, the value a logical
+ * expression hands on, a second name bound by assignment (or through a member),
+ * and the receiver a getter reads. Every one of them reached the spread object
+ * while the analysis saw nothing; the control beside each spells a safe key or
+ * binds an independent object, so the rule stays tied to the write.
+ */
+test.describe('the width a spread delivers, the value a logical expression hands on', () => {
+  const RUNTIME_KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+  const head = `const key = ${RUNTIME_KEY};\nconst props: Record<string, string> = { title: "safe" };`;
+
+  test('an optional tuple delivers the width it has, not the width its type allows', () => {
+    // `prefix` is `[]`: `props` is the FIRST argument, the one that writes.
+    expect(codes(spread(`${head}
+const prefix: [number?] = [];
+function decorate(target: Record<string, string> | number | undefined, _unused?: unknown) {
+  if (target && typeof target === "object") target[key] = "optional-tuple-width";
+}
+decorate(...prefix, props);`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: `[42]` shifts `props` onto `_unused`, which writes nothing.
+    expect(codes(spread(`${head}
+const prefix: [number?] = [42];
+function decorate(target: Record<string, string> | number | undefined, _unused?: unknown) {
+  if (target && typeof target === "object") target[key] = "optional-tuple-width";
+}
+decorate(...prefix, props);`))).toEqual([]);
+    // A member written after the literal is still a position (round 13).
+    expect(codes(spread(`${head}
+function decorate(name: string, obj?: Record<string, string>) { if (obj) obj[name] = "tuple-extended"; }
+const args: [string, Record<string, string>?] = [key];
+args[1] = props;
+decorate(...args);`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a logical expression that is STORED hands the object on', () => {
+    // `input || {}` evaluates to `input`, and the result is written through.
+    expect(codes(spread(`${head}
+function decorate(input?: Record<string, string>) {
+  const target = input || {};
+  target[key] = "logical-callee-alias";
+}
+decorate(props);`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(spread(`${head}
+function decorate(input?: Record<string, string>) {
+  const target = input ?? {};
+  target[key] = "logical-callee-alias";
+}
+decorate(props);`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: the same expression used only as a TEST hands nothing on.
+    expect(codes(spread(`${head}
+function decorate(input?: Record<string, string>) {
+  if (input) input.title = "safe-update";
+  if ((input || {}) && input) input.title = "safe-update";
+}
+decorate(props);`))).toEqual([]);
+  });
+});
+
+test.describe('a second name bound by assignment or through a member is the same container', () => {
+  const RUNTIME_KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+  const head = `const key = ${RUNTIME_KEY};\nconst props: Record<string, string> = { title: "safe" };`;
+
+  test('an alias bound by assignment writes the same container', () => {
+    expect(codes(spread(`${head}
+const holder = { attrs: {} as Record<string, string> };
+let alias: typeof holder;
+alias = holder;
+alias.attrs = props;
+holder.attrs[key] = "assigned-container";`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: the alias is bound to an independent container.
+    expect(codes(spread(`${head}
+const holder = { attrs: {} as Record<string, string> };
+const independent = { attrs: {} as Record<string, string> };
+let alias: typeof holder;
+alias = independent;
+alias.attrs = props;
+holder.attrs.title = "safe-update";`))).toEqual([]);
+  });
+
+  test('an alias of a member writes the container that member stores', () => {
+    expect(codes(spread(`${head}
+const holder = { attrs: {} as Record<string, string> };
+const state = { holder };
+const alias = state.holder;
+alias.attrs = props;
+state.holder.attrs[key] = "alias-member-receiver";`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: the member holds an independent container.
+    expect(codes(spread(`${head}
+const independent = { attrs: {} as Record<string, string> };
+const holder = { attrs: {} as Record<string, string> };
+const state = { holder: independent };
+const alias = state.holder;
+alias.attrs = props;
+holder.attrs.title = "safe-update";`))).toEqual([]);
+  });
+
+  test("a getter reads its receiver's member", () => {
+    expect(codes(spread(`${head}
+const holder = { attrs: props, get active() { return this.attrs } };
+holder.active[key] = "getter-receiver";`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: the getter returns an independent member of the same object.
+    expect(codes(spread(`${head}
+const independent: Record<string, string> = { title: "x" };
+const holder = { attrs: props, other: independent, get active() { return this.other } };
+holder.active.title = "safe-update";`))).toEqual([]);
+  });
+});
+
+test.describe('a default that cannot run is not a route to the object', () => {
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+  const head = `const key = document.documentElement.dataset.token ?? "greeting";
+const props = { title: "safe" };
+const dictionary: Record<string, string> = { greeting: "Before" };`;
+
+  test('a member the source always carries makes the default unreachable', () => {
+    expect(codes(spread(`${head}
+const source = { attrs: dictionary };
+const { attrs = props } = source;
+;(attrs as Record<string, string>)[key] = "After";`))).toEqual([]);
+    // The negative pair: `attrs` is absent, so the default really binds props.
+    expect(codes(spread(`${head}
+const source: { attrs?: Record<string, string> } = {};
+const { attrs = props } = source;
+;(attrs as Record<string, string>)[key] = "destructuring-default";`))).toEqual(['UNSAFE_SPREAD']);
+    // A member that is present but undefined still runs the default.
+    expect(codes(spread(`${head}
+const source: { attrs?: Record<string, string> } = { attrs: undefined };
+const { attrs = props } = source;
+;(attrs as Record<string, string>)[key] = "undefined-member";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+});

@@ -134,6 +134,16 @@ module.exports = [
     },
   },
 
+  // The round-14 harness asserts a strict refusal inside one helper: exit
+  // status, the `SIDE_EFFECT` diagnostic and the artifact that was not written.
+  // The helper IS the assertion, so the rule has to know its name.
+  {
+    files: ['packages/testids/test/macro-round14.spec.ts'],
+    rules: {
+      'playwright/expect-expect': ['error', { assertFunctionNames: ['expect', 'strictRefusal'] }],
+    },
+  },
+
   // Type-level tests: they exist to be compiled, not run. `tsc` (test:types) is
   // their oracle, so the runtime-assertion rules are false positives there.
   {
