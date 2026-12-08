@@ -1356,3 +1356,74 @@ void first;
 tail[0][key] = "rest-offset";`))).toEqual(['UNSAFE_SPREAD']);
   });
 });
+
+/**
+ * The assignment pattern is the declaration pattern's twin, and the paths it
+ * opens are the same: a member target, a default, and a rest window. Each one
+ * is a route to the spread object, so each one is refused; the control beside
+ * it binds an independent object and spells its own key.
+ */
+test.describe('an assignment pattern binds every target the declaration pattern would', () => {
+  const RUNTIME_KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+  const head = `const key = ${RUNTIME_KEY};\nconst props: Record<string, string> = { title: "safe" };`;
+
+  test('a member target receives the object', () => {
+    expect(codes(spread(`${head}
+const holder = { attrs: {} as Record<string, string> };
+;({ props: holder.attrs } = { props });
+holder.attrs[key] = "member-target";`))).toEqual(['UNSAFE_SPREAD']);
+    // The control: the same member target, an independent value, a spelled key.
+    expect(codes(spread(`${head}
+const holder = { attrs: {} as Record<string, string> };
+const independent: Record<string, string> = {};
+;({ props: holder.attrs } = { props: independent });
+holder.attrs.title = "safe";`))).toEqual([]);
+  });
+
+  test('a default inside an assignment pattern is part of the value', () => {
+    expect(codes(spread(`${head}
+const source: { attrs?: Record<string, string> } = {};
+let target: Record<string, string> = {};
+;({ attrs: target = props } = source);
+target[key] = "assign-default";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('an array rest in an assignment pattern keeps the window it collects', () => {
+    expect(codes(spread(`${head}
+const tuple = [{ greeting: "Before" }, props] as const;
+let first: unknown;
+let tail: unknown[] = [];
+;[first, ...tail] = tuple as unknown as unknown[];
+void first;
+(tail[0] as Record<string, string>)[key] = "assign-array-rest";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+});
+
+/**
+ * Two more routes of the same graph: an alias of an alias names the container,
+ * and a getter with two returns can hand over either value.
+ */
+test.describe('an alias chain and a branching getter keep their links', () => {
+  const RUNTIME_KEY = `["data", "testid"].join(document.documentElement.dataset.separator ?? "-")`;
+  const spread = (body: string): string =>
+    `${body}\nexport const A = () => <main {...props} {...testIdProps("watchlist.root")}>Hello</main>;`;
+  const head = `const key = ${RUNTIME_KEY};\nconst props: Record<string, string> = { title: "safe" };`;
+
+  test('an alias of an alias is still the same container', () => {
+    expect(codes(spread(`${head}
+const holder = { attrs: {} as Record<string, string> };
+const first = holder;
+const second = first;
+second.attrs = props;
+holder.attrs[key] = "alias-chain";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a getter hands over every value it can return', () => {
+    expect(codes(spread(`${head}
+const other: Record<string, string> = {};
+const holder = { get attrs() { if (key) return other; return props; } };
+holder.attrs[key] = "getter-union";`))).toEqual(['UNSAFE_SPREAD']);
+  });
+});
