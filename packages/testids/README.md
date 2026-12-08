@@ -444,11 +444,26 @@ in code; the DOM check covers the instances actually rendered.
   hands the object on does not. Every POSITION counts (`decorate(props, props,
   key)` writes the second argument), and so does every way the object travels: a
   tuple spread keeps its indices (`const args = [props, key] as const;
-  decorate(...args)`), a spread the analysis cannot enumerate is refused, a
-  container that stores the object is followed (`const holder = { props };
-  holder.props[key] = …` writes `props`), and a method call on the object is
-  judged through `this` inside the callee (`update() { Reflect.set(this, key, …)
-  }`). Bindings are matched by IDENTITY, not by name: a local `const props` in
+  decorate(...args)`) AND the length it really delivers, so a member written
+  after the literal (`const args: [string, Record<string, string>?] = [key];
+  args[1] = props; decorate(...args)`) is a position, a spread the analysis
+  cannot enumerate is refused, a container that stores the object is followed
+  (`const holder = { props }; holder.props[key] = …` writes `props`), a second
+  name bound to that container is the SAME container (`const alias = holder;
+  alias.attrs = props; holder.attrs[key] = …` writes `props`), an object
+  pattern's DEFAULT is one of the values the binding can hold (`const { attrs =
+  props } = source`), an assignment pattern hands each target its member
+  (`({ props: target } = { props })`), a getter hands over what it returns
+  (`{ get attrs() { return props } }`), an object rest keeps the members the
+  pattern does not pick and drops the ones it does (so `rest.dictionary[key] = …`
+  after `const { props: extracted, ...rest } = holder` is ordinary data, while
+  `rest.props[key] = …` is a write), an array rest drops its prefix and
+  RENUMBERS (`const [first, ...tail] = [{ greeting: 'Before' }, props]` →
+  `tail[0]` is `props`), and a method call on the object is judged through
+  `this` inside the callee (`update() { Reflect.set(this, key, …) }`). A helper
+  that writes a key it spells stays provable behind a truthiness guard
+  (`if (obj) obj.title = …` reads the parameter, it does not hand it on).
+  Bindings are matched by IDENTITY, not by name: a local `const props` in
   another function is a different object, so writing to it cannot refuse the
   spread, while a write to the same binding is still judged. Ordinary props and
   the order they are evaluated in are untouched. On a component an opaque spread
@@ -726,7 +741,12 @@ further proof. Any other dynamic key must be provably initialized before the
 stamp reads it (a binding the enclosing call runs before its declaration is
 refused - TDZ, also through a `const` alias of the call, `const launch =
 render; launch()`; controls: declare before the call, or pass the key as a
-parameter), and a `string`-typed key - a `string` still admits `''` and
+parameter). The call is matched to the FUNCTION the checker resolves, not to
+the name it is spelled with: `const holder = { run: render }; holder.run()`
+(and `holder['run']()`, a member nested in another literal) is the closure and
+is refused, while an independent method that happens to be called `render`
+(`const holder = { render() { return 'safe' } }; holder.render()`) is a
+different function and cannot refuse the build. A `string`-typed key - a `string` still admits `''` and
 whitespace - needs a **recognizable guard**: an `if` before the stamp whose test
 checks emptiness whitespace-aware (`!key.trim()`, `key.trim() === ''`,
 `key.trim().length === 0`) and whose branch throws or returns. The guard must

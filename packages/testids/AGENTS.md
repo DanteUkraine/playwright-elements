@@ -169,15 +169,33 @@ and the plugin, so generator and transformer always agree):
   those elements AT THE CALL, not at the literal that first spelled them
   (`const args = [{}, key]; args[0] = props; decorate(...args)` hands over
   `props`), a spread this analysis cannot enumerate is refused outright (as is
-  any argument after it: its position is unknowable), a CONTAINER that stores
-  the object is followed at any depth (`const holder = { inner: { props } };
-  holder.inner.props[key] = …` mutates props, `holder.other = …` does not), a
-  member picked by DESTRUCTURING is the member it picks (`const { props: target }
-  = holder`, `const [first] = [holderEntry]`, a nested pattern too), an
+  any argument after it: its position is unknowable — and the length it
+  delivers is the TUPLE's, not the literal's: `const args: [string,
+  Record<string, string>?] = [key]; args[1] = props; decorate(...args)` hands
+  over `props` at position 1), a CONTAINER that stores the object is followed
+  at any depth (`const holder = { inner: { props } }; holder.inner.props[key] =
+  …` mutates props, `holder.other = …` does not), a member picked by
+  DESTRUCTURING is the member it picks (`const { props: target } = holder`,
+  `const [first] = [holderEntry]`, a nested pattern too), an
   alias bound by ASSIGNMENT is the same object (`let alias: typeof props;
   alias = props; alias[key] = …`, and `holder.inner = { props }` stores it — as
   does a member ASSIGNED a container two levels down, `holder.inner.props =
   props`, which is what `holder.inner.props[key] = …` then writes through), a
+  container bound to a second name is the SAME container (`const alias = holder;
+  alias.attrs = props; holder.attrs[key] = …` writes props: an alias is not a
+  copy), an OBJECT PATTERN's DEFAULT runs when the member is undefined
+  (`const { attrs = props } = source` binds either value, and the union keeps
+  both routes), an ASSIGNMENT pattern hands each target its member
+  (`({ props: target } = { props })`, `[first, ...tail] = …`, a nested pattern
+  and a member target too), a GETTER hands over the value it returns
+  (`const holder = { get attrs() { return props } }`; every `return` joins the
+  union), an object REST keeps the members the pattern does not pick and drops
+  the ones it does (`const { props: extracted, ...rest } = holder` → `rest`
+  holds the dictionary only, so `rest.dictionary[key] = …` stays ordinary data,
+  while `rest.props[key] = …` after `const { title, ...rest } = holder` is a
+  write into props), and an ARRAY REST drops its prefix and RENUMBERS the window
+  it keeps (`const [first, ...tail] = [{ greeting: 'Before' }, props]` → `tail[0]`
+  is props; with `[props, dictionary]` it is the dictionary), a
   CONDITIONAL container is the union of its branches (`left ? { first: props } :
   { second: props }` reports the object under BOTH names; keeping the first
   branch lost the second, and `??`, `||` and `&&` pick one of two values the
@@ -315,6 +333,11 @@ and the plugin, so generator and transformer always agree):
   lanes with `LEGACY_DECLARATION` (the CLI's verdict, same message) — the
   transformer and the generator no longer disagree. Test files (`.spec.` /
   `.test.`) are excluded from the scan, exactly like the CLI.
+- A callee's parameter summary reads TRUTHINESS as a read, not as a handoff:
+  `if (obj) obj.title = …`, `obj ? … : …`, `!obj` and `obj && …` inspect the
+  value and hand it nowhere, so a helper written behind an optional-parameter
+  guard stays provable. Passing the parameter on (`return o`, `x = o`, `{ o }`,
+  `[o]`, `o === y`, an unresolved call) is still a handoff.
 - The forwarding helper is FORCED to the lane's verdict in both modes
   (`omitTestIdAttribute(rest)` → `omitTestIdAttribute(rest, void 0, true)` while
   stripping, `..., false` in the E2E lane), in TSX and in plain `.ts` modules
@@ -645,7 +668,13 @@ export default defineConfig({
   (`holder.render()`) before the key is initialized. Each is `SIDE_EFFECT` in
   BOTH lanes now and the diagnostic names the broken proof; the global
   `Number.isFinite` guard (either polarity spelling) and a parameter nobody
-  writes keep working.
+  writes keep working. The call is matched to the FUNCTION the checker resolves,
+  not to the name it is spelled with: `const holder = { run: render };
+  holder.run()` (and `holder['run']()`, `const launch = render; launch()`, a
+  member nested in another literal) is the closure and is refused before the
+  key exists, while an independent method that happens to be called `render`
+  (`const holder = { render() { return 'safe' } }; holder.render()`) is a
+  different function and keeps both lanes green.
 - **Registries and module evaluation.** A hand-written registry needs positive
   evidence: an object/array literal of statically named plain data or
   package-builder calls (`sid`/`factory`/`bareFactory`/`unsafeId`/`ns`/
@@ -814,7 +843,7 @@ export default defineConfig({
   expected stamps in the E2E lane, `a b c` → `b a c`).
 - DOM-only mode (default, no plugin) remains for other bundlers/frameworks.
   webpack/Babel adapter is a future addition — do not claim it works.
-- Tests: `test/macro-round8.spec.ts` … `test/macro-round12.spec.ts` (each
+- Tests: `test/macro-round8.spec.ts` … `test/macro-round13.spec.ts` (each
   round's reproductions repeated from a freshly packed tarball: the CLI exit
   codes, both build lanes, artifact text and the real Chromium DOM),
   `test/vite-prove.spec.ts` (the proof rules), `test/vite-transform.spec.ts`

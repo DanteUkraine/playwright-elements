@@ -122,6 +122,44 @@ purpose. The migration block at the end says what to adjust.
   files are judged by their test-ID markers while HTML/SVG there keep the
   attribute scan. Marker-free `?raw` copies and public files keep Vite's
   semantics.
+- **The spread object survives an alias, a default, an assignment pattern, a
+  getter and a rewritten tuple.** Six routes still shipped `data-testid` from a
+  build that exited 0: a second name bound to the container (`const alias =
+  holder; alias.attrs = props; holder.attrs[key] = …` - the alias got a COPY of
+  the member map, so the write landed on the copy), an object pattern's DEFAULT
+  (`const { attrs = props } = source` bound only the member, never the default
+  that really runs), an ASSIGNMENT pattern (`({ props: target } = { props })`
+  was not a binding at all), a GETTER (`{ get attrs() { return props } }` read
+  as an opaque member), a TUPLE member written after the literal
+  (`const args: [string, Record<string, string>?] = [key]; args[1] = props;
+  decorate(...args)` counted the initializer's one element, not the tuple's
+  two positions) and an ARRAY REST (`const [first, ...tail] = [{ greeting:
+  'Before' }, props]` re-indexed the window onto the prefix it leaves behind,
+  so `tail[0]` pointed at the greeting). Every one is `UNSAFE_SPREAD` with
+  coordinates in `generate`, `check` and both build lanes now.
+- **A rest object that already lost the spread object is no longer refused.**
+  The mirror image of the same rule: `const { props: extracted, ...rest } =
+  holder` kept `props` inside `rest`, so `rest.dictionary[key] = 'After'` (and
+  `update(rest)` writing through the parameter) refused a valid build with
+  `UNSAFE_SPREAD` in both lanes. An object rest now drops the members the
+  pattern picks, and an array rest drops its prefix - the two shapes that made
+  `dictionaries[locale][token] = 'After'` a defect in the previous candidate.
+- **A helper's truthiness test is a read, not a handoff.** The parameter summary
+  treated `if (obj)` as passing the object on, so a callee that only writes a
+  key it spells behind an optional-parameter guard refused the spread. `if
+  (obj)`, `obj ? … : …`, `!obj` and `obj && …` inspect the value and hand it
+  nowhere; returning, assigning, storing or passing it on still refuses.
+- **The strict lane matches a call to the function, not to its name.** Two
+  behaviours, one build each: `const holder = { run: render }; holder.run()`
+  before the key was initialized built clean in production and threw
+  `ReferenceError` in the E2E lane (the callee was looked up by the name it was
+  spelled with, and the member was called `run`), while an independent method
+  that happened to be called `render` (`const holder = { render() { return
+  'safe' } }; holder.render()`) refused a valid build with `SIDE_EFFECT`. The
+  callee is now resolved through the checker to the function it denotes -
+  through object literals, members nested in literals, `holder['run']` and
+  const alias chains - so the closure is refused before the key exists and a
+  same-named stranger is not.
 - **The production audit follows the resolution and the finished graph.** The
   specifier-text audit missed two routes into the codec: a `resolve.alias` entry
   with a RegExp `find` (there is no alias text to search for) and a virtual
