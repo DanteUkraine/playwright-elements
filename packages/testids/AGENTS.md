@@ -169,10 +169,14 @@ and the plugin, so generator and transformer always agree):
   those elements AT THE CALL, not at the literal that first spelled them
   (`const args = [{}, key]; args[0] = props; decorate(...args)` hands over
   `props`), a spread this analysis cannot enumerate is refused outright (as is
-  any argument after it: its position is unknowable — and the length it
-  delivers is the TUPLE's, not the literal's: `const args: [string,
-  Record<string, string>?] = [key]; args[1] = props; decorate(...args)` hands
-  over `props` at position 1), a CONTAINER that stores the object is followed
+  any argument after it: its position is unknowable — and the WIDTH a tuple
+  delivers is the one it really has: what the literal and its writes put there,
+  floored by the type's required slots and bounded by what the type allows. A
+  type is a bound, never a fact: `const prefix: [number?] = [];
+  decorate(...prefix, props)` delivers NOTHING, so `props` is parameter 0 (the
+  one that writes), while `[42]` shifts it onto the next parameter; a rest tail
+  (`[...T[]]`) makes the width unknowable and every position open), a CONTAINER
+  that stores the object is followed
   at any depth (`const holder = { inner: { props } }; holder.inner.props[key] =
   …` mutates props, `holder.other = …` does not), a member picked by
   DESTRUCTURING is the member it picks (`const { props: target } = holder`,
@@ -183,9 +187,14 @@ and the plugin, so generator and transformer always agree):
   props`, which is what `holder.inner.props[key] = …` then writes through), a
   container bound to a second name is the SAME container (`const alias = holder;
   alias.attrs = props; holder.attrs[key] = …` writes props: an alias is not a
-  copy), an OBJECT PATTERN's DEFAULT runs when the member is undefined
-  (`const { attrs = props } = source` binds either value, and the union keeps
-  both routes), an ASSIGNMENT pattern hands each target its member
+  copy — and that covers a binding introduced by ASSIGNMENT (`let alias;
+  alias = holder`) and an alias of a MEMBER (`const alias = state.holder`), a
+  getter reading `this` (`{ attrs: props, get active() { return this.attrs } }`
+  hands over the receiver's member), an OBJECT PATTERN's DEFAULT runs only when
+  the member may be undefined (`const { attrs = props } = source` binds either
+  value when `source` may lack `attrs`; a source that always carries it never
+  binds `props`, and a member stored as `undefined` still does), an ASSIGNMENT
+  pattern hands each target its member
   (`({ props: target } = { props })`, `[first, ...tail] = …`, a nested pattern
   and a member target too), a GETTER hands over the value it returns
   (`const holder = { get attrs() { return props } }`; every `return` joins the
@@ -334,10 +343,13 @@ and the plugin, so generator and transformer always agree):
   transformer and the generator no longer disagree. Test files (`.spec.` /
   `.test.`) are excluded from the scan, exactly like the CLI.
 - A callee's parameter summary reads TRUTHINESS as a read, not as a handoff:
-  `if (obj) obj.title = …`, `obj ? … : …`, `!obj` and `obj && …` inspect the
-  value and hand it nowhere, so a helper written behind an optional-parameter
-  guard stays provable. Passing the parameter on (`return o`, `x = o`, `{ o }`,
-  `[o]`, `o === y`, an unresolved call) is still a handoff.
+  `if (obj) obj.title = …`, `obj ? … : …`, `!obj`, `typeof obj` and `obj && …`
+  inspect the value and hand it nowhere, so a helper written behind an
+  optional-parameter guard stays provable. The exemption belongs to the
+  POSITION, not to the operator: `const target = input || {}` evaluates to
+  `input` and then writes through it, so a logical value that is STORED is a
+  handoff. Passing the parameter on (`return o`, `x = o`, `{ o }`, `[o]`,
+  `o === y`, an unresolved call) is still a handoff.
 - The forwarding helper is FORCED to the lane's verdict in both modes
   (`omitTestIdAttribute(rest)` → `omitTestIdAttribute(rest, void 0, true)` while
   stripping, `..., false` in the E2E lane), in TSX and in plain `.ts` modules
@@ -674,7 +686,11 @@ export default defineConfig({
   member nested in another literal) is the closure and is refused before the
   key exists, while an independent method that happens to be called `render`
   (`const holder = { render() { return 'safe' } }; holder.render()`) is a
-  different function and keeps both lanes green.
+  different function and keeps both lanes green. The member is read AT THE CALL:
+  `holder.render = render` decides what `holder.render()` runs (a member reached
+  through another container, `state.holder.run()`, and a bound copy,
+  `const run = holder.run.bind(holder)`, too), so the literal's arrow proves
+  nothing once it is overwritten.
 - **Registries and module evaluation.** A hand-written registry needs positive
   evidence: an object/array literal of statically named plain data or
   package-builder calls (`sid`/`factory`/`bareFactory`/`unsafeId`/`ns`/
@@ -843,7 +859,7 @@ export default defineConfig({
   expected stamps in the E2E lane, `a b c` → `b a c`).
 - DOM-only mode (default, no plugin) remains for other bundlers/frameworks.
   webpack/Babel adapter is a future addition — do not claim it works.
-- Tests: `test/macro-round8.spec.ts` … `test/macro-round13.spec.ts` (each
+- Tests: `test/macro-round8.spec.ts` … `test/macro-round14.spec.ts` (each
   round's reproductions repeated from a freshly packed tarball: the CLI exit
   codes, both build lanes, artifact text and the real Chromium DOM),
   `test/vite-prove.spec.ts` (the proof rules), `test/vite-transform.spec.ts`

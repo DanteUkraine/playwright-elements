@@ -276,6 +276,42 @@ purpose. The migration block at the end says what to adjust.
   called unreachable. The dumps are now merged in batches
   (`test/ci/check-coverage.mjs`): the same tree reports 97.06% on Node 22 and
   97.2% on Node 24 against the 95% ratchet.
+- **The width a spread delivers is the width the tuple has.** The declared type
+  was read as the delivered length, so `const prefix: [number?] = [];
+  decorate(...prefix, props)` handed `props` to the second parameter while the
+  analysis judged the first: the build exited 0 and production rendered
+  `data-testid="optional-tuple-width"`. The width is what the literal and its
+  writes put there, floored by the type's required slots and bounded by what the
+  type allows; an unbounded rest tail makes every position open. `[42]` shifts
+  `props` onto the next parameter and is refused again.
+- **A stored logical value is a handoff.** `const target = input || {}` kept the
+  parameter summary happy because `||`, `&&` and `??` counted as a safe read,
+  then wrote through `target`: production rendered
+  `data-testid="logical-callee-alias"` from a clean build. The exemption belongs
+  to the POSITION, not to the operator - a logical expression in a truthiness
+  test is a read, one that is stored or returned is a handoff - so
+  `if (input) input.title = …` stays provable.
+- **An alias covers assignment, a member and the getter's `this`.** Three routes
+  shipped the attribute from a build that exited 0: `let alias; alias = holder`
+  (only an initializer was recorded), `const alias = state.holder` (an alias of
+  a MEMBER), and `{ attrs: props, get active() { return this.attrs } }` (a getter
+  read with no receiver, so `this.attrs` resolved to nothing). Same-identity
+  binds are recorded wherever the assignment happens, a member of a known
+  container carries that container's identity, and `this` resolves to the object
+  the getter is read from; an independent object in the same shape stays
+  provable.
+- **A destructuring default runs only when the member may be undefined.**
+  `const source = { attrs: dictionary }; const { attrs = props } = source`
+  joined the default unconditionally, so a write into `dictionary` refused a
+  valid build with `UNSAFE_SPREAD` in both lanes. The default joins the member
+  only when the member can be missing or explicitly `undefined`; an absent
+  member still binds it.
+- **The strict lane reads the member at the call.** `holder.render = render`
+  followed by `holder.render()` was checked against the literal's arrow, so
+  production exited 0 and rendered a stamp whose key was read before
+  initialization; the E2E lane threw. A member call (also through another
+  container, `state.holder.run()`, or `holder.run.bind(holder)`) resolves at the
+  call, and an independent same-named method keeps both lanes green.
 
 ### Added
 

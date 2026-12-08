@@ -444,17 +444,29 @@ in code; the DOM check covers the instances actually rendered.
   hands the object on does not. Every POSITION counts (`decorate(props, props,
   key)` writes the second argument), and so does every way the object travels: a
   tuple spread keeps its indices (`const args = [props, key] as const;
-  decorate(...args)`) AND the length it really delivers, so a member written
-  after the literal (`const args: [string, Record<string, string>?] = [key];
-  args[1] = props; decorate(...args)`) is a position, a spread the analysis
-  cannot enumerate is refused, a container that stores the object is followed
+  decorate(...args)`) AND the WIDTH it really delivers - what the literal and
+  its writes put there, floored by the type's required slots and bounded by what
+  the type allows. A type is a bound, never a fact: `const prefix: [number?] =
+  []; decorate(...prefix, props)` delivers NOTHING, so `props` is parameter 0
+  (the one that writes), while `[42]` shifts it onto the next parameter; a rest
+  tail (`[...T[]]`) makes the width unknowable and every position open. A member
+  written after the literal (`const args: [string, Record<string, string>?] =
+  [key]; args[1] = props; decorate(...args)`) is a position, a spread the
+  analysis cannot enumerate is refused, a container that stores the object is
+  followed
   (`const holder = { props }; holder.props[key] = …` writes `props`), a second
   name bound to that container is the SAME container (`const alias = holder;
-  alias.attrs = props; holder.attrs[key] = …` writes `props`), an object
-  pattern's DEFAULT is one of the values the binding can hold (`const { attrs =
-  props } = source`), an assignment pattern hands each target its member
-  (`({ props: target } = { props })`), a getter hands over what it returns
-  (`{ get attrs() { return props } }`), an object rest keeps the members the
+  alias.attrs = props; holder.attrs[key] = …` writes `props`) - an alias is not
+  a copy, and that covers a binding introduced by ASSIGNMENT (`let alias;
+  alias = holder`) and an alias of a MEMBER (`const alias = state.holder`), an
+  object pattern's DEFAULT runs only when the member may be undefined
+  (`const { attrs = props } = source` binds either value when `source` may lack
+  `attrs`; a source that always carries it never binds `props`, and a member
+  stored as `undefined` still does), an assignment pattern hands each target its
+  member (`({ props: target } = { props })`), a getter hands over the value it
+  returns, including one read through `this` (`{ attrs: props, get active() {
+  return this.attrs } }` hands over the receiver's member), an object rest keeps
+  the members the
   pattern does not pick and drops the ones it does (so `rest.dictionary[key] = …`
   after `const { props: extracted, ...rest } = holder` is ordinary data, while
   `rest.props[key] = …` is a write), an array rest drops its prefix and
@@ -462,7 +474,10 @@ in code; the DOM check covers the instances actually rendered.
   `tail[0]` is `props`), and a method call on the object is judged through
   `this` inside the callee (`update() { Reflect.set(this, key, …) }`). A helper
   that writes a key it spells stays provable behind a truthiness guard
-  (`if (obj) obj.title = …` reads the parameter, it does not hand it on).
+  (`if (obj) obj.title = …` reads the parameter, it does not hand it on) - the
+  exemption belongs to the POSITION, not to the operator, so `const target =
+  input || {}` is a handoff and a write through `target` is judged like a write
+  through `input`.
   Bindings are matched by IDENTITY, not by name: a local `const props` in
   another function is a different object, so writing to it cannot refuse the
   spread, while a write to the same binding is still judged. Ordinary props and
@@ -746,7 +761,11 @@ the name it is spelled with: `const holder = { run: render }; holder.run()`
 (and `holder['run']()`, a member nested in another literal) is the closure and
 is refused, while an independent method that happens to be called `render`
 (`const holder = { render() { return 'safe' } }; holder.render()`) is a
-different function and cannot refuse the build. A `string`-typed key - a `string` still admits `''` and
+different function and cannot refuse the build. The member is read AT THE CALL
+(`holder.render = render` decides what `holder.render()` runs, and so does a
+member reached through another container, `state.holder.run()`, or a bound copy,
+`const run = holder.run.bind(holder)`), so the literal's arrow proves nothing
+once it is overwritten. A `string`-typed key - a `string` still admits `''` and
 whitespace - needs a **recognizable guard**: an `if` before the stamp whose test
 checks emptiness whitespace-aware (`!key.trim()`, `key.trim() === ''`,
 `key.trim().length === 0`) and whose branch throws or returns. The guard must
