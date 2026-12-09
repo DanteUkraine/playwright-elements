@@ -1,0 +1,11 @@
+{
+  "title": "after <plaintext> the rest of the document is text, so the markup-looking sample is not an attribute",
+  "status": "fixed",
+  "reason": "the scanner resumed tag parsing after a </plaintext> it never finds (the element has no end tag), so valid text was refused with RETAINED_ATTRIBUTE",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

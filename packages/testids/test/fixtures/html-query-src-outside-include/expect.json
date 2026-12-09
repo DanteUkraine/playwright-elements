@@ -1,0 +1,11 @@
+{
+  "title": "a module script with a query (`/extra/main.tsx?v=1`) outside tsconfig include is still analyzed: Vite bundles the file, so the walk starts at the file path",
+  "status": "fixed",
+  "reason": "the entry walk kept the `?v=1` in the path, so the file never entered the analysis and buildEnd reported UNANALYZED_MODULE although Vite built it",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

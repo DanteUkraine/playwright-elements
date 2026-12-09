@@ -1,0 +1,22 @@
+{
+  "title": "a getter reaching a const-arrow child through a forwarded props object",
+  "status": "fixed",
+  "reason": "the child was bound to a const, so the call-site scan found no component symbol and never followed the getter; production showed Before where E2E showed Read",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Read"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

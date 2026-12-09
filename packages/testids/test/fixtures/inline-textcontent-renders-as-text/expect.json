@@ -1,0 +1,24 @@
+{
+  "title": "an HTML string assigned to textContent renders as text, not DOM: the build passes and no test attribute appears in either lane",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "#note": "<div data-testid=\"example\">Shown as text</div>"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    },
+    "forbiddenInProd": [
+      "app-hero",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

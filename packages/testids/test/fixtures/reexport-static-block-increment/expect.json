@@ -1,0 +1,22 @@
+{
+  "title": "a static block that increments a module object on import",
+  "status": "fixed",
+  "reason": "an update expression was not counted as code, so `static { state.value++ }` looked inert and the whole import was dropped; production read 0 where E2E read 1",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "value 1"
+    },
+    "attributes": {
+      "h1": "app-retry-x"
+    },
+    "forbiddenInProd": [
+      "app-retry-x"
+    ]
+  }
+}

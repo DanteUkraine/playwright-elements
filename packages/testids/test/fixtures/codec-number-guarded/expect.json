@@ -1,0 +1,24 @@
+{
+  "title": "a dynamic number codec segment with a recognizable Number.isFinite guard passes; the guard runs in both lanes",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-v1s2:w1n2:42"
+    },
+    "forbiddenInProd": [
+      "app-retry",
+      "v1s2",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

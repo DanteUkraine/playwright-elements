@@ -1,0 +1,24 @@
+{
+  "title": "the codec root is resolved by SYMBOL, not by the spelling \"keys\": import { keys as encode } keeps the codec semantics",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-v1s2:w1n2:42"
+    },
+    "forbiddenInProd": [
+      "app-retry",
+      "v1s2",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

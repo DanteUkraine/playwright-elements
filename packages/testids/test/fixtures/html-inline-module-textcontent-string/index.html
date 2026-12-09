@@ -1,0 +1,12 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" /><title>fixture</title></head>
+  <body>
+    <div id="root"></div>
+    <pre id="note"></pre>
+    <script type="module">
+      document.getElementById('note').textContent = '<div data-testid="example">Shown as text</div>';
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

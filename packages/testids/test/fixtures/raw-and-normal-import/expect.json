@@ -1,0 +1,8 @@
+{
+  "title": "a module imported both normally and with ?raw still reports the verbatim copy as UNANALYZED_MODULE in production",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["UNANALYZED_MODULE"] },
+    "e2e": { "build": "ok" }
+  }
+}

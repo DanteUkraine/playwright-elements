@@ -1,0 +1,21 @@
+{
+  "title": "a guard inside a block that shadows the key checks the INNER binding, not the one the stamp reads: refused by symbol identity",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

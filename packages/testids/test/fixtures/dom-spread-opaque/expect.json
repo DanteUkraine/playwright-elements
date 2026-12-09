@@ -1,0 +1,21 @@
+{
+  "title": "an opaque spread on a DOM element is refused with UNSAFE_SPREAD even when the attribute name is computed at runtime",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "UNSAFE_SPREAD"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "forward-marker"
+    }
+  }
+}

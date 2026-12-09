@@ -1,0 +1,15 @@
+{
+  "title": "a ?raw copy of a file whose helper comes through a supported re-export barrel (export { defineTestId as make } from the package; import { make } from the barrel) still carries test metadata: UNANALYZED_MODULE",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "UNANALYZED_MODULE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    }
+  }
+}

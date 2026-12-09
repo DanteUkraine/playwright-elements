@@ -1,0 +1,24 @@
+{
+  "title": "a mutation summary survives an IMPORT CYCLE (a.ts <-> b.ts): the fixpoint recomputes until stable, so forwardA(attrs, key) + spread fails with RETAINED_ATTRIBUTE",
+  "status": "fixed",
+  "reason": "b.ts cached an incomplete entry for bridge while a.ts was still being computed, so the cycle hid the write and cycle-marker shipped in production",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "one",
+      "h2": "two"
+    },
+    "attributes": {
+      "h1": "cycle-marker",
+      "h2": "app-retry-w1"
+    }
+  }
+}

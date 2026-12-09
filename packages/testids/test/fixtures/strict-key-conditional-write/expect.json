@@ -1,0 +1,19 @@
+{
+  "title": "a conditional write of a safe function does not prove the stamping function unreachable",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "e2eErrors": [
+      "before initialization"
+    ]
+  },
+  "reason": "the E2E lane keeps the stamp and throws from the temporal dead zone; production refuses the build instead of shipping a page that renders while its own test lane cannot"
+}

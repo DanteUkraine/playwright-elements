@@ -1,0 +1,21 @@
+{
+  "title": "a let key reassigned after the guard ships an unguarded value: refused (make the key const or a parameter)",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

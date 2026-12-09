@@ -1,0 +1,22 @@
+{
+  "title": "a plain (non-arrow) IIFE in the constructor has its own `this`, so its defineProperty is not an effect on the instance: the readonly field stays a data read",
+  "status": "fixed",
+  "reason": "the constructor walk treated every ThisKeyword as the instance's, so a receiver-less IIFE produced a false SIDE_EFFECT",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

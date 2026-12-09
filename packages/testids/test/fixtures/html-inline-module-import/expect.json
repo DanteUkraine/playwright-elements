@@ -1,0 +1,11 @@
+{
+  "title": "an inline module script's static imports join the analysis graph: /extra/side.ts outside tsconfig include is analyzed and runs in production instead of failing as UNANALYZED_MODULE",
+  "status": "fixed",
+  "reason": "the entry scan only collected src attributes, so the inline module's imports never entered the walk and buildEnd reported UNANALYZED_MODULE although Vite bundled side.ts",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready", "#side-effect": "side-ran" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

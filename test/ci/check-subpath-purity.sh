@@ -3,7 +3,7 @@
 # 
 # This script checks that:
 # 1. The standalone @playwright-elements/testids package is truly dependency-free
-#    (loads exactly 2 modules — builder + strippable, both zero-dep).
+#    (loads exactly 3 modules — builder + strippable + internal attribute, all zero-dep).
 # 2. The framework's testIds/builder subpath (a re-export) loads no Playwright
 #    or lodash modules — only the re-export shim and the standalone package.
 
@@ -34,9 +34,9 @@ MODULES_LOADED=$(node -e "
 
 echo "  Modules loaded: ${MODULES_LOADED}"
 
-if [ "$MODULES_LOADED" -ne 2 ]; then
+if [ "$MODULES_LOADED" -ne 3 ]; then
   echo ""
-  echo "FAIL: testids standalone package loaded ${MODULES_LOADED} modules (expected 2)"
+  echo "FAIL: testids standalone package loaded ${MODULES_LOADED} modules (expected 3: builder + strippable + attribute)"
   echo "This indicates the package has dependencies"
   
   echo ""
@@ -53,7 +53,7 @@ if [ "$MODULES_LOADED" -ne 2 ]; then
 fi
 
 echo ""
-echo "  PASS: standalone package is pure (2 modules: builder + strippable)"
+echo "  PASS: standalone package is pure (3 modules: builder + strippable + attribute)"
 echo ""
 
 # Verify the standalone package doesn't load playwright or lodash
@@ -107,6 +107,40 @@ node -e "
   
   console.log('  Modules loaded: ' + loaded.length);
   console.log('  PASS: no playwright or lodash modules loaded via re-export');
+"
+
+echo ""
+echo "4. Checking all browser entry points of the standalone package stay node-only-free..."
+
+# Every browser entry point (., /builder, /selectors, /strippable, /registry, /stamp)
+# must not load the node-only CLI/Vite modules or the TypeScript compiler.
+node -e "
+  const entries = ['index', 'builder', 'selectors', 'strippable', 'registry', 'stamp'];
+  let failed = false;
+  for (const entry of entries) {
+    const before = new Set(Object.keys(require.cache));
+    require('./packages/testids/lib/' + entry);
+    const after = new Set(Object.keys(require.cache));
+    const loaded = [...after].filter(m => !before.has(m));
+    const bad = loaded.filter(m => {
+      const n = m.replace(/\\\\/g, '/');
+      return n.includes('/lib/cli/') ||
+             n.includes('/lib/vite/') ||
+             n.includes('node_modules/typescript') ||
+             n.includes('node_modules/vite') ||
+             n.includes('node_modules/playwright-core') ||
+             n.includes('node_modules/@playwright/test') ||
+             n.includes('node_modules/lodash');
+    });
+    if (bad.length > 0) {
+      console.error('FAIL: lib/' + entry + ' loaded node-only modules:');
+      bad.forEach(m => console.error('  -', m));
+      failed = true;
+    } else {
+      console.log('  PASS: lib/' + entry + ' (' + loaded.length + ' modules, all browser-safe)');
+    }
+  }
+  if (failed) process.exit(1);
 "
 
 echo ""

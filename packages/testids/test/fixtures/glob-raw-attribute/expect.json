@@ -1,0 +1,9 @@
+{
+  "title": "a module reached through import.meta.glob is analysed, so a raw attribute fails it",
+  "status": "fixed",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RAW_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "section": "Ready" }
+  }
+}

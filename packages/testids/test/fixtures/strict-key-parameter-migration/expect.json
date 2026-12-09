@@ -1,0 +1,23 @@
+{
+  "title": "migration: the prepared key arrives as a parameter, so the call order stops mattering",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "#note": "Safe"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    },
+    "forbiddenInProd": [
+      "app-retry-w1",
+      "testIdProps"
+    ]
+  }
+}

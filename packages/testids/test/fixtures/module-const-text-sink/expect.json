@@ -1,0 +1,24 @@
+{
+  "title": "control: the same local const passed to textContent renders as text - the build passes and no test attribute appears",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "#note": "<p data-testid=\"text-marker\">Text</p>"
+    },
+    "attributes": {
+      "h1": "app-hero"
+    },
+    "forbiddenInProd": [
+      "app-hero",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

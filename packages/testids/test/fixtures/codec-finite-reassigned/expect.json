@@ -1,0 +1,21 @@
+{
+  "title": "a correct Number.isFinite guard on a let that is reassigned afterwards proves nothing: the stamp reads the new value",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-v1s2:w1n2:42"
+    }
+  }
+}

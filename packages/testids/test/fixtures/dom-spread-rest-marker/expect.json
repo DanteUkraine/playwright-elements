@@ -1,0 +1,23 @@
+{
+  "title": "a rest spread on a DOM element that does not bind the reserved attribute out is refused with UNSAFE_SPREAD (the caller can carry it under a computed key)",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "UNSAFE_SPREAD"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h1": "rest-marker",
+      "h2": "app-root"
+    }
+  }
+}

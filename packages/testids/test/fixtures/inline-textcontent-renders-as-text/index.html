@@ -1,0 +1,18 @@
+<!doctype html>
+<html data-attrname="data-test&#105;d">
+  <head><meta charset="utf-8" /><title>fixture</title></head>
+  <body>
+    <div id="root"></div>
+    <pre id="note"></pre>
+    <script type="module">
+      // A text sink, not an HTML sink: the browser shows the markup as text.
+      // The attribute name arrives from runtime data (entity-decoded attribute
+      // value), so the production chunk carries no literal attribute use; the
+      // full-literal form is covered build-side by
+      // html-inline-module-textcontent-string in vite-html-final.spec.ts.
+      const attr = document.documentElement.dataset.attrname ?? '';
+      document.getElementById('note').textContent = `<div ${attr}="example">Shown as text</div>`;
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

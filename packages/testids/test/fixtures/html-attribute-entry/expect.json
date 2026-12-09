@@ -1,0 +1,10 @@
+{
+  "title": "a data-testid written in the HTML entry is refused in the artifact",
+  "status": "fixed",
+  "reason": "the attribute ships verbatim in index.html; chunks were scanned, assets were not",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RETAINED_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" }
+  }
+}

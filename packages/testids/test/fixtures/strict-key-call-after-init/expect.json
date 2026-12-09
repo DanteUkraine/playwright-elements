@@ -1,0 +1,22 @@
+{
+  "title": "control: a call after the key is initialized needs no unprovable-target proof",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "#note": "safe"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    },
+    "forbiddenInProd": [
+      "app-retry-w1"
+    ]
+  }
+}

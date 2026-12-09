@@ -1,0 +1,15 @@
+{
+  "title": "a ?raw copy of a file that calls an ALIASED package import (defineTestId as declare) still carries test metadata: UNANALYZED_MODULE",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "UNANALYZED_MODULE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    }
+  }
+}

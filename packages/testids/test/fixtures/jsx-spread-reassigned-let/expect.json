@@ -1,0 +1,22 @@
+{
+  "title": "a spread of a local binding the program reassigns",
+  "status": "fixed",
+  "reason": "a `let` was cleared by its initialiser while the assignment before the element put the attribute in place, and nothing else looked at it",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "object-marker"
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "title": "a rest write items[1] forwarded through a nested call (inner(first, second)) taints the SECOND parameter: decorate(other, attrs) + spread attrs fails with RETAINED_ATTRIBUTE",
+  "status": "fixed",
+  "reason": "the pass-through looked at the rest PARAMETER position instead of the argument index the write maps to, so the mutation of `second` was lost",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "one",
+      "h2": "two"
+    },
+    "attributes": {
+      "h1": "forwarded-marker",
+      "h2": "app-retry-w1"
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "title": "a write through a chain of aliases of the spread object is refused before the artifact exists",
+  "status": "fixed",
+  "reason": "`const a = attrs; const b = a; b[key] = \u2026` can add data-testid after the literal was scanned; the analyzer now follows the alias chain and refuses the spread itself (RAW_ATTRIBUTE), not only its residue (RETAINED_ATTRIBUTE)",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RAW_ATTRIBUTE",
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready",
+      "h2": "Stamped"
+    },
+    "attributes": {
+      "h2": "app-retry-w1"
+    },
+    "parity": {
+      "h1": {
+        "aria-label": "panel"
+      }
+    }
+  }
+}

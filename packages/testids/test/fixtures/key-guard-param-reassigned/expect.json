@@ -1,0 +1,21 @@
+{
+  "title": "a parameter guard is void when the parameter is reassigned afterwards: the stamp would read an unguarded value (a parameter is mutable)",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    }
+  }
+}

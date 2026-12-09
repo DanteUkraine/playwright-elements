@@ -1,0 +1,23 @@
+{
+  "title": "a multi-page build analyses the module scripts of every HTML input, and only those",
+  "status": "fixed",
+  "reason": "the walk started at index.html only (quoted, lowercase script tags), so /extra/admin.tsx shipped as UNANALYZED_MODULE while the tsconfig fallback dragged src/unused.tsx into the analysis and blocked the build",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    },
+    "forbiddenInProd": [
+      "unused-marker",
+      "app-retry-admin"
+    ]
+  }
+}

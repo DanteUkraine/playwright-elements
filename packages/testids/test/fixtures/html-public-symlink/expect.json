@@ -1,0 +1,11 @@
+{
+  "title": "a symlinked directory inside public/ is scanned like Vite copies it",
+  "status": "fixed",
+  "reason": "the walk used Dirent.isDirectory()/isFile(), which are false for symlinks, so public/link/legacy.html was never scanned and Vite copied it with the attribute",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RETAINED_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

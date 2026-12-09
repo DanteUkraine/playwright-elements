@@ -1,0 +1,11 @@
+{
+  "title": "an ARROW IIFE in the constructor captures the instance's `this`, so installing a getter through it stays a SIDE_EFFECT",
+  "status": "fixed",
+  "reason": "control for the receiver fix: only plain functions get their own `this`; arrows keep the constructor's",
+  "expect": {
+    "prod": { "build": "error", "codes": ["SIDE_EFFECT"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Installed" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

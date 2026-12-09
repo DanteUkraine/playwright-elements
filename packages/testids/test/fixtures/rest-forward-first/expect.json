@@ -1,0 +1,11 @@
+{
+  "title": "mirror of the forwarded rest write: items[0] forwarded to the first argument mutates only `other`, so spreading attrs passes",
+  "status": "fixed",
+  "reason": "the argument-index mapping must not over-taint: items[0] maps to argument 0, so the second argument stays legal to spread",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "one", "h2": "two" },
+    "attributes": { "h2": "app-retry-w1" }
+  }
+}

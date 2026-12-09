@@ -1,0 +1,24 @@
+{
+  "title": "the codec scheme is resolved by the leaf segment: keys.app.beta uses its own ['string','number'], not the first scheme in the shared app namespace",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-beta-v1s2:w1n1:1"
+    },
+    "forbiddenInProd": [
+      "app-beta",
+      "v1s2",
+      "testIdProps",
+      "defineTestId"
+    ]
+  }
+}

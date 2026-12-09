@@ -1,0 +1,24 @@
+{
+  "title": "implicit conversion inside a stamp: strict refuses, the E2E lane keeps the coercion",
+  "status": "fixed",
+  "reason": "`key` is typed `unknown` and `obj` is an object, so `${key}` and `obj + ''` run a user toString(); both runs were deleted with the stamp, so production showed Before where E2E showed Coerced",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Coerced",
+      "h2": "Coerced"
+    },
+    "attributes": {
+      "h1": "app-retry-w1",
+      "h2": "app-retry-w2"
+    }
+  }
+}

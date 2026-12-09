@@ -1,0 +1,10 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" /><title>fixture</title></head>
+  <body>
+    <div id="root"></div>
+    <!-- a query on the script URL is not part of the file path; the file lives
+         outside tsconfig include, yet Vite bundles it, so it must be analyzed -->
+    <script type="module" src="/extra/main.tsx?v=1"></script>
+  </body>
+</html>

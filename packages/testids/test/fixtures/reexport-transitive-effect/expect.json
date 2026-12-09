@@ -1,0 +1,11 @@
+{
+  "title": "a barrel over a module with a top-level effect keeps running in both lanes",
+  "status": "fixed",
+  "reason": "the barrel exported `stamp` from a module that also sets document.title; dropping the barrel dropped the initialisation and production showed Original where E2E showed Initialized",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready", "title": "Initialized" },
+    "attributes": { "h1": "app-hero" }
+  }
+}

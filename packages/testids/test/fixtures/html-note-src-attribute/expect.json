@@ -1,0 +1,12 @@
+{
+  "title": "text inside a quoted attribute value (`data-note='src=\"/src/unused.tsx\"'`) is not a src attribute: the unused file never enters the graph",
+  "status": "fixed",
+  "reason": "the entry scan matched `src=` anywhere in the tag text, so a value mentioning src= pulled an unbundleable file into the analysis",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" },
+    "forbiddenInProd": ["unused-marker"]
+  }
+}

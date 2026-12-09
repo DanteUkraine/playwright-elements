@@ -1,0 +1,12 @@
+{
+  "title": "a local function that writes only a named non-attribute key does not block the build",
+  "status": "fixed",
+  "reason": "mutatingParams was computed without the key filter, so touch(attrs) counted as a mutation even though its only write is attrs.title='updated'",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready", "h2": "Stamped" },
+    "attributes": { "h2": "app-retry-w1" },
+    "parity": { "h1": { "aria-label": "panel", "title": "updated" } }
+  }
+}

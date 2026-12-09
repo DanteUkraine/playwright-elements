@@ -1,0 +1,11 @@
+{
+  "title": "a post generateBundle hook that rewrites bundle['index.html'].source after the strict scan is still refused — writeBundle on disk, closeBundle in memory (build.write: false); covered on Vite 8 and 5.4.21 by vite-html-final.spec.ts",
+  "status": "fixed",
+  "reason": "the in-memory bundle is mutable and shared by every plugin, so the final verification re-runs in closeBundle, the last hook that still holds the bundle — a plugin writing files directly in writeBundle is outside the bundle API and outside this guarantee",
+  "expect": {
+    "prod": { "build": "error", "codes": ["RETAINED_ATTRIBUTE"] },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready" },
+    "attributes": { "h1": "app-retry-w1" }
+  }
+}

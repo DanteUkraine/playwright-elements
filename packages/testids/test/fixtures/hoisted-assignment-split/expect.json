@@ -1,0 +1,18 @@
+{
+  "title": "the split the SIDE_EFFECT message asks for works in both lanes",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Before After"
+    },
+    "attributes": {
+      "h1": "app-retry-Before After"
+    }
+  }
+}

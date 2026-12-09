@@ -1,0 +1,11 @@
+{
+  "title": "an initialisation inside a top-level if keeps running in both lanes",
+  "status": "fixed",
+  "reason": "the effect sits inside `if (typeof document !== 'undefined') { ... }`; a whitelist of inert statements has to treat any control flow as an effect",
+  "expect": {
+    "prod": { "build": "ok" },
+    "e2e": { "build": "ok" },
+    "text": { "h1": "Ready", "title": "Initialized" },
+    "attributes": { "h1": "app-hero" }
+  }
+}

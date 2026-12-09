@@ -1,0 +1,15 @@
+{
+  "title": "a ?raw copy of a file with a raw JSX test attribute carries test metadata: UNANALYZED_MODULE on both Vite versions",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "UNANALYZED_MODULE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "title": "`instanceof` with `[Symbol['hasInstance']]` runs the static method: strict refuses, the E2E lane keeps it",
+  "status": "fixed",
+  "reason": "the computed key `Symbol['hasInstance']` bypassed the check that recognised only the `Symbol.hasInstance` spelling; production showed Before where E2E showed HasInstance",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "SIDE_EFFECT"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "HasInstance"
+    },
+    "attributes": {
+      "h1": "app-retry-true"
+    }
+  }
+}

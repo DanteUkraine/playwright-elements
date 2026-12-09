@@ -12,7 +12,7 @@ echo "Checking for vacuous assertions in test files..."
 echo ""
 
 # Find all test files
-TEST_FILES=$(find . -type f \( -name "*.test.ts" -o -name "*.spec.ts" -o -name "*.spec.playwright.ts" \) ! -path "./node_modules/*" ! -path "./lib/*")
+TEST_FILES=$(find . -type f \( -name "*.test.ts" -o -name "*.spec.ts" -o -name "*.spec.playwright.ts" \) ! -path "./node_modules/*" ! -path "./lib/*" ! -path "./project/*")
 
 ISSUES_FOUND=0
 

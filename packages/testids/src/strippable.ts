@@ -20,6 +20,7 @@
  */
 
 import type { TestId, IdFactory } from './builder';
+import { DEFAULT_TEST_ID_ATTRIBUTE } from './attribute';
 
 /**
  * R2/R3/R4 — the ONE decision, made once at module scope.
@@ -59,11 +60,32 @@ export const TEST_IDS_ENABLED: boolean =
 const NOTHING: Readonly<Record<string, string>> = Object.freeze({});
 
 /**
- * Quote a value for a CSS attribute selector. Escapes backslashes and
- * double-quotes, then wraps in double quotes.
+ * Quote a value for a CSS attribute selector.
+ *
+ * A CSS string may not contain a raw control character: a literal newline in
+ * the value made `querySelector` throw a SyntaxError in every engine while the
+ * attribute itself was perfectly legal, so control characters (U+0001–U+001F,
+ * U+007F) are written as `\XX ` hex escapes. Backslashes and double-quotes are
+ * escaped as before. The ID's own bytes never change — only their CSS spelling —
+ * so the selector still matches the exact attribute value. U+0000 is the one
+ * exception: it has no CSS spelling at all (`\00` decodes to U+FFFD), so `quote`
+ * throws instead of emitting a selector that would match the wrong element.
  */
-export const quote = (value: string): string =>
-  `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+export const quote = (value: string): string => {
+  // U+0000 has no CSS spelling: a `\00` hex escape decodes to U+FFFD per the
+  // CSS spec, so the escaped selector would match a DIFFERENT attribute value
+  // (the one containing U+FFFD). No attribute selector can express NUL, so the
+  // value is rejected explicitly instead of producing a wrong selector.
+  if (value.includes('\x00')) {
+    throw new Error(
+      'a CSS attribute selector cannot express U+0000: a `\\00` hex escape decodes to U+FFFD, so the selector would match the wrong element; remove the NUL from the test ID',
+    );
+  }
+  return `"${value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/[\x01-\x1f\x7f]/g, (char) => `\\${char.charCodeAt(0).toString(16).padStart(2, '0')} `)}"`;
+};
 
 /**
  * A strippable attribute handler. Created by `createStrippableAttribute`.
@@ -168,7 +190,72 @@ export const createStrippableAttribute = <Name extends string = string>(
 // ---------------------------------------------------------------------------
 
 /** Canonical strippable attribute for `data-testid`. */
-export const testIds = createStrippableAttribute('data-testid');
+export const testIds = createStrippableAttribute(DEFAULT_TEST_ID_ATTRIBUTE);
+
+/**
+ * Verified forwarding helper for DOM elements: returns `props` unchanged when
+ * test IDs are enabled (the E2E lane), and a shallow copy WITHOUT the reserved
+ * attribute — compared case-insensitively, because the HTML parser lowercases
+ * attribute names, so `DATA-TESTID` renders as `data-testid` — when stripping
+ * is on (production). Spread it directly on a DOM element:
+ *
+ * ```tsx
+ * function Card({ title, ...rest }: Props) {
+ *   return <h1 title={title} {...omitTestIdAttribute(rest)}>Ready</h1>;
+ * }
+ * ```
+ *
+ * The strict Vite adapter recognizes this call by symbol and allows the
+ * spread on a DOM element; every other opaque or rest spread there is
+ * refused (`UNSAFE_SPREAD`), because no static analysis can exclude the
+ * reserved key under a runtime-computed name. Prop order, getters, `ref`,
+ * handlers and ARIA props are preserved (a spread reads them the same way).
+ * When stripping, every own enumerable value is read before the reserved key
+ * is dropped, so a getter's side effect runs in BOTH lanes: the E2E lane hands
+ * the object to the renderer, which reads every prop, and a copy that skipped
+ * the reserved getter made the same component render differently in the two
+ * builds. The copy carries the object's OWN ENUMERABLE properties — symbol keys
+ * included (`Object.keys` reports none of them) — and defines each one with
+ * `Object.defineProperty`, so a props object holding an own `__proto__` key
+ * keeps it as a plain property instead of re-pointing the copy's prototype.
+ *
+ * @param props - The props object to forward
+ * @param attribute - The reserved attribute name (defaults to `data-testid`)
+ * @param strip - Force stripping on. The strict Vite adapter passes `true` in
+ *   production builds, because the runtime flag is not folded the same way by
+ *   every bundler; defaults to the runtime `TEST_IDS_ENABLED` flag.
+ */
+export const omitTestIdAttribute = <P extends object>(
+  props: P,
+  attribute: string = DEFAULT_TEST_ID_ATTRIBUTE,
+  strip: boolean = !TEST_IDS_ENABLED,
+): P => {
+  if (!strip) return props;
+  const reserved = attribute.toLowerCase();
+  const out: Record<string, unknown> = {};
+  // OWN keys, not `Object.keys`: a props object may carry an own enumerable
+  // SYMBOL key, and `Object.keys` never reports one. The copy dropped it while
+  // the E2E lane handed the same object over untouched, so `Object.hasOwn`
+  // disagreed between the two builds.
+  for (const key of Reflect.ownKeys(props)) {
+    const descriptor = Object.getOwnPropertyDescriptor(props, key);
+    if (!descriptor || !descriptor.enumerable) continue;
+    // Read EVERY own enumerable value, the reserved key included, before
+    // deciding: the E2E lane hands the object to React, which reads every prop,
+    // so a getter's side effect runs there. Copying only the forwarded keys
+    // skipped the reserved getter and the same component rendered different
+    // text in the two builds. A shallow copy reads the same values exactly once.
+    const value = (props as Record<PropertyKey, unknown>)[key];
+    // A symbol key can never be the reserved (string) attribute name.
+    if (typeof key === 'string' && key.toLowerCase() === reserved) continue;
+    // `defineProperty`, not `out[key] = value`: assigning `__proto__` runs the
+    // inherited `Object.prototype` setter and REPLACES the copy's prototype
+    // instead of creating the own property, so a props object built with
+    // `Object.fromEntries([['__proto__', …]])` lost that key in production only.
+    Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
+  }
+  return out as P;
+};
 
 /**
  * A5 — factory for a configurable attribute name. Returns the bound helpers

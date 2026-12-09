@@ -91,9 +91,14 @@ const ids = {
 // Validate no prefix collisions at module load time
 assertNoPrefixCollisions(ids);
 
-// Use in React/Vue/Angular components
+// Use in React/Vue/Angular components.
+// Compute dynamic keys into a const before the element: the strict build
+// accepts a literal or a primitive-typed local binding as a factory key and
+// removes only the stamp, so the computation runs in both modes.
+const usernameId = ids.login.username;
+
 function MyComponent() {
-  return <input {...testIdProps(ids.login.username)} />;
+  return <input {...testIdProps(usernameId)} />;
 }
 
 // Use in tests
@@ -104,6 +109,42 @@ await usernameField.fill('admin');
 const ruleRow = bareFactory<'rules.row'>();
 // Usage: ruleRow(123) -> TestId<'rules.row'> with value '123'
 ```
+
+Since `@playwright-elements/testids` 1.1.0 you can also declare IDs next to the
+component and generate the typed registry with the bundled CLI — no JSON
+manifests:
+
+```typescript
+import { defineTestId, testIdProps } from 'playwright-elements';
+
+const retryId = defineTestId('weather.retry', { type: 'factory' });
+// <button {...testIdProps(retryId(cardId))} onClick={retry}>Retry</button>
+// npx generate-registry        -> src/testIds/registry.generated.ts (ids/selectors/selectorScopes)
+// npx generate-registry check  -> CI gate (read-only)
+```
+
+For production builds that must ship **without** test-ID code and metadata in
+the bundle, add `testIdsPlugin({ strip: 'strict' })` from
+`@playwright-elements/testids/vite` — see
+[Test IDs](https://danteukraine.github.io/playwright-elements/docs/test_ids.html)
+for details.
+
+Macro mode (1.1.0 RC headline) makes the JSX stamp the single source of a test
+ID — no imports in components:
+
+```tsx
+<section {...testIdProps("watchlist.root")} />
+<li {...testIdProps("watchlist.row", rowId)}>{title}</li>
+// vite.config.ts: testIdsPlugin({ macro: true });  src/vite-env.d.ts: /// <reference types="@playwright-elements/testids/macro" />
+// npx generate-registry --macro  -> registry.generated.ts (ids/selectors from the stamps)
+```
+
+The plugin injects `data-testid` in dev/E2E builds and strips the stamp from
+production at the AST level; tests import the generated `ids` / `selectors`
+(`ids.watchlist.row("AAPL")`, `selectors.watchlist.row.exact("AAPL")`). The
+legacy `defineTestId` declarations and `strip: 'strict'` keep working — see
+[Test IDs](https://danteukraine.github.io/playwright-elements/docs/test_ids.html#macro-mode-the-jsx-stamp-is-the-single-source-of-a-test-id-v11-rc)
+for the full contract and the migration path.
 
 **Benefits of Branded Types:**
 - **Compile-time safety**: TypeScript prevents mixing IDs from different categories
@@ -367,12 +408,16 @@ export const ids = {
 import { testIdProps } from 'playwright-elements';
 import { ids } from '../testIds';
 
+const usernameInputId = ids.login.usernameInput;
+const passwordInputId = ids.login.passwordInput;
+const submitButtonId = ids.login.submitButton;
+
 export function LoginForm() {
   return (
     <form>
-      <input {...testIdProps(ids.login.usernameInput)} type="text" />
-      <input {...testIdProps(ids.login.passwordInput)} type="password" />
-      <button {...testIdProps(ids.login.submitButton)} type="submit">Login</button>
+      <input {...testIdProps(usernameInputId)} type="text" />
+      <input {...testIdProps(passwordInputId)} type="password" />
+      <button {...testIdProps(submitButtonId)} type="submit">Login</button>
     </form>
   );
 }

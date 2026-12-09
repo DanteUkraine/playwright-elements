@@ -1,0 +1,25 @@
+{
+  "title": "a rest-parameter write items[1][key] still taints the SECOND call argument: spreading it fails the strict build with RETAINED_ATTRIBUTE",
+  "status": "fixed",
+  "reason": "the static element index 1 maps to argument index 1, so the spread of that argument is refused while the first stays legal",
+  "expect": {
+    "prod": {
+      "build": "error",
+      "codes": [
+        "RETAINED_ATTRIBUTE"
+      ]
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "first",
+      "h2": "second",
+      "h3": "stamp"
+    },
+    "attributes": {
+      "h2": "other-marker",
+      "h3": "app-retry-w1"
+    }
+  }
+}

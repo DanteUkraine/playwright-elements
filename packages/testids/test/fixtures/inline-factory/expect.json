@@ -1,0 +1,21 @@
+{
+  "title": "an inline factory call in a stamp is the same grammar as a declared one",
+  "status": "fixed",
+  "expect": {
+    "prod": {
+      "build": "ok"
+    },
+    "e2e": {
+      "build": "ok"
+    },
+    "text": {
+      "h1": "Ready"
+    },
+    "attributes": {
+      "h1": "app-retry-w1"
+    },
+    "forbiddenInProd": [
+      "app-retry"
+    ]
+  }
+}
