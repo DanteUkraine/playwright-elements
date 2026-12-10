@@ -42,6 +42,9 @@ import { DEFAULT_TEST_ID_ATTRIBUTE } from './attribute';
 import { quote } from './strippable';
 import type { TestId } from './builder';
 
+/** The branded ID type the codec produces (re-exported: `/stamp` owns the type). */
+export type { TestId } from './builder';
+
 /** The reserved macro name recognized in JSX spread position. */
 export const TEST_ID_MACRO_NAME = 'testIdProps';
 
