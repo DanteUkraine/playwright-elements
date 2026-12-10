@@ -5,7 +5,7 @@
     "": {
       "name": "playwright-elements",
       "dependencies": {
-        "@playwright-elements/testids": "^2.0.0-rc.1",
+        "@playwright-elements/testids": "^2.0.0-rc1",
         "lodash.clonedeep": "^4.5.0",
       },
       "devDependencies": {
@@ -45,7 +45,7 @@
     },
     "packages/testids": {
       "name": "@playwright-elements/testids",
-      "version": "2.0.0-rc.1",
+      "version": "2.0.0-rc1",
       "devDependencies": {
         "@playwright/test": "^1.62.1",
         "@types/node": "^20.11.0",
