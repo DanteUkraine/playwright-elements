@@ -92,7 +92,7 @@ const devModule = async (dir: string): Promise<string> => {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   try {
-    const deadline = Date.now() + 60_000;
+    const deadline = Date.now() + 90_000;
     while (Date.now() < deadline) {
       try {
         const response = await fetch(`http://127.0.0.1:${port}/src/App.tsx`);
@@ -140,6 +140,9 @@ test('PE_TESTIDS=on keeps the values the stamps declare', async () => {
 });
 
 test('vite dev rewrites the stamp to stampProps before the browser sees it', async () => {
+  // The first dev start pre-bundles the package and React; a cold runner needs
+  // more than the 30 s default before the module is served.
+  test.setTimeout(120_000);
   const app = fixture();
   // The inline source map carries the ORIGINAL text (macro included); the
   // contract is about the code the browser executes.
