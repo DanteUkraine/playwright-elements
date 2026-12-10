@@ -29,6 +29,10 @@
       "types": "./lib/stamp.d.ts",
       "default": "./lib/stamp.js"
     },
+    "./macro": {
+      "types": "./lib/macro.d.ts",
+      "default": "./lib/macro.js"
+    },
     "./vite": {
       "types": "./lib/vite/index.d.ts",
       "default": "./lib/vite/index.js"

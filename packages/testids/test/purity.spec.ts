@@ -7,6 +7,7 @@
 
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const pkgRoot = resolve(__dirname, '..');
@@ -66,5 +67,16 @@ test('loading the stamp or the strippable entry pulls two modules and no depende
 test('the manifest has no runtime dependencies and no deleted subpath', () => {
   const manifest = require(resolve(pkgRoot, 'package.json')) as { dependencies?: Record<string, string>; exports: Record<string, unknown> };
   expect(manifest.dependencies ?? {}).toEqual({});
-  expect(Object.keys(manifest.exports).sort()).toEqual(['.', './package.json', './stamp', './strippable', './vite']);
+  expect(Object.keys(manifest.exports).sort()).toEqual(['.', './macro', './package.json', './stamp', './strippable', './vite']);
+});
+
+test('the macro entry declares the ambient stamp and ships nothing else', () => {
+  const declaration = readFileSync(resolve(pkgRoot, 'lib/macro.d.ts'), 'utf8');
+  expect(declaration).toContain('declare global');
+  expect(declaration).toContain('function testIdProps(path: string, key?: string): Record<string, string>;');
+  // Types only: the runtime file must not export a callable that would let a
+  // consumer import the macro and believe the build will rewrite it.
+  const runtime = readFileSync(resolve(pkgRoot, 'lib/macro.js'), 'utf8');
+  expect(runtime).not.toMatch(/function\s+testIdProps/);
+  expect(runtime).not.toMatch(/exports\.\w+ =/);
 });

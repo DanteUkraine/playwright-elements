@@ -46,7 +46,7 @@ for entry in "${ENTRY_POINTS[@]}"; do
 done
 
 # Also test the standalone testids package entry point
-for entry in stamp strippable vite; do
+for entry in stamp strippable vite macro; do
   echo "Testing packages/testids/lib/${entry}.js (standalone package)..."
   if node -e "require('./packages/testids/lib/${entry}')" > /dev/null 2>&1; then
     echo "  ✅ PASS: packages/testids/lib/${entry}.js"
