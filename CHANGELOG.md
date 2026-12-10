@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.0-rc1] - 2026-12-10
+
+### 💥 Breaking changes
+
+`@playwright-elements/testids` 2.0 is the macro lane only. One declaration form, one plugin call,
+one CLI verb pair, and no bundler in the core.
+
+**Deleted, not renamed** — the survivors already cover each one:
+
+| 1.x | 2.0 |
+|---|---|
+| `sid`, `factory`, `bareFactory`, `ns`, `unsafeId`, `defineTestId`, `defineTestIdScope` | `stampId` (code) or `{...testIdProps('p')}` (JSX) |
+| `testIdValue(id)` | `testIds.value(id)` |
+| `createStrippableAttribute`, `createTestIds`, `quote` | `testIds` |
+| `testIdSelector`/`testIdPrefixSelector`/`testIdContainsSelector`/`testIdEndsWithSelector` | `stampSelector`, `stampExactSelector`, `stampFamilySelector` |
+| `testIdsPlugin({ macro: true, strip: 'strict' })` | `testIdsPlugin()` |
+| the `/builder`, `/registry`, `/selectors` subpaths | removed — the generated module imports `/stamp` only |
+| the `migrate` and `discover` CLI verbs, `--macro`, `--no-selectors` | `generate-registry generate` / `check` |
+
+**Kept unchanged:** the `data-testid` attribute, the `pe1.` value format, `PE_TESTIDS`
+precedence, `omitTestIdAttribute(props)`, `stampId`/`stampProps`/`parseStampValue`, the
+diagnostic codes, and every `pe1.` selector helper.
+
+### ✨ Added
+
+- **`/macro`** — the ambient `testIdProps` declaration, so the stamp needs no import:
+  `{ "types": ["@playwright-elements/testids/macro"] }`.
+- **`/esbuild`** — an adapter over the same transform, typed structurally, so esbuild is not a
+  dependency. The Vite adapter and this one share `analyze`/`transform`/`core`; neither pulls a
+  framework module (checked by `check-subpath-purity`).
+- **`RAW_ATTRIBUTE` for hand-written DOM writes** — `setAttribute('data-testid', …)`,
+  `element.dataset.testid = …` and markup strings that spell the attribute now fail the build
+  with `file:line:col`, instead of surviving until the artifact scan.
+
+### 🔧 Changed
+
+- **No `vite` peer dependency.** Vite and esbuild are adapters, not requirements.
+- **The CLI reads two declaration forms**: `{...testIdProps('p')}` in JSX and
+  `stampId('p'[, key])` in code, judged against one project-wide path table.
+- **The generated module's header has one source** (`cli/header.ts`), so the analyzer recognises
+  the file the CLI writes instead of a copy that had drifted.
+
+---
+
 ## [1.20.0] - 2026-11-10
 
 ### 🔧 Tooling & Dependencies
