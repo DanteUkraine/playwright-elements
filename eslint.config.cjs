@@ -28,6 +28,17 @@ module.exports = [
     ],
   },
 
+  // Node scripts (not published): the parity harness runs under Node, so its
+  // globals are Node's. Files under test/ are already ignored above.
+  {
+    files: ['packages/testids/scripts/**/*.mjs'],
+    languageOptions: {
+      globals: {
+        ...globals.node,
+      },
+    },
+  },
+
   // Source files config - strict rules
   {
     files: ['src/**/*.ts'],
