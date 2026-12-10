@@ -1,0 +1,65 @@
+/**
+ * `omitTestIdAttribute` in both lanes.
+ *
+ * The flag is a module constant folded at load time, so the stripping lane is
+ * exercised in a child process with `NODE_ENV=production` — the same way a
+ * bundler folds it.
+ */
+
+import { test, expect } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+import { resolve } from 'node:path';
+import { omitTestIdAttribute, testIds, TEST_IDS_ENABLED } from '../src/strippable';
+
+const child = (env: Record<string, string>, body: string): string =>
+  execFileSync(process.execPath, ['-e', `const m = require(${JSON.stringify(resolve(__dirname, '../lib/strippable.js'))});\n${body}`], {
+    encoding: 'utf8',
+    env: { ...process.env, PE_TESTIDS: '', ...env },
+  });
+
+test('the enabled lane returns the same object', () => {
+  expect(TEST_IDS_ENABLED).toBe(true);
+  const props = { id: 'x', className: 'c' };
+  expect(omitTestIdAttribute(props)).toBe(props);
+});
+
+test('the stripping lane drops the attribute case-insensitively and keeps every other own enumerable key', () => {
+  const output = child({ NODE_ENV: 'production' }, `
+    const sym = Symbol('keep');
+    const props = { id: 1, className: 'c', 'DATA-TESTID': 'gone', 'data-testid': 'gone too', [sym]: 2 };
+    const out = m.omitTestIdAttribute(props);
+    console.log(JSON.stringify({ keys: Object.keys(out), id: out.id, className: out.className, sym: out[sym], same: out === props }));
+  `);
+  expect(JSON.parse(output)).toEqual({ keys: ['id', 'className'], id: 1, className: 'c', sym: 2, same: false });
+});
+
+test('a getter runs once and its value survives the copy', () => {
+  const output = child({ NODE_ENV: 'production' }, `
+    let reads = 0;
+    const props = { get label() { reads += 1; return 'v'; }, 'data-testid': 'x' };
+    const out = m.omitTestIdAttribute(props);
+    console.log(JSON.stringify({ label: out.label, reads }));
+  `);
+  expect(JSON.parse(output)).toEqual({ label: 'v', reads: 1 });
+});
+
+test('an own __proto__ key stays a plain property', () => {
+  const output = child({ NODE_ENV: 'production' }, `
+    const props = Object.fromEntries([['__proto__', { polluted: true }], ['data-testid', 'x']]);
+    const out = m.omitTestIdAttribute(props);
+    console.log(JSON.stringify({ own: Object.hasOwn(out, '__proto__'), proto: Object.getPrototypeOf(out) === Object.prototype }));
+  `);
+  expect(JSON.parse(output)).toEqual({ own: true, proto: true });
+});
+
+test('testIds.value and testIds.props follow the same flag', () => {
+  const enabled = child({}, `
+    const id = m.testIds.value('pe1.board.header');
+    console.log(JSON.stringify({ value: id, props: m.testIds.props('pe1.board.header') }));
+  `);
+  expect(JSON.parse(enabled)).toEqual({ value: 'pe1.board.header', props: { 'data-testid': 'pe1.board.header' } });
+  const stripped = child({ NODE_ENV: 'production' }, `
+    console.log(JSON.stringify({ value: typeof m.testIds.value('pe1.board.header'), props: m.testIds.props('pe1.board.header') }));
+  `);
+  expect(JSON.parse(stripped)).toEqual({ value: 'undefined', props: {} });
+});

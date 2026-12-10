@@ -1,0 +1,197 @@
+/**
+ * The Vite adapter, end to end, on one three-component fixture.
+ *
+ * The fixture is a real React app built by a real `vite build` with the
+ * published plugin, in both lanes; the assertions are about what the DOM and
+ * the emitted chunks contain, not about the transform's intermediate text —
+ * except in dev, where the module the browser receives IS the contract.
+ */
+
+import { test, expect, chromium } from '@playwright/test';
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { testIdsPlugin } from '../src/vite/index';
+import { prepareFixture, prepareToolchain } from './toolchain';
+
+const fixtures: ReturnType<typeof prepareFixture>[] = [];
+
+const fixture = (): ReturnType<typeof prepareFixture> => {
+  const app = prepareFixture('adapter-macro');
+  fixtures.push(app);
+  return app;
+};
+
+test.afterEach(() => {
+  while (fixtures.length) fixtures.pop()!.cleanup();
+});
+
+const viteBin = (): string => join(prepareToolchain(), 'node_modules', 'vite', 'bin', 'vite.js');
+
+const build = (dir: string, env: Record<string, string> = {}) =>
+  spawnSync(process.execPath, [viteBin(), 'build', '--logLevel', 'error'], {
+    cwd: dir,
+    encoding: 'utf8',
+    timeout: 120_000,
+    env: { ...process.env, PE_TESTIDS: '', ...env },
+  });
+
+const chunks = (dir: string): string => {
+  const dist = join(dir, 'dist');
+  const files: string[] = [];
+  const walk = (current: string): void => {
+    for (const name of readdirSync(current)) {
+      const path = join(current, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else files.push(path);
+    }
+  };
+  if (existsSync(dist)) walk(dist);
+  return files.map((file) => readFileSync(file, 'utf8')).join('\n');
+};
+
+const domOf = async (dir: string): Promise<string[]> => {
+  const dist = join(dir, 'dist');
+  const server = createServer((request, response) => {
+    const url = (request.url ?? '/').split('?')[0];
+    const file = join(dist, url === '/' ? 'index.html' : url);
+    if (!existsSync(file) || !statSync(file).isFile()) return response.writeHead(404).end();
+    response.writeHead(200, { 'content-type': file.endsWith('.html') ? 'text/html' : 'text/javascript' });
+    response.end(readFileSync(file));
+  });
+  await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
+  const { port } = server.address() as { port: number };
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.goto(`http://127.0.0.1:${port}/`);
+    return await page.$$eval('[data-testid]', (nodes) =>
+      nodes.map((node) => `${node.tagName.toLowerCase()}|${node.getAttribute('data-testid')}`).sort(),
+    );
+  } finally {
+    await browser.close();
+    await new Promise<void>((done) => server.close(() => done()));
+  }
+};
+
+const freePort = async (): Promise<number> => {
+  const server = createNetServer();
+  await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
+  const { port } = server.address() as { port: number };
+  await new Promise<void>((done) => server.close(() => done()));
+  return port;
+};
+
+const devModule = async (dir: string): Promise<string> => {
+  const port = await freePort();
+  const child = spawn(process.execPath, [viteBin(), '--port', String(port), '--strictPort', '--logLevel', 'error'], {
+    cwd: dir,
+    env: { ...process.env, PE_TESTIDS: '' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/src/App.tsx`);
+        if (response.ok) return await response.text();
+      } catch {
+        // not up yet
+      }
+      await new Promise((wait) => setTimeout(wait, 200));
+    }
+    throw new Error('the dev server did not answer /src/App.tsx');
+  } finally {
+    child.kill();
+  }
+};
+
+test('the plugin takes no options', () => {
+  const plugin = testIdsPlugin();
+  expect(plugin.name).toBe('playwright-elements-testids');
+  expect(plugin.enforce).toBe('pre');
+  // 2.0 has one mode; the 1.x switches are gone from the type as well.
+  const options: Parameters<typeof testIdsPlugin>[0] = { registry: 'src/testIds/registry.generated.ts' };
+  expect(options.registry).toContain('registry.generated.ts');
+});
+
+test('a production build removes the attribute and the codec', async () => {
+  const app = fixture();
+  const result = build(app.dir);
+  expect(result.status, result.stderr).toBe(0);
+  expect(await domOf(app.dir)).toEqual([]);
+  const text = chunks(app.dir);
+  expect(text).not.toContain('data-testid');
+  expect(text).not.toContain('pe1.');
+});
+
+test('PE_TESTIDS=on keeps the values the stamps declare', async () => {
+  const app = fixture();
+  const result = build(app.dir, { PE_TESTIDS: 'on' });
+  expect(result.status, result.stderr).toBe(0);
+  expect(await domOf(app.dir)).toEqual([
+    'header|pe1.board.header',
+    'li|pe1.watchlist.row@4:AAPL',
+    'li|pe1.watchlist.row@4:MSFT',
+    'section|pe1.panel.root',
+  ]);
+});
+
+test('vite dev rewrites the stamp to stampProps before the browser sees it', async () => {
+  const app = fixture();
+  // The inline source map carries the ORIGINAL text (macro included); the
+  // contract is about the code the browser executes.
+  const code = (await devModule(app.dir)).replace(/\/\/# sourceMappingURL=.*$/m, '');
+  // The macro is gone from the module the browser receives: the spread is a
+  // call to the runtime the plugin injected, and the path is its argument (the
+  // value itself is assembled by the codec at run time).
+  // Vite pre-bundles the CJS package, so the import is an optimizer id, not
+  // the source specifier; what matters is that the module calls the runtime.
+  expect(code).toContain('stampProps');
+  expect(code).toMatch(/['"]board\.header['"]/);
+  expect(code).not.toMatch(/\btestIdProps\(/);
+});
+
+test('a raw data-testid attribute fails the build with coordinates', () => {
+  const app = fixture();
+  const file = join(app.dir, 'src', 'App.tsx');
+  const source = readFileSync(file, 'utf8').replace(
+    "<header {...testIdProps('board.header')}>Board</header>",
+    '<header data-testid="board.header">Board</header>',
+  );
+  writeFileSync(file, source);
+  const result = build(app.dir);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toContain('RAW_ATTRIBUTE');
+  expect(result.stderr).toMatch(/App\.tsx:\d+:\d+/);
+});
+
+test('a stamp that is not the last spread is refused', () => {
+  const app = fixture();
+  const file = join(app.dir, 'src', 'App.tsx');
+  const source = readFileSync(file, 'utf8').replace(
+    '<header {...testIdProps(\'board.header\')}>Board</header>',
+    '<header {...testIdProps(\'board.header\')} {...{ title: \'x\' }}>Board</header>',
+  );
+  writeFileSync(file, source);
+  const result = build(app.dir);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toContain('MACRO_NOT_LAST');
+});
+
+test('an unwrapped opaque spread is refused; the helper makes it build', () => {
+  const app = fixture();
+  const file = join(app.dir, 'src', 'App.tsx');
+  const original = readFileSync(file, 'utf8');
+  writeFileSync(
+    file,
+    original.replace('<section {...omitTestIdAttribute(rest)} {...testIdProps(\'panel.root\')}>', '<section {...rest} {...testIdProps(\'panel.root\')}>'),
+  );
+  const refused = build(app.dir);
+  expect(refused.status).not.toBe(0);
+  expect(refused.stderr).toContain('UNSAFE_SPREAD');
+  writeFileSync(file, original);
+  expect(build(app.dir).status).toBe(0);
+});

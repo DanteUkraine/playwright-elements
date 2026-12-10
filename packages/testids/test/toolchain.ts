@@ -1,0 +1,213 @@
+/**
+ * Shared toolchain for the strict-build fixtures.
+ *
+ * A strict-build fixture needs Vite, React and TypeScript. Installing them per
+ * test put the npm registry on the hot path of the narrowest and most important
+ * suite, and a registry outage degraded into `test.skip` — a green run with no
+ * coverage of the adapter at all. The toolchain is installed once per
+ * (spec, Node major, platform), reused by every fixture, and a preparation
+ * failure is a hard error.
+ *
+ * `PE_TESTIDS_TOOLCHAIN=/path/to/toolchain` (a directory whose root holds
+ * `node_modules`) skips installation entirely — use it for offline runs.
+ */
+
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+
+const PKG_ROOT = resolve(__dirname, '..');
+const CACHE_ROOT = resolve(__dirname, '../../../node_modules/.cache/pe-testids-toolchain');
+const FIXTURES = join(__dirname, 'fixtures');
+
+/**
+ * Exact specs the fixtures build against; changing them invalidates the cache.
+ *
+ * Pinned, not floating: a release candidate has to be validated against one set
+ * of versions, and `latest`/`^` silently changed the toolchain between runs. The
+ * peer ranges stay open (`vite >=5`, `typescript >=5`) - pinning here is about
+ * reproducibility, not about narrowing what consumers may install.
+ */
+export const TOOLCHAIN_SPEC = [
+  'vite@8.4.1',
+  '@vitejs/plugin-react@6.3.1',
+  'react@19.3.1',
+  'react-dom@19.3.1',
+  'typescript@6.0.3',
+  '@types/react@19.3.3',
+  '@types/react-dom@19.3.0',
+];
+
+const cacheKey = (): string =>
+  createHash('sha256')
+    .update(
+      JSON.stringify({
+        spec: TOOLCHAIN_SPEC,
+        node: process.versions.node.split('.')[0],
+        platform: process.platform,
+      }),
+    )
+    .digest('hex')
+    .slice(0, 12);
+
+let toolchain: string | undefined;
+
+const hasVite = (modules: string): boolean => existsSync(join(modules, 'vite/package.json'));
+
+/**
+ * Returns the shared toolchain directory: one `node_modules` with Vite, React,
+ * TypeScript and this package linked in. Installs on first use, then reuses.
+ */
+export function prepareToolchain(): string {
+  if (toolchain) return toolchain;
+
+  const override = process.env.PE_TESTIDS_TOOLCHAIN;
+  const dir = override ? resolve(override) : join(CACHE_ROOT, cacheKey());
+  const modules = join(dir, 'node_modules');
+
+  if (!hasVite(modules)) {
+    if (override) {
+      throw new Error(
+        `[testids] PE_TESTIDS_TOOLCHAIN=${dir} is not a prepared toolchain (no node_modules/vite). ` +
+          `Point it at a directory built from: npm install ${TOOLCHAIN_SPEC.join(' ')}`,
+      );
+    }
+    // Install into a private staging directory and publish it with a rename:
+    // parallel workers may race here, and a half-written toolchain must never
+    // be visible under the cache key.
+    mkdirSync(CACHE_ROOT, { recursive: true });
+    const staging = `${dir}.staging-${process.pid}`;
+    rmSync(staging, { recursive: true, force: true });
+    mkdirSync(staging, { recursive: true });
+    // npm resolves the nearest package.json: without this, the repo root is
+    // treated as the parent project and the install walks the whole workspace.
+    writeFileSync(join(staging, 'package.json'), JSON.stringify({ name: 'pe-testids-toolchain', private: true }));
+    // No `--prefix`: `cwd` already points npm at the staging manifest, and
+    // keeping the arguments free of paths means the shell branch below cannot
+    // mangle a temp directory whose name contains a space.
+    const install = spawnSync('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error', ...TOOLCHAIN_SPEC], {
+      cwd: staging,
+      encoding: 'utf8',
+      timeout: 300_000,
+      // Windows ships `npm` as `npm.cmd`, and a spawn without a shell goes
+      // straight to CreateProcess, which resolves no PATHEXT: the install died
+      // with ENOENT and empty output in every worker.
+      shell: process.platform === 'win32',
+      windowsHide: true,
+    });
+    if (install.status !== 0) {
+      rmSync(staging, { recursive: true, force: true });
+      const spawnError = install.error ? `\n  spawn error: ${install.error.message}` : '';
+      throw new Error(
+        `[testids] fixture toolchain install failed (exit ${install.status ?? 'null'}` +
+          `${install.signal ? `, signal ${install.signal}` : ''}):\n` +
+          `  npm install ${TOOLCHAIN_SPEC.join(' ')}\n` +
+          `  cwd: ${staging}\n` +
+          `${(install.stderr ?? '') + (install.stdout ?? '')}${spawnError}`,
+      );
+    }
+    try {
+      renameSync(staging, dir);
+    } catch {
+      // Another worker published first; keep theirs.
+      rmSync(staging, { recursive: true, force: true });
+    }
+    if (!hasVite(modules)) {
+      throw new Error(`[testids] fixture toolchain at ${dir} is incomplete after install (no node_modules/vite)`);
+    }
+  }
+
+  // The package under test is linked once into the shared tree, so every
+  // fixture resolves it exactly as a consumer would.
+  const link = join(modules, '@playwright-elements/testids');
+  if (!existsSync(link)) {
+    mkdirSync(dirname(link), { recursive: true });
+    symlinkSync(PKG_ROOT, link, 'dir');
+  }
+
+  toolchain = dir;
+  return dir;
+}
+
+export interface FixtureApp {
+  /** Absolute path of the fixture copy. */
+  readonly dir: string;
+  /** Removes the fixture copy. Safe to call twice. */
+  cleanup(): void;
+}
+
+/**
+ * Canonical spelling of a freshly made temp directory. On a Windows runner
+ * `tmpdir()` is the 8.3 short form (`C:\Users\RUNNER~1\...`) while Vite's
+ * resolver realpaths module ids to the long form (`C:\Users\runneradmin\...`):
+ * with both spellings in one build, Vite 5's html pipeline keys its inline
+ * proxy map and its emitted asset name off different strings (`No matching
+ * HTML proxy module found`, or an emitted fileName of
+ * `../../../../../runneradmin/.../index.html`). Spawning the build from the
+ * realpathed directory makes root and ids share one spelling on every OS.
+ */
+export const realDir = (dir: string): string => {
+  try {
+    return (realpathSync.native ?? realpathSync)(dir);
+  } catch {
+    return dir;
+  }
+};
+
+/**
+ * Replaces the toolchain's live symlink to this package with a real copy inside
+ * a fixture's `node_modules`. Vite resolves the link to its real path, and when
+ * that path has no `node_modules` segment (a Windows runner checks the repo out
+ * on `D:` while the fixture temp dir lives on `C:`) Vite 5's CommonJS plugin -
+ * `include: [/node_modules/]` - never transforms the CJS entry, so rollup fails
+ * with `"defineTestId" is not exported by .../lib/index.js`. A real copy keeps
+ * the resolved module id under `node_modules` on every OS. The toolchain cache
+ * keeps the symlink so fixtures always test the current build; only the
+ * per-fixture copy is materialized.
+ */
+export const materializePackageLink = (dir: string): void => {
+  const link = join(dir, 'node_modules/@playwright-elements/testids');
+  let target: string;
+  try {
+    // readlink also answers for a Windows junction, which lstat may not report
+    // as a symbolic link; either way the fixture must own a real copy.
+    target = readlinkSync(link);
+  } catch {
+    return; // not a link: nothing to materialize
+  }
+  const pkg = resolve(dirname(link), target);
+  rmSync(link, { force: true });
+  // Only what the published package ships: the manifest and the built lib.
+  // The repo-only trees (src/, test/) are megabytes per fixture, nothing in a
+  // fixture resolves them, and copying them is what pushed the slow runners
+  // over the step timeout.
+  mkdirSync(link, { recursive: true });
+  cpSync(join(pkg, 'package.json'), join(link, 'package.json'));
+  cpSync(join(pkg, 'lib'), join(link, 'lib'), { recursive: true, dereference: true });
+  // The ambient macro types ship at the package root (types-only export).
+  if (existsSync(join(pkg, 'macro.d.ts'))) cpSync(join(pkg, 'macro.d.ts'), join(link, 'macro.d.ts'));
+};
+
+/**
+ * Copies a fixture from `test/fixtures` into a temp directory and gives it the
+ * shared `node_modules`. Each fixture gets its own copy so Vite's optimizer
+ * cache and build output never cross between tests or workers.
+ */
+export function prepareFixture(name: string): FixtureApp {
+  const source = join(FIXTURES, name);
+  if (!existsSync(source)) {
+    throw new Error(`[testids] unknown fixture "${name}" (expected ${source})`);
+  }
+  const shared = join(prepareToolchain(), 'node_modules');
+  const dir = realDir(mkdtempSync(join(tmpdir(), `pe-${basename(name)}-`)));
+  cpSync(source, dir, { recursive: true });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: `pe-${name}`, private: true, type: 'module' }));
+  cpSync(shared, join(dir, 'node_modules'), { recursive: true, dereference: false });
+  materializePackageLink(dir);
+  return {
+    dir,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}

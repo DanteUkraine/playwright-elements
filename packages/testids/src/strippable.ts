@@ -19,6 +19,8 @@
  * @packageDocumentation
  */
 
+import { DEFAULT_TEST_ID_ATTRIBUTE } from './attribute';
+
 import type { TestId, IdFactory } from './builder';
 
 /**
@@ -168,7 +170,32 @@ export const createStrippableAttribute = <Name extends string = string>(
 // ---------------------------------------------------------------------------
 
 /** Canonical strippable attribute for `data-testid`. */
-export const testIds = createStrippableAttribute('data-testid');
+export const testIds = createStrippableAttribute(DEFAULT_TEST_ID_ATTRIBUTE);
+
+/**
+ * Returns the props unchanged while test IDs are on, and a copy without the
+ * test-ID attribute when they are off.
+ *
+ * The comparison is case-insensitive (`DATA-TESTID` is the same attribute to
+ * the HTML parser), every other own enumerable property survives — symbol keys
+ * included — and the copy is built with `Object.defineProperty`, so an own
+ * `__proto__` key stays a plain property instead of re-pointing the copy's
+ * prototype. Values are read exactly once: the enabled lane hands the object
+ * to the host, which reads every prop, so a getter runs there too.
+ */
+export const omitTestIdAttribute = <P extends object>(props: P, attribute: string = DEFAULT_TEST_ID_ATTRIBUTE): P => {
+  if (TEST_IDS_ENABLED) return props;
+  const reserved = attribute.toLowerCase();
+  const out: Record<string, unknown> = {};
+  for (const key of Reflect.ownKeys(props)) {
+    const descriptor = Object.getOwnPropertyDescriptor(props, key);
+    if (!descriptor || !descriptor.enumerable) continue;
+    const value = (props as Record<PropertyKey, unknown>)[key];
+    if (typeof key === 'string' && key.toLowerCase() === reserved) continue;
+    Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
+  }
+  return out as P;
+};
 
 /**
  * A5 — factory for a configurable attribute name. Returns the bound helpers
