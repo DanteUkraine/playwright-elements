@@ -1,19 +1,13 @@
 /**
- * Test IDs Module
- * 
- * This module provides a type-safe test ID generation system for use with
- * playwright-elements. It enables:
- * 
- * - Branded types for test IDs to prevent misuse
- * - Factory functions for generating IDs with consistent prefixes
- * - Static ID generation for simple cases
- * - React integration via testIdProps helper
- * - Playwright selectors that work seamlessly with the generated IDs
- * 
+ * Test IDs, re-exported from `@playwright-elements/testids`.
+ *
+ * 2.0 has one source of IDs — the stamp — and three runtime exports. The
+ * factory/declaration API of 1.x is gone; this barrel keeps the Playwright
+ * helpers (`$byTestId`, the attribute bridge) beside the package's survivors.
+ *
  * @packageDocumentation
  */
 
-export * from './builder';
 export * from './selectors';
-// Re-export for convenience (these are already exported via * but being explicit)
-export { unsafeId, ns, assertNoPrefixCollisions } from './builder';
+export * from '@playwright-elements/testids/stamp';
+export * from '@playwright-elements/testids/strippable';

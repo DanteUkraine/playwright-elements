@@ -20,14 +20,6 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
-    "./builder": {
-      "types": "./lib/builder.d.ts",
-      "default": "./lib/builder.js"
-    },
-    "./selectors": {
-      "types": "./lib/selectors.d.ts",
-      "default": "./lib/selectors.js"
-    },
     "./strippable": {
       "types": "./lib/strippable.d.ts",
       "default": "./lib/strippable.js"

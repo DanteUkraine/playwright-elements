@@ -3,8 +3,8 @@
 # 
 # This script checks that:
 # 1. The standalone @playwright-elements/testids package is truly dependency-free
-#    (loads exactly 3 modules — builder + strippable + the attribute constant, all zero-dep).
-# 2. The framework's testIds/builder subpath (a re-export) loads no Playwright
+#    (loads exactly 2 modules — stamp + the internal attribute constant, both zero-dep).
+# 2. The framework's testIds/stamp subpath (a re-export) loads no Playwright
 #    or lodash modules — only the re-export shim and the standalone package.
 
 set -e
@@ -18,32 +18,32 @@ echo "=========================================="
 echo ""
 
 # Build the standalone testids package if not already built
-if [ ! -f packages/testids/lib/builder.js ]; then
+if [ ! -f packages/testids/lib/stamp.js ]; then
   echo "Building @playwright-elements/testids..."
   npm run build --workspace @playwright-elements/testids > /dev/null 2>&1
 fi
 
-echo "1. Testing packages/testids/lib/builder.js (standalone package)..."
+echo "1. Testing packages/testids/lib/stamp.js (standalone package)..."
 
 MODULES_LOADED=$(node -e "
   const before = Object.keys(require.cache).length;
-  require('./packages/testids/lib/builder');
+  require('./packages/testids/lib/stamp');
   const after = Object.keys(require.cache).length;
   console.log(after - before);
 ")
 
 echo "  Modules loaded: ${MODULES_LOADED}"
 
-if [ "$MODULES_LOADED" -ne 3 ]; then
+if [ "$MODULES_LOADED" -ne 2 ]; then
   echo ""
-  echo "FAIL: testids standalone package loaded ${MODULES_LOADED} modules (expected 3)"
+  echo "FAIL: testids standalone package loaded ${MODULES_LOADED} modules (expected 2)"
   echo "This indicates the package has dependencies"
   
   echo ""
   echo "Modules in require.cache:"
   node -e "
     const before = new Set(require.cache);
-    require('./packages/testids/lib/builder');
+    require('./packages/testids/lib/stamp');
     const after = new Set(require.cache);
     const diff = [...after].filter(m => !before.has(m));
     diff.forEach(m => console.log('  -', m));
@@ -53,7 +53,7 @@ if [ "$MODULES_LOADED" -ne 3 ]; then
 fi
 
 echo ""
-echo "  PASS: standalone package is pure (3 modules: builder + strippable + attribute)"
+echo "  PASS: standalone package is pure (2 modules: stamp + the internal attribute constant)"
 echo ""
 
 # Verify the standalone package doesn't load playwright or lodash
@@ -61,7 +61,7 @@ echo "2. Checking standalone package for playwright/lodash dependencies..."
 
 node -e "
   const before = new Set(Object.keys(require.cache));
-  require('./packages/testids/lib/builder');
+  require('./packages/testids/lib/stamp');
   const after = new Set(Object.keys(require.cache));
   const loaded = [...after].filter(m => !before.has(m));
   const bad = loaded.filter(m => {
@@ -82,13 +82,13 @@ node -e "
 }
 
 echo ""
-echo "3. Testing lib/testIds/builder.js (framework re-export subpath)..."
+echo "3. Testing lib/testIds/stamp.js (framework re-export subpath)..."
 
 # The re-export loads: itself + the standalone package = 2 modules
 # None of them should be Playwright or lodash
 node -e "
   const before = new Set(Object.keys(require.cache));
-  require('./lib/testIds/builder');
+  require('./lib/testIds/stamp');
   const after = new Set(Object.keys(require.cache));
   const loaded = [...after].filter(m => !before.has(m));
   

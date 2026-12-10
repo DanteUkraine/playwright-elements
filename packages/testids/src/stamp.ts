@@ -39,8 +39,10 @@
  */
 
 import { DEFAULT_TEST_ID_ATTRIBUTE } from './attribute';
-import { quote } from './strippable';
 import type { TestId } from './builder';
+
+/** A CSS attribute value in double quotes (the only place this module needs it). */
+const cssQuote = (value: string): string => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 
 /** The branded ID type the codec produces (re-exported: `/stamp` owns the type). */
 export type { TestId } from './builder';
@@ -206,7 +208,7 @@ export function stampProps(path: string, ...keyArgument: StampKeyArgument): Reco
 
 /** CSS selector matching exactly the static stamp of `path` (one precise ID). */
 export function stampSelector(path: string): string {
-  return `[${DEFAULT_TEST_ID_ATTRIBUTE}=${quote(encodeStampValue(path))}]`;
+  return `[${DEFAULT_TEST_ID_ATTRIBUTE}=${cssQuote(encodeStampValue(path))}]`;
 }
 
 /**
@@ -214,7 +216,7 @@ export function stampSelector(path: string): string {
  * value the JSX stamp set in the DOM.
  */
 export function stampExactSelector(path: string, key: string): string {
-  return `[${DEFAULT_TEST_ID_ATTRIBUTE}=${quote(encodeStampValue(path, key))}]`;
+  return `[${DEFAULT_TEST_ID_ATTRIBUTE}=${cssQuote(encodeStampValue(path, key))}]`;
 }
 
 /**
@@ -227,7 +229,7 @@ export function stampExactSelector(path: string, key: string): string {
 export function stampFamilySelector(path: string): string {
   const value = encodeStampValue(path);
   const attr = DEFAULT_TEST_ID_ATTRIBUTE;
-  return `[${attr}=${quote(value)}], [${attr}^=${quote(`${value}${STAMP_KEY_SEPARATOR}`)}]`;
+  return `[${attr}=${cssQuote(value)}], [${attr}^=${cssQuote(`${value}${STAMP_KEY_SEPARATOR}`)}]`;
 }
 
 /** One duplicated stamp found in a rendered DOM tree. */

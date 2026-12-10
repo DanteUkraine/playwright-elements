@@ -24,19 +24,15 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
-    "./testIds/builder": {
-      "types": "./lib/testIds/builder.d.ts",
-      "default": "./lib/testIds/builder.js"
-    },
-    "./testIds/selectors": {
-      "types": "./lib/testIds/selectors.d.ts",
-      "default": "./lib/testIds/selectors.js"
-    },
     "./testids": {
       "types": "./lib/testids.d.ts",
       "default": "./lib/testids.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./testIds/stamp": {
+      "types": "./lib/testIds/stamp.d.ts",
+      "default": "./lib/testIds/stamp.js"
+    }
   },
   "bin": {
     "generate-index": "./lib/index.generator.cli.js"
@@ -119,7 +115,11 @@
     "playwright-core": ">= 1.65.x"
   },
   "peerDependenciesMeta": {
-    "@playwright/test": { "optional": true },
-    "playwright-core": { "optional": true }
+    "@playwright/test": {
+      "optional": true
+    },
+    "playwright-core": {
+      "optional": true
+    }
   }
 }
