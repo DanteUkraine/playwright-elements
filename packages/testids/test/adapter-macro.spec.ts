@@ -86,10 +86,16 @@ const freePort = async (): Promise<number> => {
 
 const devModule = async (dir: string): Promise<string> => {
   const port = await freePort();
-  const child = spawn(process.execPath, [viteBin(), '--port', String(port), '--strictPort', '--logLevel', 'error'], {
+  // Pin IPv4: a runner that resolves `localhost` to ::1 first came up there
+  // while the poll dialled 127.0.0.1, and the server looked dead.
+  const child = spawn(process.execPath, [viteBin(), '--host', '127.0.0.1', '--port', String(port), '--strictPort', '--logLevel', 'error'], {
     cwd: dir,
     env: { ...process.env, PE_TESTIDS: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let log = '';
+  child.stderr?.on('data', (chunk: Buffer) => {
+    log += chunk.toString();
   });
   try {
     const deadline = Date.now() + 90_000;
@@ -102,7 +108,7 @@ const devModule = async (dir: string): Promise<string> => {
       }
       await new Promise((wait) => setTimeout(wait, 200));
     }
-    throw new Error('the dev server did not answer /src/App.tsx');
+    throw new Error(`the dev server did not answer /src/App.tsx: ${log}`);
   } finally {
     child.kill();
   }
