@@ -32,7 +32,11 @@
       "types": "./lib/strippable.d.ts",
       "default": "./lib/strippable.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./stamp": {
+      "types": "./lib/stamp.d.ts",
+      "default": "./lib/stamp.js"
+    }
   },
   "publishConfig": {
     "access": "public"
