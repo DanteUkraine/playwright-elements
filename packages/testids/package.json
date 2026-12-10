@@ -36,6 +36,10 @@
     "./vite": {
       "types": "./lib/vite/index.d.ts",
       "default": "./lib/vite/index.js"
+    },
+    "./esbuild": {
+      "types": "./lib/esbuild/index.d.ts",
+      "default": "./lib/esbuild/index.js"
     }
   },
   "publishConfig": {

@@ -110,6 +110,30 @@ node -e "
 "
 
 echo ""
+echo "4. Testing the adapters load without their bundler or a framework..."
+
+for entry in packages/testids/lib/vite/index.js packages/testids/lib/esbuild/index.js packages/testids/lib/vite/macro.js; do
+  echo "  Testing ${entry}..."
+  node -e "
+    const before = new Set(Object.keys(require.cache));
+    require('./${entry}');
+    const added = Object.keys(require.cache).filter((m) => !before.has(m)).map((m) => m.replace(/\\\\/g, '/'));
+    const bad = added.filter((m) =>
+      m.includes('node_modules/vite/') ||
+      m.includes('node_modules/esbuild/') ||
+      m.includes('node_modules/react/') ||
+      m.includes('node_modules/@vitejs')
+    );
+    if (bad.length > 0) {
+      console.error('FAIL: ${entry} pulled a bundler or framework module:');
+      bad.forEach((m) => console.error('  - ' + m));
+      process.exit(1);
+    }
+    console.log('  PASS: ${entry} loads ' + added.length + ' module(s), none of them a bundler or a framework');
+  "
+done
+
+echo ""
 echo "=========================================="
 echo "SUCCESS: all purity checks passed"
 echo "=========================================="
