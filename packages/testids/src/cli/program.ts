@@ -14,6 +14,7 @@ import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import process from 'node:process';
 import { Failure, printDiagnostics, type Diagnostic } from './diagnostics';
+import { analyzeDomWrites } from './dom-writes';
 import { emit } from './emit';
 import { renderStamps } from './render-stamps';
 import { resolveProject } from './scan';
@@ -85,6 +86,9 @@ export async function run(options: RunOptions): Promise<void> {
         const calls = analyzeStampCalls(ts, sourceFile, checker, file);
         stamps.push(...calls.stamps);
         stampDiagnostics.push(...calls.diagnostics);
+        // A hand-written attribute is refused wherever it appears: in a JSX
+        // module the stamp analysis already covers it, and this covers the rest.
+        stampDiagnostics.push(...analyzeDomWrites(ts, sourceFile, file, attribute));
       }
     }
     if (syntaxDiagnostics.length) throw new Failure(syntaxDiagnostics, 2);

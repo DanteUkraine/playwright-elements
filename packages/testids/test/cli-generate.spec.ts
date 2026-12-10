@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { GENERATOR_HEADER as modelHeader } from '../lib/cli/model';
 
 const BIN = resolve(__dirname, '../lib/cli/generate-registry.js');
 
@@ -246,4 +247,42 @@ test('a local stampId from another module is not a declaration', () => {
   const text = readFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts'), 'utf8');
   expect(text).toContain('header: stampId("board.header"),');
   expect(text).not.toContain('local.thing');
+});
+
+test('a hand-written setAttribute, dataset write or markup string is RAW_ATTRIBUTE', () => {
+  const writes: Array<[string, string]> = [
+    ['set.ts', "document.body.setAttribute('data-testid', 'board.header');\n"],
+    ['dataset.ts', "document.body.dataset.testid = 'board.header';\n"],
+    ['markup.ts', "document.body.innerHTML = '<li data-testid=\"board.header\">x</li>';\n"],
+  ];
+  for (const [name, code] of writes) {
+    const dir = project({ 'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`), [name]: code });
+    const result = run(dir, ['generate']);
+    expect(result.status, name).toBe(2);
+    expect(result.stderr, name).toContain('[RAW_ATTRIBUTE]');
+    expect(result.stderr, name).toContain(`${name}:1:`);
+    expect(result.stderr, name).toContain('testIds.props(stampId');
+  }
+});
+
+test('a name passed at run time is left to the artifact scan, not guessed', () => {
+  // Lane C spreads the stamp object, so its attribute NAME is a loop variable.
+  // Static analysis cannot prove that flow, and guessing would refuse the one
+  // spelling the README recommends; the chunk scan is the backstop.
+  const dir = project({
+    'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`),
+    'lane-c.ts': `const attribute = 'data-testid';\ndocument.body.setAttribute(attribute, 'board.header');\nfor (const [name, value] of Object.entries({})) {\n  document.body.setAttribute(name, value);\n}\n`,
+  });
+  const result = run(dir, ['generate']);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stderr).toBe('');
+});
+
+test('the generated module starts with the header the analyzer recognizes', () => {
+  const dir = project({ 'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`) });
+  expect(run(dir, ['generate']).status).toBe(0);
+  const text = readFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts'), 'utf8');
+  // The prover recognises a generated module by this exact prefix; a second copy
+  // of the string in the analyzer drifted once and silently stopped matching.
+  expect(text.startsWith(modelHeader)).toBe(true);
 });

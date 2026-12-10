@@ -238,7 +238,7 @@ export function isProjectFile(project: ProjectSpec, file: string): boolean {
 }
 
 /**
- * Project root without parsing the project file: `migrate` reads exactly one
+ * Project root without parsing the project file: the generator reads exactly one
  * `--from` file, so a root tsconfig whose `include` matches nothing (or whose
  * parse would error) must not block it - only the root directory matters.
  */

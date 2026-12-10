@@ -223,3 +223,16 @@ test('an unwrapped opaque spread is refused; the helper makes it build', () => {
   writeFileSync(file, original);
   expect(build(app.dir).status).toBe(0);
 });
+
+test('a hand-written DOM write fails the build with coordinates', () => {
+  const app = fixture();
+  const file = join(app.dir, 'src', 'main.tsx');
+  writeFileSync(
+    file,
+    readFileSync(file, 'utf8').trimEnd() + "\ndocument.body.setAttribute('data-testid', 'board.header');\n",
+  );
+  const result = build(app.dir);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toContain('RAW_ATTRIBUTE');
+  expect(result.stderr).toMatch(/main\.tsx:5:28/);
+});

@@ -1,8 +1,8 @@
 /**
  * Shared static analysis of the reserved `testIdProps` JSX macro (node-only).
  *
- * ONE implementation is used by the `generate-registry` CLI (`--macro`) and by
- * the Vite adapter (`testIdsPlugin({ macro: true })`), so the generator and the
+ * ONE implementation is used by the `generate-registry` CLI and by the Vite
+ * adapter (`testIdsPlugin()`), so the generator and the
  * transformer agree on which symbol and which form is a valid stamp:
  *
  *   <dom-element {...testIdProps("watchlist.root")} />

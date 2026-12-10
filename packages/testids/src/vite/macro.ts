@@ -1,7 +1,7 @@
 /**
  * Macro-mode transform for the Vite adapter (node-only).
  *
- * In macro mode (`testIdsPlugin({ macro: true })`) the reserved `testIdProps`
+ * In macro mode (`testIdsPlugin()`) the reserved `testIdProps`
  * JSX stamp is the single source of test ID declaration. This module rewrites
  * each TSX module BEFORE JSX lowering (`enforce: 'pre'`):
  *
@@ -145,7 +145,7 @@ export const applyEdits = (code: string, edits: readonly MacroEdit[]): string =>
  * @param checker type checker for the analyzed source file, when the file belongs to the project program
  * @param sourceFile the parsed module (must correspond to `code`)
  * @param inProject false when no tsconfig of the project includes the file. A
- *   stamp there could not reach the typed registry (`generate-registry --macro`
+ *   stamp there could not reach the typed registry (`generate-registry generate`
  *   scans the program's files), so it is refused with the coordinates and the
  *   way to include the file — the build never invents an ID the registry lacks.
  */
@@ -167,7 +167,7 @@ export function transformMacroModule(
       errors.push({
         code: 'MACRO_OUT_OF_PROJECT',
         location: stamp.location,
-        message: `the stamp ${JSON.stringify(stamp.path)} is declared in a file that no tsconfig of this project includes, so the typed registry cannot contain it (generate-registry --macro scans the project's files); add ${JSON.stringify(file.split(/[\\/]/).pop() ?? 'this file')} to the "include" of a tsconfig in the project, or move the stamp into a file the project already includes`,
+        message: `the stamp ${JSON.stringify(stamp.path)} is declared in a file that no tsconfig of this project includes, so the typed registry cannot contain it (generate-registry generate scans the project's files); add ${JSON.stringify(file.split(/[\\/]/).pop() ?? 'this file')} to the "include" of a tsconfig in the project, or move the stamp into a file the project already includes`,
       });
     }
   }

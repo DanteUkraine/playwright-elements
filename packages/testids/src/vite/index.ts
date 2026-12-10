@@ -59,6 +59,7 @@ import { resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { encodeStampValue, STAMP_VALUE_PREFIX, TEST_ID_MACRO_NAME } from '../stamp';
 import { analyzeProject } from '../cli/analyze';
+import { analyzeDomWrites } from '../cli/dom-writes';
 import { analyzeStamps, dedupeStamps, findSpreadMutation, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
 import type { Diagnostic } from '../cli/diagnostics';
 import { forceHelperModule, isMacroModuleId, isMacroScriptId, parseJsxModule, parseModule, transformMacroModule } from './macro';
@@ -231,7 +232,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   };
 
   let root = process.cwd();
-  /** Absolute path of the registry `generate-registry --macro` writes. */
+  /** Absolute path of the module `generate-registry generate` writes. */
   const registryFile = (): string => pathKey(resolve(root, options.registry ?? 'src/testIds/registry.generated.ts'));
   /** The TS module cached by the last analysis; `buildEnd` reuses it for the structural marker scan. */
   let tsModule: Ts | undefined;
@@ -2505,6 +2506,10 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         // by SYMBOL, exactly like in TSX, so a local parameter that spells an
         // import alias is never rewritten.
         if (!macroFiles.has(key)) macroFiles.set(key, { program, checker, sourceFile });
+        // A hand-written attribute is refused in every module, JSX or not:
+        // setAttribute, dataset.testid and a markup string all write the name
+        // the artifact scan must not find.
+        diagnostics.push(...analyzeDomWrites(tsModule, sourceFile, file, attribute));
         if (!/\.[jt]sx$/.test(file)) continue;
         const result = analyzeStamps(tsModule, sourceFile, checker, file, attribute);
         diagnostics.push(...result.diagnostics);
@@ -2517,7 +2522,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         code: 'LEGACY_DECLARATION',
         location: legacy[0],
         message:
-          'macro mode treats the testIdProps JSX stamp as the single source of test ID declaration, but defineTestId/defineTestIdScope declarations were also found in the scanned sources; migrate them to JSX stamps first (generate-registry migrate converts a legacy handwritten registry)',
+          'the testIdProps JSX stamp (or stampId) is the single source of test ID declaration in 2.0, but defineTestId/defineTestIdScope calls were also found in the scanned sources; replace each one with a stamp - {...testIdProps("<path>")} on a DOM element, or stampId("<path>") where you build the value yourself',
       });
     }
     return diagnostics;
@@ -3180,7 +3185,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           this.error(
             '[playwright-elements/testids] macro build failed:\n' +
               formatMacroDiagnostics(projectErrors) +
-              '\n  The macro analyzer judges the whole project (every referenced tsconfig), exactly like `generate-registry --macro`.',
+              '\n  The macro analyzer judges the whole project (every referenced tsconfig), exactly like `generate-registry generate`.',
           );
         }
         if (macroStrip() && verifyArtifacts) scanPublicDir('macro');
