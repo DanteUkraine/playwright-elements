@@ -11,7 +11,7 @@ import { test, expect, chromium } from '@playwright/test';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { testIdsPlugin } from '../src/vite/index';
 import { prepareFixture, prepareToolchain } from './toolchain';
@@ -24,8 +24,21 @@ const fixture = (): ReturnType<typeof prepareFixture> => {
   return app;
 };
 
-test.afterEach(() => {
-  while (fixtures.length) fixtures.pop()!.cleanup();
+test.afterEach(async () => {
+  // Windows keeps a handle on the fixture (the dev server's child, the browser
+  // cache) for a moment after the process is killed: retry instead of failing
+  // the run on cleanup.
+  while (fixtures.length) {
+    const app = fixtures.pop()!;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        rmSync(app.dir, { recursive: true, force: true });
+        break;
+      } catch {
+        await new Promise((wait) => setTimeout(wait, 300));
+      }
+    }
+  }
 });
 
 const viteBin = (): string => join(prepareToolchain(), 'node_modules', 'vite', 'bin', 'vite.js');
@@ -111,6 +124,12 @@ const devModule = async (dir: string): Promise<string> => {
     throw new Error(`the dev server did not answer /src/App.tsx: ${log}`);
   } finally {
     child.kill();
+    // Wait for the child to release the fixture before the test cleans up.
+    await new Promise<void>((done) => {
+      if (child.exitCode !== null) return done();
+      child.once('exit', () => done());
+      setTimeout(done, 5000);
+    });
   }
 };
 
