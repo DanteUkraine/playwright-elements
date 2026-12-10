@@ -136,9 +136,13 @@ test.describe('typed factory and props', () => {
     const typed: TestId<'watchlist.row'> = id;
     const asString: string = typed;
     expect(asString).toBe('pe1.watchlist.row@4:AAPL');
-    // @ts-expect-error a plain string is not a TestId<'watchlist.row'>
-    const bad: TestId<'watchlist.row'> = 'pe1.watchlist.row@4:AAPL';
-    expect(bad).toBeDefined();
+    // A plain string is not a TestId: the brand is a property of the type, so
+    // `string extends TestId` must be false. Written as a type equality instead
+    // of a suppressed assignment, because a suppression hides the day it stops
+    // being true.
+    type PlainStringIsNotATestId = string extends TestId<'watchlist.row'> ? false : true;
+    const brandHolds: PlainStringIsNotATestId = true;
+    expect(brandHolds).toBe(true);
   });
 
   test('stampId throws at runtime on empty or wrong-typed key (E2E guard)', () => {
