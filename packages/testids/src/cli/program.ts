@@ -17,6 +17,7 @@ import { Failure, printDiagnostics, type Diagnostic } from './diagnostics';
 import { emit } from './emit';
 import { renderStamps } from './render-stamps';
 import { resolveProject } from './scan';
+import { analyzeStampCalls } from './stamp-calls';
 import { analyzeStamps, dedupeStamps, validateStamps, type StampRecord } from './stamps';
 import { loadTypescript } from './tsload';
 
@@ -71,13 +72,19 @@ export async function run(options: RunOptions): Promise<void> {
       }
       const checker = program.getTypeChecker();
       for (const file of sub.files) {
-        // The stamp is a JSX spread; only a TSX/JSX module can carry one.
-        if (!/\.[jt]sx$/.test(file)) continue;
+        if (!/\.[jt]sx?$/.test(file)) continue;
         const sourceFile = program.getSourceFile(file);
         if (!sourceFile) continue;
-        const result = analyzeStamps(ts, sourceFile, checker, file, attribute);
-        stamps.push(...result.stamps);
-        stampDiagnostics.push(...result.diagnostics);
+        // The stamp is a JSX spread; only a TSX/JSX module can carry one.
+        if (/\.[jt]sx$/.test(file)) {
+          const result = analyzeStamps(ts, sourceFile, checker, file, attribute);
+          stamps.push(...result.stamps);
+          stampDiagnostics.push(...result.diagnostics);
+        }
+        // The second form is a plain call, so any module can declare with it.
+        const calls = analyzeStampCalls(ts, sourceFile, checker, file);
+        stamps.push(...calls.stamps);
+        stampDiagnostics.push(...calls.diagnostics);
       }
     }
     if (syntaxDiagnostics.length) throw new Failure(syntaxDiagnostics, 2);

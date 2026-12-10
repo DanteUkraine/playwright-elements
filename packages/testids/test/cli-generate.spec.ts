@@ -160,3 +160,90 @@ test('--format json emits a JSON diagnostic array', () => {
   const parsed = JSON.parse(result.stderr) as Array<{ code: string }>;
   expect(parsed.map((d) => d.code)).toContain('OUT_OF_DATE');
 });
+
+const SHIM = `declare module '@playwright-elements/testids/stamp' {
+  export function stampId(path: string, key?: string): string;
+}
+declare module '@playwright-elements/testids' {
+  export function stampId(path: string, key?: string): string;
+  export function defineTestId(path: string): string;
+  export function defineTestIdScope(path: string): string;
+}
+`;
+
+test('stampId in a .ts module declares a path, key or no key', () => {
+  const dir = project({
+    'ids.ts': `import { stampId } from '@playwright-elements/testids/stamp';
+export const header = stampId('board.header');
+export const row = (key: string) => stampId('watchlist.row', key);
+`,
+    'shim.d.ts': SHIM,
+  });
+  expect(run(dir, ['generate']).status).toBe(0);
+  const text = readFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts'), 'utf8');
+  expect(text).toContain('header: stampId("board.header"),');
+  expect(text).toContain('header: stampSelector("board.header"),');
+  expect(text).toContain('row: (key: string): TestId<"watchlist.row"> => stampId("watchlist.row", key),');
+  expect(text).toContain('family: (): string => stampFamilySelector("watchlist.row")');
+  expect(run(dir, ['check']).status).toBe(0);
+});
+
+test('one path in a JSX stamp and a stampId call is DUPLICATE_PATH naming both', () => {
+  const dir = project({
+    'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`),
+    'ids.ts': `import { stampId } from '@playwright-elements/testids';\nexport const header = stampId('board.header');\n`,
+    'shim.d.ts': SHIM,
+  });
+  const result = run(dir, ['generate']);
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain('DUPLICATE_PATH');
+  expect(result.stderr).toContain('App.tsx');
+  expect(result.stderr).toContain('ids.ts');
+  expect(existsSync(join(dir, 'src', 'testIds'))).toBe(false);
+});
+
+test('a computed stampId path exits 2 with coordinates', () => {
+  const dir = project({
+    'ids.ts': `import { stampId } from '@playwright-elements/testids/stamp';\nconst name = 'board.header';\nexport const header = stampId(name);\n`,
+    'shim.d.ts': SHIM,
+  });
+  const result = run(dir, ['generate']);
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain('[MACRO_PATH_NOT_LITERAL]');
+  expect(result.stderr).toContain('ids.ts:3:23');
+});
+
+test('a non-string key on stampId exits 2 and names the type', () => {
+  const dir = project({
+    'ids.ts': `import { stampId } from '@playwright-elements/testids/stamp';\nexport const row = (key: number) => stampId('watchlist.row', key);\n`,
+    'shim.d.ts': SHIM,
+  });
+  const result = run(dir, ['generate']);
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain('[MACRO_KEY_TYPE]');
+  expect(result.stderr).toContain('got number');
+  expect(result.stderr).toContain('ids.ts:2:');
+});
+
+test('a 1.x defineTestId call is LEGACY_DECLARATION with coordinates', () => {
+  const dir = project({
+    'legacy.ts': `import { defineTestId } from '@playwright-elements/testids';\nexport const header = defineTestId('board.header');\n`,
+    'shim.d.ts': SHIM,
+  });
+  const result = run(dir, ['generate']);
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain('[LEGACY_DECLARATION]');
+  expect(result.stderr).toContain('legacy.ts:2:23');
+  expect(existsSync(join(dir, 'src', 'testIds'))).toBe(false);
+});
+
+test('a local stampId from another module is not a declaration', () => {
+  const dir = project({
+    'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`),
+    'utils.ts': `export const stampId = (path: string): string => path;\nexport const local = stampId('local.thing');\n`,
+  });
+  expect(run(dir, ['generate']).status).toBe(0);
+  const text = readFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts'), 'utf8');
+  expect(text).toContain('header: stampId("board.header"),');
+  expect(text).not.toContain('local.thing');
+});
