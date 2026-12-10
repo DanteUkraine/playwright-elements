@@ -43,8 +43,8 @@ test.afterEach(async () => {
 
 const viteBin = (): string => join(prepareToolchain(), 'node_modules', 'vite', 'bin', 'vite.js');
 
-const build = (dir: string, env: Record<string, string> = {}) =>
-  spawnSync(process.execPath, [viteBin(), 'build', '--logLevel', 'error'], {
+const build = (dir: string, env: Record<string, string> = {}, mode = 'production') =>
+  spawnSync(process.execPath, [viteBin(), 'build', '--mode', mode, '--logLevel', 'error'], {
     cwd: dir,
     encoding: 'utf8',
     timeout: 120_000,
@@ -235,4 +235,24 @@ test('a hand-written DOM write fails the build with coordinates', () => {
   expect(result.status).not.toBe(0);
   expect(result.stderr).toContain('RAW_ATTRIBUTE');
   expect(result.stderr).toMatch(/main\.tsx:5:28/);
+});
+
+test('the PE_TESTIDS x --mode grid: a build strips unless the override says on', async () => {
+  // Mode is config, not a switch: `--mode development` is still a build, and a
+  // build strips whatever the mode says. Only PE_TESTIDS decides.
+  const cells: Array<[string, 'production' | 'development', boolean]> = [
+    ['', 'production', false],
+    ['', 'development', false],
+    ['on', 'production', true],
+    ['off', 'development', false],
+  ];
+  for (const [pe, mode, emitted] of cells) {
+    const app = fixture();
+    const result = build(app.dir, { PE_TESTIDS: pe }, mode);
+    expect(result.status, `${pe || 'unset'} ${mode}: ${result.stderr}`).toBe(0);
+    const text = chunks(app.dir);
+    const cell = `PE_TESTIDS=${pe || 'unset'} --mode ${mode}`;
+    expect(text.includes('pe1.'), cell).toBe(emitted);
+    expect(await domOf(app.dir), cell).not.toHaveLength(emitted ? 0 : 1);
+  }
 });
