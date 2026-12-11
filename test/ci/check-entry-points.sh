@@ -23,7 +23,6 @@ ENTRY_POINTS=(
   "browser.js"
   "testIds/stamp.js"
   "testIds/selectors.js"
-  "testIds/index.js"
   "page.object.builder.js"
   "playwright.test.fixtures.js"
 )
