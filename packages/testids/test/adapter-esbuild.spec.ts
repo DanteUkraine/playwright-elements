@@ -13,6 +13,7 @@ import { test, expect } from '@playwright/test';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { testIdsPlugin, type EsbuildBuild, type EsbuildLoadResult } from '../lib/esbuild/index';
 
 const FIXTURE = resolve(__dirname, 'fixtures/no-framework');
@@ -199,12 +200,12 @@ test('the bundled tree carries the stamp props in the E2E lane and drops them in
     return file;
   };
   const app = harness();
-  const stripped = await import(/* @vite-ignore */ `${await bundleToFile(app, 'stripped.mjs')}?v=${Date.now()}`);
+  const stripped = await import(/* @vite-ignore */ pathToFileURL(await bundleToFile(app, 'stripped.mjs')).href);
   expect(JSON.stringify(stripped.view('AAPL'))).not.toContain('data-testid');
   const on = harness();
   process.env.PE_TESTIDS = 'on';
   try {
-    const kept = await import(/* @vite-ignore */ `${await bundleToFile(on, 'kept.mjs')}?v=${Date.now()}`);
+    const kept = await import(/* @vite-ignore */ pathToFileURL(await bundleToFile(on, 'kept.mjs')).href);
     expect(JSON.stringify(kept.view('AAPL'))).toContain('data-testid');
     expect(JSON.stringify(kept.view('AAPL'))).toContain('pe1.watchlist.row@4:AAPL');
   } finally {
