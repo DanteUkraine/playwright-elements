@@ -97,3 +97,19 @@ jobs:
         run: npm run lint
       - name: Lint the test suites
         run: npm run lint:tests
+  coverage:
+    name: coverage gate (package suite under V8)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm ci
+      - name: Install browsers
+        run: npm run install:browsers
+      - name: Build
+        run: npm run build
+      - name: Run the coverage gate
+        run: npm run ci:check-coverage

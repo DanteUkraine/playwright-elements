@@ -121,6 +121,19 @@ module.exports = [
     },
   },
 
+  // The CI gates are node scripts, not test files: they read dumps and spawn
+  // c8, so they need Node's globals rather than the browser ones above.
+  {
+    files: ['test/ci/**/*.mjs'],
+    languageOptions: {
+      globals: {
+        ...globals.node,
+      },
+      ecmaVersion: 'latest',
+      sourceType: 'module',
+    },
+  },
+
   // Special config for test.support.spec - disable valid-expect
   {
     files: ['test/test.support.spec.playwright.ts'],
