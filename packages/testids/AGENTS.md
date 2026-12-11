@@ -39,7 +39,7 @@ src/
   cli/              node-only: program, scan, stamps (analyzer), stamp-calls, dom-writes,
                     render-stamps, emit, header, diagnostics, tsload, resolve
   vite/             the Vite adapter (index.ts) and the shared transform (macro.ts), plus
-                    the pure helpers it splits into (prove, expand, maps, html, paths, ...)
+                    the pure helpers it splits into (maps, html, paths, ...)
   esbuild/          the esbuild adapter over ../vite/macro
 ```
 
@@ -89,11 +89,9 @@ a new public name, and `check-docs-coverage` fails when one is undocumented.
 | `MACRO_KEY_FORM`, `MACRO_KEY_TYPE`, `MACRO_KEY_BINDING` | the key is not a string-typed binding live at the stamp |
 | `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT`, `MACRO_OUT_OF_PROJECT` | app code pulled the runtime or the registry into the browser graph, or the stamp is outside every tsconfig |
 | `RAW_ATTRIBUTE`, `UNSAFE_SPREAD` | a hand-written attribute (JSX, `setAttribute`, `dataset`, a markup string), or an unwrapped opaque spread |
-| `SIDE_EFFECT`, `TESTID_IN_BUSINESS_CODE` | emitted by the 1.x strict lane only; the macro lane cannot produce them (known gap in the traceability baseline) |
 | `RETAINED_ATTRIBUTE`, `RETAINED_TEST_ID`, `UNANALYZED_MODULE` | a production artifact still carries the attribute, a value, or a module the scan could not read |
 | `DUPLICATE_PATH`, `DUPLICATE_VALUE`, `DUPLICATE_KIND`, `LEAF_AND_GROUP` | the registry cannot be generated unambiguously |
 | `LEGACY_DECLARATION`, `DECLARATION_GRAMMAR`, `DECLARATION_PATH`, `DECLARATION_TYPE`, `DECLARATION_SCOPE`, `DUPLICATE_OPTION`, `UNKNOWN_OPTION` | 1.x declarations still in the tree, with the grammar they must become |
-| `DANGLING_REFERENCE`, `UNSAFE_STAMP` | the transform left a read of a removed name, or a 1.x stamp form the strict lane refused |
 | `OUT_OF_DATE`, `UNOWNED_OUTPUT`, `UNSAFE_OUTPUT`, `PATH_OUTSIDE_ROOT`, `OUTPUT_LOCKED` | the writer refused, or `check` found drift |
 | `ARGUMENTS`, `UNKNOWN_OPTION`, `NO_SOURCES`, `SYNTAX`, `TSCONFIG`, `TYPESCRIPT_MISSING`, `IO` | the CLI could not start the analysis |
 

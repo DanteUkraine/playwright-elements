@@ -1,10 +1,9 @@
 /**
- * The 1.x declaration analyser and the dangling-reference net.
+ * The 1.x declaration analyser.
  *
- * Both are still reachable in 2.0: the analyser reports `LEGACY_DECLARATION`
- * (and the grammars it teaches), and the net fails a production bundle that
- * still reads a name the transform removed. They had no test of their own
- * because the CLI path only sees `testIdProps`/`stampId` call sites.
+ * It is still reachable in 2.0: the analyser reports `LEGACY_DECLARATION` and
+ * teaches the grammar each form must become. It had no test of its own because
+ * the CLI path only sees `testIdProps`/`stampId` call sites.
  */
 
 import { test, expect } from '@playwright/test';
@@ -13,7 +12,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import ts from 'typescript';
 import { analyzeProject } from '../lib/analyze/declarations';
-import { danglingDiagnostic, findDanglingReferences } from '../lib/vite/dangling';
 
 const dirs: string[] = [];
 
@@ -70,22 +68,4 @@ test('a bad option value is DECLARATION_TYPE', () => {
 test('a scope without a usable target is DECLARATION_SCOPE', () => {
   const result = analyze(`${IMPORT}export const scope = defineTestIdScope({ name: 'bad name', parent: 'app', target: 'weather' });\n`);
   expect(result.diagnostics.map((d) => d.code)).toContain('DECLARATION_SCOPE');
-});
-
-test('the dangling-reference net names the surviving read and its coordinates', () => {
-  const code = 'export const title = weather.retry;\n';
-  const references = findDanglingReferences(ts, new Set(['weather']), 'chunk.js', code);
-  expect(references).toEqual([{ name: 'weather', line: 1, character: 22 }]);
-});
-
-test('a name the output still declares is not dangling', () => {
-  const code = 'const weather = { retry: 1 };\nexport const title = weather.retry;\n';
-  expect(findDanglingReferences(ts, new Set(['weather']), 'chunk.js', code)).toEqual([]);
-});
-
-test('the dangling diagnostic names DANGLING_REFERENCE and the identifier', () => {
-  const message = danglingDiagnostic({ name: 'weather', line: 1, character: 22 });
-  expect(message).toContain('DANGLING_REFERENCE');
-  expect(message).toContain('"weather"');
-  expect(message).toContain('the production bundle would throw');
 });
