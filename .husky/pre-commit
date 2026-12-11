@@ -1,8 +1,11 @@
 #!/usr/bin/env sh
 . "$(dirname -- "$0")/_/husky.sh"
 
-# Run ESLint
+# Run ESLint over the source
 npm run lint
+
+# Run ESLint over the test suites (the base config ignores them)
+npm run lint:tests
 
 # Check for vacuous assertions in test files
 ./scripts/check-vacuous-assertions.sh

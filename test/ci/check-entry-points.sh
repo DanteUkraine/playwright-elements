@@ -21,9 +21,8 @@ ENTRY_POINTS=(
   "index.js"
   "web.element.js"
   "browser.js"
-  "testIds/builder.js"
+  "testIds/stamp.js"
   "testIds/selectors.js"
-  "testIds/index.js"
   "page.object.builder.js"
   "playwright.test.fixtures.js"
 )
@@ -46,14 +45,16 @@ for entry in "${ENTRY_POINTS[@]}"; do
 done
 
 # Also test the standalone testids package entry point
-echo "Testing packages/testids/lib/builder.js (standalone package)..."
-if node -e "require('./packages/testids/lib/builder')" > /dev/null 2>&1; then
-  echo "  ✅ PASS: packages/testids/lib/builder.js"
-  PASSED=$((PASSED + 1))
-else
-  echo "  ❌ FAIL: packages/testids/lib/builder.js"
-  FAILED=$((FAILED + 1))
-fi
+for entry in stamp strippable vite macro; do
+  echo "Testing packages/testids/lib/${entry}.js (standalone package)..."
+  if node -e "require('./packages/testids/lib/${entry}')" > /dev/null 2>&1; then
+    echo "  ✅ PASS: packages/testids/lib/${entry}.js"
+    PASSED=$((PASSED + 1))
+  else
+    echo "  ❌ FAIL: packages/testids/lib/${entry}.js"
+    FAILED=$((FAILED + 1))
+  fi
+done
 
 echo ""
 echo "=========================================="

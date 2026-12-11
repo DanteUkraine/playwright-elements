@@ -1,0 +1,380 @@
+# @playwright-elements/testids
+
+**Test IDs that exist once, ship never.**
+
+You write an ID where the element is, one command turns every declaration into a typed module
+your tests import, and the production build takes the ID (and its value) back out.
+
+```
+your JSX ──► testIdProps('board.grid') ──┐
+                                          ├──► generate-registry ──► ids / selectors ──► your tests
+your template ──► stampId('board.grid') ─┘
+```
+
+## Before you start
+
+- Node ≥ 22, TypeScript ≥ 5.4.
+- A frontend app that already builds (Vite/Rollup or esbuild).
+- `npm install -D @playwright-elements/testids`.
+
+You do **not** need to change how you write tests, and you do not need a registry file by hand.
+
+## Two modes — pick one per project
+
+The two forms you will see below are not two styles of the same thing; they are two *modes*, and
+they are not interchangeable in one project.
+
+| | **Macro mode** (JSX) | **Runtime mode** (templates, no plugin) |
+|---|---|---|
+| Who rewrites the code | the build plugin | nobody |
+| You write | `{...testIdProps('p')}` | `testIds.value(stampId('p'))` |
+| Attribute in production | removed **before** JSX lowering | becomes `undefined`; the host omits the attribute |
+| What ships in production | **nothing** — no value, no path, no codec | the value builder and the `pe1.` codec |
+| `data-testid={...}` in JSX | ❌ `RAW_ATTRIBUTE` build error | allowed |
+| Duplicate/key checks | build time, with `file:line:col` | runtime throw |
+
+Mode is decided by your toolchain, not by taste — and **not** by an environment variable: it is
+your build config (the plugin is in `plugins`, or it is not). Whether the attribute appears at all
+is a separate question, answered by one variable, `PE_TESTIDS` — the full matrix is in
+[Environment variables](#environment-variables--the-whole-matrix).
+
+---
+
+## Lane A — JSX (macro mode)
+
+### Step 1. Enable it — two files
+
+```ts
+// vite.config.ts
+import { testIdsPlugin } from '@playwright-elements/testids/vite'
+
+export default defineConfig({ plugins: [testIdsPlugin(), react()] })
+```
+
+```json
+// tsconfig.json
+{ "compilerOptions": { "types": ["@playwright-elements/testids/macro"] } }
+```
+
+Nothing else to configure. `testIdProps` needs no import — it is a reserved macro.
+
+### Step 2. Your first ID
+
+```tsx
+// src/components/BoardHeader.tsx
+export function BoardHeader() {
+  return <header {...testIdProps('board.header')}>Board</header>
+}
+```
+
+**Check it worked:** run `npm run dev`, open DevTools and look at the element —
+
+```html
+<header data-testid="pe1.board.header">Board</header>
+```
+
+### Step 3. IDs that repeat
+
+A list item needs one ID per instance. Pass a **string-typed local** as the second argument:
+
+```tsx
+export function WatchlistRow({ rowId, symbol }: { rowId: string; symbol: string }) {
+  return <li {...testIdProps('watchlist.row', rowId)}>{symbol}</li>
+}
+```
+
+```html
+<li data-testid="pe1.watchlist.row@4:AAPL">AAPL</li>
+```
+
+`rowId` must be a parameter or a `const` that already holds a `string`. `row.symbol` (a property
+read) or a number is a build error — compute it first:
+
+```tsx
+const rowId = String(row.symbol)   // ✅
+```
+
+### Step 4. When your component forwards props
+
+This is the step that surprises everybody. Suppose the component passes unknown props to its
+element:
+
+```tsx
+function Panel({ title, ...rest }: { title: string } & ComponentProps<'section'>) {
+  return <section {...rest}>{title}</section>   // ❌ build error: UNSAFE_SPREAD
+}
+```
+
+The build refuses it because `rest` can carry `data-testid` under a key no static analysis can
+see — and shipping an attribute a *caller* injected is the leak this package exists to prevent.
+The fix is one import and one call:
+
+```tsx
+import { omitTestIdAttribute } from '@playwright-elements/testids/strippable'
+
+function Panel({ title, ...rest }: { title: string } & ComponentProps<'section'>) {
+  return <section {...omitTestIdAttribute(rest)} {...testIdProps('panel.root')}>{title}</section>
+}
+```
+
+**What `omitTestIdAttribute` does:** it returns the props unchanged in dev/E2E and a copy
+**without the test-ID attribute** in production (compared case-insensitively, so `DATA-TESTID`
+is caught too). Every other prop — handlers, `aria-*`, `className`, `ref` — survives, in both
+modes.
+
+**Why it must be an import:** the compiler proves "this is the package's helper" from the import.
+A global name would make your own `omitTestIdAttribute` from `./utils` indistinguishable from it.
+
+**Order matters:** the stamp goes **last**, so a caller's spread cannot overwrite it in the E2E
+lane:
+
+```tsx
+<div {...omitTestIdAttribute(rest)} {...testIdProps('board.grid')}>   ✅
+<div {...testIdProps('board.grid')} {...omitTestIdAttribute(rest)}>   ❌ MACRO_NOT_LAST
+```
+
+You only need this in components that forward props. A component that renders its own element
+with known props never imports it — four files in the reference app have stamps and no helper.
+
+### Step 5. Generate the test module
+
+```bash
+npx generate-registry generate   # scans TS/TSX, writes src/testIds/registry.generated.ts
+npx generate-registry check      # CI gate: exit 1 if the file is missing or stale
+```
+
+```ts
+// tests/board.spec.ts
+import { ids, selectors } from '../testIds/registry.generated'
+
+await page.locator(selectors.board.header).click()
+const header: TestId<'board.header'> = ids.board.header
+```
+
+---
+
+## Lane B — templates (runtime mode)
+
+No plugin means no macro, so you build the value yourself and let the host decide.
+
+```ts
+// WatchlistRow.vue — <script setup lang="ts">
+import { stampId } from '@playwright-elements/testids/stamp'
+import { testIds } from '@playwright-elements/testids/strippable'
+```
+
+```vue
+<li :data-testid="testIds.value(stampId('watchlist.row', row.symbol))">{{ row.symbol }}</li>
+```
+
+```html
+<!-- Angular -->
+<li [attr.data-testid]="testIds.value(stampId('watchlist.row', row.symbol))">{{ row.symbol }}</li>
+```
+
+`testIds.value(id)` returns the string while test IDs are on, and `undefined` when they are off —
+every one of these template systems renders `undefined` as "no attribute". That is the whole
+trick: the strip is a value, not a build step.
+
+Shorten it once per project if you like:
+
+```ts
+// src/test-ids.ts
+export const tid = (path: string, key?: string) => testIds.value(stampId(path, key))
+```
+
+## Lane C — no framework
+
+Spread the object; never write the attribute name.
+
+```ts
+import { stampId } from '@playwright-elements/testids/stamp'
+import { testIds } from '@playwright-elements/testids/strippable'
+
+const el = document.createElement('li')
+for (const [name, value] of Object.entries(testIds.props(stampId('watchlist.row', symbol)))) {
+  el.setAttribute(name, value)
+}
+```
+
+`testIds.props` gives `{ 'data-testid': … }`, or a frozen `{}` when stripped.
+
+Folding needs the build to know `process.env.NODE_ENV` as a literal (Vite and the esbuild adapter
+do this for you). A bare pipeline must `define` it — otherwise the attribute stays in production,
+because the browser has no `process.env` to read.
+
+---
+
+## Troubleshooting
+
+| You see | Meaning | Fix |
+|---|---|---|
+| `UNSAFE_SPREAD` on a `<div>` | an opaque spread can carry `data-testid` | wrap it: `{...omitTestIdAttribute(rest)}` |
+| `RAW_ATTRIBUTE` | you wrote `data-testid="…"` (any case) or `setAttribute` | use the stamp / `testIds.value` |
+| `MACRO_NOT_LAST` | another spread follows the stamp | move the stamp to the last spread |
+| `MACRO_KEY_TYPE` / `MACRO_KEY_FORM` | the second argument is not a `string` local | `const rowId = String(x)` first |
+| `MACRO_NON_DOM` | the stamp is on `<MyComponent>` | move it to the element the component renders |
+| `MACRO_ALIAS` | `const s = testIdProps` | call the macro inline |
+| `LEGACY_DECLARATION` | a `defineTestId` from 1.x is still there | replace with a stamp / `stampId` |
+| Test can't find the element | the registry is stale, or the value is E2E-only | `npx generate-registry check`; build with `PE_TESTIDS=on` |
+| `data-testid` still in production | you are in runtime mode without a `define`, or an artifact kept it | see [Environment variables](#environment-variables--the-whole-matrix) |
+| Nothing renders at all | the plugin is not in `plugins`, or `types` is not set | run the real build, not just `tsc` |
+
+## Environment variables — the whole matrix
+
+Two different questions get confused here, so keep them apart:
+
+- **The mode** (macro or runtime) is *never* chosen by an environment variable. It is chosen by
+  your build config: the plugin is in `plugins`, or it is not.
+- **The lane** (does the attribute appear?) is chosen by one variable, `PE_TESTIDS`:
+
+| Value | Effect | Where it is read |
+|---|---|---|
+| `PE_TESTIDS=on` | emit, even in a production build (the E2E lane) | the plugin, at build time; `TEST_IDS_ENABLED`, at run time |
+| `PE_TESTIDS=off` | strip, even in a dev build | the same two places |
+| unset | `vite dev` emits, `vite build` strips (macro mode) / `NODE_ENV` decides (runtime mode) | — |
+
+`NODE_ENV` is only the fallback for the runtime-mode flag: `TEST_IDS_ENABLED = PE_TESTIDS over-
+ride ?? NODE_ENV !== 'production'`. A browser bundle has no `process.env` unless the bundler
+`define`s it, so in runtime mode you must define `NODE_ENV` (Vite and the esbuild adapter do) —
+otherwise the fallback reads "not production" and the attribute ships.
+
+Measured on a one-component fixture, macro mode, `vite build`:
+
+| `PE_TESTIDS` | `--mode` | `pe1.` in the bundle | Meaning |
+|---|---|---|---|
+| unset | `production` | 0 | stripped |
+| unset | `development` | 0 | a **build** always strips, whatever the mode |
+| `on` | `production` | 1 | E2E lane: the override wins |
+| `off` | `development` | 0 | unchanged, already stripped |
+
+And in `vite dev` the stamp is rewritten to `stampProps(...)` before it reaches the browser, so
+dev always emits — no variable involved.
+
+### What ships, per mode
+
+| Mode | Lane | `data-testid` in the DOM | Bundle |
+|---|---|---|---|
+| Macro | `vite dev` | present | value + codec |
+| Macro | `PE_TESTIDS=on vite build` | present | value + codec |
+| Macro | `vite build` | absent | **nothing** — 222 bytes measured, zero `pe1.` |
+| Runtime | `vite build` + defined `NODE_ENV` | absent | value builder + `pe1.` codec — 6 850 bytes measured, `pe1.` present |
+
+**Macro mode strips the bundle; runtime mode strips the attribute.** If bundle size or a strict
+artifact scan is the requirement, use macro mode.
+
+## The generated module
+
+`generate-registry generate` writes one file (default `src/testIds/registry.generated.ts`):
+
+```ts
+export const testIdAttribute = 'data-testid'
+
+export const ids = {
+  board: { header: stampId('board.header') },            // TestId<'board.header'>
+  watchlist: { row: (key: string) => stampId('watchlist.row', key) },
+}
+
+export const selectors = {
+  board: { header: stampSelector('board.header') },
+  watchlist: {
+    row: {
+      exact: (key: string) => stampExactSelector('watchlist.row', key),
+      family: () => stampFamilySelector('watchlist.row'),
+    },
+  },
+}
+```
+
+To read a value back: `parseStampValue(id)` → `{ path, key? }`.
+
+## Rules
+
+**Path** — dot-separated lowercase ASCII: `board.grid`, `watchlist.row`. Empty segments,
+`__proto__` / `constructor` / `prototype`, leaf-vs-branch conflicts and duplicate declarations are
+errors. File name, line and render order never affect the ID.
+
+**Key** — second argument, always a `string`-typed local binding. A runtime `undefined` never
+turns into the static value: it throws. U+0000 throws too (it has no CSS spelling).
+
+**One site per path**, in whichever of the three forms you use.
+
+## Diagnostic codes
+
+| Code | Meaning |
+|---|---|
+| `MACRO_NON_DOM`, `MACRO_NOT_LAST`, `MACRO_ALIAS`, `MACRO_SHADOWED`, `MACRO_MULTIPLE`, `MACRO_CALL_POSITION` | the stamp is in an unsupported position |
+| `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS` | the path is not a well-formed literal |
+| `MACRO_KEY_FORM`, `MACRO_KEY_TYPE`, `MACRO_KEY_BINDING` | the key is not a string-typed binding live at the stamp |
+| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT` | app code pulled the package runtime or the registry into the browser graph |
+| `RAW_ATTRIBUTE`, `UNSAFE_SPREAD` | a hand-written attribute, or an unwrapped opaque spread |
+| `SIDE_EFFECT`, `TESTID_IN_BUSINESS_CODE` | an argument with side effects, or an ID read as application state |
+| `RETAINED_ATTRIBUTE`, `RETAINED_TEST_ID`, `UNANALYZED_MODULE` | a production artifact still carries the attribute, a value, or a module the scan could not read |
+| `DUPLICATE_PATH`, `DUPLICATE_VALUE`, `DUPLICATE_KIND` | the registry cannot be generated unambiguously |
+| `LEGACY_DECLARATION` | a 1.x declaration is still in the tree |
+
+## Guarantees
+
+Macro mode fails the build — it does not warn — when:
+
+1. a declaration is malformed, or one path has two declaration sites;
+2. a raw, computed or hand-written attribute can reach a DOM element;
+3. an opaque spread on a DOM element is not wrapped in `omitTestIdAttribute`;
+4. an emitted chunk, the HTML entry, `public/` markup or a source map still carries the attribute
+   name or a test-ID value.
+
+`tsc --noEmit` proves none of this — it only checks signatures. Build for real.
+
+## What survives
+
+The v2 surface is the macro lane `1.1.0-rc2` already ships:
+
+| Entry | Exports |
+|---|---|
+| `/stamp` | `stampId`, `stampProps`, `stampSelector`, `stampExactSelector`, `stampFamilySelector`, `parseStampValue`, `encodeStampValue`, `validateStampPath`, `validateStampKey`, `isStampPath`, duplicate probes, `STAMP_VALUE_PREFIX`, `STAMP_KEY_SEPARATOR`, `STAMP_RESERVED_SEGMENTS`, `TEST_ID_MACRO_NAME`, types `TestId` / `StampKeyArgument` / `ParsedStamp` |
+| `/strippable` | `omitTestIdAttribute`, `testIds`, `TEST_IDS_ENABLED` |
+| `/macro` | the ambient `testIdProps` (types only) |
+| `/vite`, `/esbuild` | `testIdsPlugin` |
+| CLI | `generate-registry generate \| check` |
+| generated | `ids`, `selectors`, `testIdAttribute` |
+
+## Migrating from 1.x
+
+Deleted, not renamed — the survivors already cover it.
+
+| 1.x | 2.0 |
+|---|---|
+| `import { testIdProps } from '@playwright-elements/testids'` | delete — it is a macro |
+| `sid`, `factory`, `bareFactory`, `ns`, `unsafeId`, `defineTestId*` | `stampId` |
+| `testIdValue(id)` | `testIds.value(id)` |
+| `createStrippableAttribute`, `createTestIds`, `quote` | `testIds` |
+| `testId*Selector` | `stampSelector` / `stampExactSelector` / `stampFamilySelector` |
+| `omitTestIdAttribute(props)` | **unchanged** |
+| `testIdsPlugin({ macro: true, strip: 'strict' })` | `testIdsPlugin()` |
+| `/builder`, `/registry`, `/selectors` | removed |
+| `PE_TESTIDS`, `pe1.` values | **unchanged** |
+
+## Deliberate non-goals
+
+- No JSON manifests, no generator config, no options you must set.
+- No framework or bundler in the core — Vite and esbuild are adapters over one transform.
+- No new public names in v2: it deletes and restructures.
+- No dual lane, no `strip: 'strict'` opt-in.
+- No custom attribute names in macro mode (`data-testid` is fixed).
+- No dynamic paths: a path is a literal, a key is a value.
+
+## FAQ
+
+**Do `{...testIdProps('p')}` and `testIds.value(stampId('p'))` do the same job?** They produce the
+same `pe1.` value, but they are different modes: the stamp is removed at build time and leaves
+nothing; the runtime form depends on a flag at run time and keeps the codec in the bundle. In
+macro mode the attribute form is a build error, so you cannot mix them anyway.
+
+**Why is `omitTestIdAttribute` an import while the stamp is not?** The stamp is a compile-time
+macro; the helper is real runtime code that must filter props a caller passed. The import is also
+how the compiler proves which function you called.
+
+**Does the package ship code to production?** In macro mode, nothing. In runtime mode, only what
+your own code imports.
+
+**License** MIT

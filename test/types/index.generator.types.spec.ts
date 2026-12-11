@@ -55,19 +55,20 @@ test.describe('GenerateIndexFileOptions Type Safety', () => {
   });
 
   test('should work with generateIndexFile function', () => {
-    const options: GenerateIndexFileOptions = { watch: false, cliLog: false };
-    // This should compile without errors
-    const manager: WatcherManager = generateIndexFile('./test', options);
-    expectTypeOf(manager).toMatchTypeOf<WatcherManager>();
+    // The contract, asserted without calling the generator: a type test must not
+    // write into the repository it lives in.
+    expectTypeOf(generateIndexFile).parameter(0).toBeString();
+    expectTypeOf(generateIndexFile).parameters.toEqualTypeOf<[string, GenerateIndexFileOptions?, WatcherManager?]>();
+    expectTypeOf(generateIndexFile).returns.toEqualTypeOf<WatcherManager>();
   });
 
   test('should support type inference with generateIndexFile', () => {
-    // Type inference should work without explicit annotation
-    const manager1 = generateIndexFile('./test', { watch: false });
-    const manager2 = generateIndexFile('./test', { cliLog: true, quotes: '"' });
-    
-    expectTypeOf(manager1).toMatchTypeOf<WatcherManager>();
-    expectTypeOf(manager2).toMatchTypeOf<WatcherManager>();
+    // A call site needs no annotation: the return type follows the callee, and
+    // both documented options bags are accepted. Nothing is executed here.
+    type Inferred = ReturnType<typeof generateIndexFile>;
+    expectTypeOf<Inferred>().toEqualTypeOf<WatcherManager>();
+    expectTypeOf(generateIndexFile).toBeCallableWith('some/dir', { watch: false });
+    expectTypeOf(generateIndexFile).toBeCallableWith('some/dir', { cliLog: true, quotes: '"' });
   });
 
   test('should have WatcherManager with correct interface', () => {

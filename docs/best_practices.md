@@ -298,116 +298,88 @@ export class LoginForm extends BaseForm {
 
 ## Test ID Strategies
 
-### Centralized Test ID Registry
+### The stamp is the registry
 
-Create a central file for all test IDs:
+In 2.0 there is no central ID file to maintain by hand: the ID is written where the element is,
+and `generate-registry` derives the module your tests import. One path, one site, project-wide.
 
-```typescript
-// testIds/index.ts
-import { factory, sid, ns } from 'playwright-elements';
-
-// Namespaced helpers
-const authId = ns<'auth'>();
-const formId = ns<'form'>();
-const navId = ns<'nav'>();
-
-export const ids = {
-  // Authentication
-  auth: {
-    login: {
-      form: sid<'auth.login.form'>('login-form'),
-      username: sid<'auth.login.username'>('login-username'),
-      password: sid<'auth.login.password'>('login-password'),
-      submit: sid<'auth.login.submit'>('login-submit'),
-      error: sid<'auth.login.error'>('login-error'),
-    },
-    logout: {
-      button: sid<'auth.logout.button'>('logout-button'),
-    },
-    register: {
-      link: sid<'auth.register.link'>('register-link'),
-    }
-  },
-  
-  // Navigation
-  nav: {
-    logo: sid<'nav.logo'>('nav-logo'),
-    menu: {
-      button: sid<'nav.menu.button'>('nav-menu-button'),
-      item: factory<'nav.menu.item'>('nav-menu-item'),
-    },
-    breadcrumb: factory<'nav.breadcrumb'>('breadcrumb-'),
-  },
-  
-  // Forms
-  form: {
-    input: factory<'form.input'>('form-input'),
-    button: factory<'form.button'>('form-button'),
-    error: factory<'form.error'>('form-error'),
-    success: sid<'form.success'>('form-success-message'),
-  },
-  
-  // Common elements
-  common: {
-    spinner: sid<'common.spinner'>('spinner'),
-    toast: factory<'common.toast'>('toast'),
-    modal: sid<'common.modal'>('modal'),
-    overlay: sid<'common.overlay'>('overlay'),
-  }
-} as const;
-
-// Validate no prefix collisions
-import { assertNoPrefixCollisions } from 'playwright-elements';
-assertNoPrefixCollisions(ids);
+```tsx
+// components/auth/LoginForm.tsx
+export function LoginForm() {
+  return (
+    <form {...testIdProps('auth.login.form')}>
+      <input {...testIdProps('auth.login.username')} type="text" />
+      <input {...testIdProps('auth.login.password')} type="password" />
+      <button {...testIdProps('auth.login.submit')} type="submit">Login</button>
+    </form>
+  );
+}
 ```
 
-### Feature-Based Test ID Files
-
-For larger projects, split test IDs by feature:
-
 ```typescript
-// testIds/auth.ids.ts
-export const authIds = {
-  login: {
-    form: sid<'auth.login.form'>('login-form'),
-    username: sid<'auth.login.username'>('login-username'),
-    // ...
-  }
-} as const;
+// tests/login.spec.ts
+import { $byTestId } from 'playwright-elements';
+import { ids, selectors } from '../../testIds/registry.generated';
 
-// testIds/nav.ids.ts
-export const navIds = {
-  menu: {
-    button: sid<'nav.menu.button'>('nav-menu-button'),
-    // ...
-  }
-} as const;
-
-// testIds/index.ts
-export * from './auth.ids';
-export * from './nav.ids';
-// ...
+await $byTestId(ids.auth.login.username).fill('admin');
+await page.locator(selectors.auth.login.submit).click();
 ```
 
-### Test ID Naming Conventions
+The generated module is a build artifact, not source: add `npx generate-registry check` to CI so
+a stamp added without regenerating fails the pipeline instead of a test.
 
-**Good:**
-```typescript
-// Descriptive and consistent
-const button = sid<'auth.login.submit'>('login-submit-button');
-const input = factory<'form.field'>('form-field-input');
+### Let the path be the structure
+
+A path is dot-separated lowercase ASCII (`auth.login.submit`), and the generated module mirrors
+it: `ids.auth.login.submit`, `selectors.auth.login.submit`. Name the *place*, not the widget —
+`nav.menu.item` survives a redesign, `btn-2` does not.
+
+**Good:** `checkout.payment.card`, `nav.menu.item`, `settings.profile.avatar`.
+
+**Avoid:** `button`, `div1`, `test`, or two paths that differ only by a suffix (`form.input`,
+`form.input2`).
+
+The grammar refuses the rest at build time: empty segments, `__proto__` / `constructor` /
+`prototype`, mixed case and a leaf that is also a branch.
+
+### Keyed lists
+
+A repeated element takes one key per instance, and the key is a `string`-typed local binding:
+
+```tsx
+export function ProductRow({ productId, name }: { productId: string; name: string }) {
+  return <li {...testIdProps('catalog.product', productId)}>{name}</li>
+}
 ```
 
-**Avoid:**
 ```typescript
-// Too generic
-const btn = sid('button');
-const inp = sid('input');
-
-// Inconsistent
-const LoginButton = sid('login-btn');
-const password_field = sid('pw-field');
+await page.locator(selectors.catalog.product.family()).first().click();
+await page.locator(selectors.catalog.product.exact(productId)).click();
 ```
+
+A number, a `row.symbol` property read or a template literal is a build error — compute the
+string first (`const key = String(row.symbol)`). A runtime `undefined` never degrades into the
+static ID: it throws.
+
+### Components that forward props
+
+Wrap the caller's props in `omitTestIdAttribute` and keep the stamp **last**:
+
+```tsx
+<section {...omitTestIdAttribute(rest)} {...testIdProps('panel.root')}>
+```
+
+The helper is a real import (the compiler proves which function you called), it removes the
+attribute case-insensitively in production, and every other prop — handlers, `aria-*`,
+`className`, `ref` — survives. The reverse order is `MACRO_NOT_LAST`: a caller's spread could
+overwrite the stamp in the E2E lane.
+
+### The lane is a build decision
+
+`PE_TESTIDS=on` emits even in a production build (the E2E lane); `off` strips even in dev; unset
+lets the build decide. Macro mode strips the *bundle* — the attribute, the value and the codec
+are gone — while runtime mode strips the *attribute* and keeps the codec. If bundle size or a
+strict artifact scan is the requirement, use macro mode.
 
 ---
 
@@ -577,21 +549,20 @@ const username = $('input:nth-child(3)');
 
 ### Dynamic Content
 
-For lists, tables, and dynamic content:
+For lists, tables, and dynamic content, the key is the instance and the path is the place:
+
+```tsx
+// In the component — one stamp per cell, one key each
+<tr {...testIdProps('table.row', String(user.id))}>
+  <td {...testIdProps('table.cell', `${user.id}-name`)}>{user.name}</td>
+</tr>
+```
 
 ```typescript
-// Factory for dynamic IDs
-const row = factory<'table.row'>('table-row');
-const cell = factory<'table.cell'>('table-cell');
-
-// In component
-<tr {...testIdProps(row(user.id))}>
-  <td {...testIdProps(cell(`${user.id}-name`))}>{user.name}</td>
-</tr>
-
-// In test
-const userRow = $byTestId(row(userId));
-await userRow.expect().toContainText('John Doe');
+// In the test — the family selects every row, exact() one of them
+await page.locator(selectors.table.row.family()).first().expect().toContainText('John Doe');
+await page.locator(selectors.table.cell.exact(`${userId}-name`)).click();
+```
 
 // Or by prefix
 const allRows = $byTestIdPrefix(row);
@@ -983,24 +954,17 @@ const header = $('.header').with({
 });
 ```
 
-### Use `as const` for Test ID Registries
+### Let the generator own the typed module
 
 ```typescript
-// Good - maintains literal types
-export const ids = {
-  login: {
-    username: sid<'login.username'>('username-input'),
-    password: sid<'login.password'>('password-input'),
-  }
-} as const;
+// Good — the module is generated from the stamps, so its types cannot drift
+import { ids, selectors } from './testIds/registry.generated';
 
-// Bad - loses literal types
+// Bad — a hand-written map of IDs is a second source of truth, and the builder
+// API that could type it (sid/factory) is gone in 2.0
 export const ids = {
-  login: {
-    username: sid('username-input'), // Type: TestId<string>
-    password: sid('password-input'), // Type: TestId<string>
-  }
-}; // No type parameter
+  login: { username: 'username-input' },
+};
 ```
 
 ---

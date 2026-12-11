@@ -1,0 +1,20 @@
+{
+  "integration.tests/playwright.sut.verification.test.ts": {
+    "playwright/expect-expect": {
+      "count": 1
+    },
+    "playwright/prefer-web-first-assertions": {
+      "count": 5
+    }
+  },
+  "test/custom.matchers.spec.ts": {
+    "playwright/expect-expect": {
+      "count": 5
+    }
+  },
+  "test/test.helpers.ts": {
+    "playwright/valid-expect": {
+      "count": 2
+    }
+  }
+}

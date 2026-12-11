@@ -74,59 +74,65 @@ await app.header.navigation.items.first().click();
 ```
 
 ### Type-Safe Test IDs
-Prevent selector typos and ensure type safety across your entire test suite using **branded types**:
 
-```typescript
-import { factory, sid, bareFactory, $byTestId, testIdProps, assertNoPrefixCollisions } from 'playwright-elements';
+A test ID exists once, in the component, and ships never. You write a *stamp* where the element
+is; `generate-registry` turns every stamp into a typed module your tests import; the production
+build takes the ID — and its value — back out.
 
-// Define typed IDs with branded types for compile-time safety
-const ids = {
-  login: {
-    username: sid<'login.username'>('username-input'),
-    password: sid<'login.password'>('password-input'),
-  },
-  button: factory<'button'>('btn')
-} as const;
-
-// Validate no prefix collisions at module load time
-assertNoPrefixCollisions(ids);
-
-// Use in React/Vue/Angular components
-function MyComponent() {
-  return <input {...testIdProps(ids.login.username)} />;
+```tsx
+// src/components/BoardHeader.tsx —— macro mode (the plugin rewrites the call)
+export function BoardHeader() {
+  return <header {...testIdProps('board.header')}>Board</header>
 }
-
-// Use in tests
-const usernameField = $byTestId(ids.login.username);
-await usernameField.fill('admin');
-
-// bareFactory for entity-based IDs (no prefix)
-const ruleRow = bareFactory<'rules.row'>();
-// Usage: ruleRow(123) -> TestId<'rules.row'> with value '123'
 ```
 
-**Benefits of Branded Types:**
-- **Compile-time safety**: TypeScript prevents mixing IDs from different categories
-- **Autocompletion**: IDE suggests available IDs with correct types
-- **Refactoring support**: Change ID types in one place, errors appear throughout
-- **Zero runtime overhead**: All types are erased at compile time
+```bash
+npx generate-registry generate   # writes src/testIds/registry.generated.ts
+npx generate-registry check      # CI gate: exit 1 when the module is stale
+```
 
-**Zero-dependency import:** For projects that only need the test IDs module without Playwright dependencies:
+```typescript
+// tests/board.spec.ts
+import { ids, selectors } from '../src/testIds/registry.generated';
+import { $byTestId } from 'playwright-elements';
 
-**Option 1 — Standalone package (recommended for unit tests and production code):**
+await page.locator(selectors.board.header).click();
+const header = $byTestId(ids.board.header);
+```
+
+Two modes, one per project, chosen by your **build config** — never by an environment variable:
+
+| | Macro mode (JSX) | Runtime mode (templates, no plugin) |
+|---|---|---|
+| Who rewrites the code | the build plugin | nobody |
+| You write | `{...testIdProps('p')}` | `testIds.value(stampId('p'))` |
+| In production | removed before JSX lowering — nothing ships | `undefined`; the host omits the attribute |
+
+**Zero-dependency package:** `@playwright-elements/testids` has no runtime dependencies and no
+`vite` peer; the Vite (`/vite`) and esbuild (`/esbuild`) adapters are separate subpaths over one
+framework-neutral transform.
+
 ```bash
 npm install -D @playwright-elements/testids
 ```
-```typescript
-import { sid, factory, bareFactory, testIdProps } from '@playwright-elements/testids';
-```
-This installs a separate package with **zero runtime dependencies** — no Playwright, no lodash in `node_modules`.
 
-**Option 2 — Subpath re-export (backward compatible):**
-```typescript
-import { sid, factory, bareFactory, testIdProps } from 'playwright-elements/testids';
+```ts
+// vite.config.ts
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+export default defineConfig({ plugins: [testIdsPlugin(), react()] });
 ```
-This has **zero import-time dependencies** (loads no Playwright at runtime) but still installs the full `playwright-elements` package.
+
+```json
+// tsconfig.json —— the macro needs no import
+{ "compilerOptions": { "types": ["@playwright-elements/testids/macro"] } }
+```
+
+Whether the attribute appears at all is one variable, `PE_TESTIDS`: `on` emits even in a
+production build (the E2E lane), `off` strips even in dev, unset lets the build decide (a build
+strips, `vite dev` emits).
+
+The full contract — both modes, the three lanes, the diagnostic codes, the generated module and
+the 1.x migration table — is [`packages/testids/README.md`](packages/testids/README.md).
 
 ---
 
@@ -346,66 +352,46 @@ test('check login page', async ({ pageObject }) => {
 ```
 
 ### Type-Safe Test IDs with playwright-elements
-Use type-safe test IDs with playwright-elements component structure:
 
-```typescript
-// testIds.ts
-import { factory, sid } from 'playwright-elements';
+The generated module is plain data: import it in your page objects and select with `$byTestId`.
 
-export const ids = {
-  login: {
-    usernameInput: sid<'login.username'>('username-input'),
-    passwordInput: sid<'login.password'>('password-input'),
-    submitButton: sid<'login.submit'>('submit-button'),
-  },
-  header: {
-    logo: sid<'header.logo'>('header-logo'),
-  },
-} as const;
+```tsx
+// components/LoginForm.tsx —— the stamp lives on the element
+import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';
 
-// components/LoginForm.tsx
-import { testIdProps } from 'playwright-elements';
-import { ids } from '../testIds';
-
-export function LoginForm() {
+export function LoginForm({ ...rest }: ComponentProps<'form'>) {
   return (
-    <form>
-      <input {...testIdProps(ids.login.usernameInput)} type="text" />
-      <input {...testIdProps(ids.login.passwordInput)} type="password" />
-      <button {...testIdProps(ids.login.submitButton)} type="submit">Login</button>
+    <form {...omitTestIdAttribute(rest)}>
+      <input {...testIdProps('login.username')} type="text" />
+      <input {...testIdProps('login.password')} type="password" />
+      <button {...testIdProps('login.submit')} type="submit">Login</button>
     </form>
   );
 }
+```
 
-// elements.ts - define component structure using test IDs
+```typescript
+// elements.ts —— the selector comes from the generated module
 import { $, $byTestId } from 'playwright-elements';
-import { ids } from './testIds';
+import { ids, selectors } from './testIds/registry.generated';
 
 export const loginForm = $('.form-login').with({
-  usernameInput: $byTestId(ids.login.usernameInput),
-  passwordInput: $byTestId(ids.login.passwordInput),
-  submitButton: $byTestId(ids.login.submitButton),
+  usernameInput: $byTestId(ids.login.username),
+  passwordInput: $byTestId(ids.login.password),
+  submitButton: $byTestId(ids.login.submit),
   async login(username: string, password: string) {
     await this.usernameInput.fill(username);
     await this.passwordInput.fill(password);
     await this.submitButton.click();
-  }
+  },
 });
 
-export const header = $('.app-header').with({
-  logo: $byTestId(ids.header.logo)
-});
-
-// tests/login.spec.ts
-import { test } from 'playwright-elements';
-import { loginForm, header } from '../elements';
-
-test('login form submission', async ({ goto }) => {
-  await goto('/login');
-  await loginForm.login('admin', 'password123');
-  await header.logo.expect().toBeVisible();
-});
+export const header = $('.app-header').with({ logo: $(selectors.header.logo) });
 ```
+
+A component that forwards unknown props **must** wrap them in `omitTestIdAttribute` (the build
+refuses an opaque spread with `UNSAFE_SPREAD`) and put the stamp last, so a caller cannot
+overwrite it in the E2E lane.
 
 See [Test IDs Module](https://danteukraine.github.io/playwright-elements/docs/test_ids.html) for complete documentation.
 

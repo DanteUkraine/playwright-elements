@@ -38,9 +38,12 @@ jobs:
       - name: Run Unit tests
         run: npm run test:unit
         timeout-minutes: 15
+      # The adapter suite builds real Vite apps: the first test installs the
+      # pinned toolchain, and the three-component fixture is built twice. Five
+      # minutes killed the step while every test was passing.
       - name: Run test ids package tests
         run: npm run test:unit --workspace @playwright-elements/testids
-        timeout-minutes: 5
+        timeout-minutes: 20
       - name: Run integration tests
         run: npm run integration:test
         timeout-minutes: 15
@@ -50,13 +53,13 @@ jobs:
     strategy:
       matrix:
         platform: [ ubuntu-latest, macos-latest, windows-latest ]
-    name: ${{ matrix.platform }} - Bun 1.4.4
+    name: ${{ matrix.platform }} - Bun 1.4.5
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - name: Install dependencies
         run: bun install
       - name: Install browsers
@@ -74,8 +77,47 @@ jobs:
         timeout-minutes: 15
       - name: Run test ids package tests
         run: bun run --filter=@playwright-elements/testids test:unit
-        timeout-minutes: 5
+        timeout-minutes: 20
       - name: Run integration tests
         run: bun run integration:test
         timeout-minutes: 15
       - run: echo "🍏 This job's status is ${{ job.status }}."
+
+  lint:
+    name: lint (source and test suites)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      # Before npm ci: bun writes a bun-shaped node_modules, and npm ci replaces
+      # it wholesale. The check is that the committed lock still matches the
+      # manifest - a lock that predates a dependency makes every Bun lane dirty.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Bun lockfile is frozen
+        run: bun install --frozen-lockfile
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint the source
+        run: npm run lint
+      - name: Lint the test suites
+        run: npm run lint:tests
+  coverage:
+    name: coverage gate (package suite under V8)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm ci
+      - name: Install browsers
+        run: npm run install:browsers
+      - name: Build
+        run: npm run build
+      - name: Run the coverage gate
+        run: npm run ci:check-coverage

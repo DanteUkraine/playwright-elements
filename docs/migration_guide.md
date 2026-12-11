@@ -89,95 +89,86 @@ await $('.element').expect().toBeVisible();
 
 ---
 
-## TestIds Module (1.19.0)
+## Test IDs (2.0)
 
-Version 1.19.0 introduced a new **`testIds` module** for type-safe test ID generation. This module is **zero-dependency** and can be used independently of Playwright.
+`@playwright-elements/testids@2.0.0-rc1` keeps one way to declare an ID and deletes the rest. The
+1.x builder, the declarative API and three subpaths are gone — not deprecated.
 
-#### Import Paths
+### What changed
 
-**Standalone package (recommended for production code and unit tests):**
+| 1.x | 2.0 |
+|---|---|
+| `import { testIdProps } from '@playwright-elements/testids'` | delete the import — `testIdProps` is the macro (`"types": ["@playwright-elements/testids/macro"]`) |
+| `sid`, `factory`, `bareFactory`, `ns`, `unsafeId`, `defineTestId`, `defineTestIdScope` | `stampId('path')` in code, `{...testIdProps('path')}` in JSX |
+| `testIdValue(id)` | `testIds.value(id)` |
+| `createStrippableAttribute`, `createTestIds`, `quote` | `testIds` |
+| `testId*Selector` helpers | `stampSelector`, `stampExactSelector`, `stampFamilySelector` |
+| `testIdsPlugin({ macro: true, strip: 'strict' })` | `testIdsPlugin()` |
+| `/builder`, `/registry`, `/selectors` subpaths | removed — the generated module imports `/stamp` only |
+| `migrate`, `discover`, `--macro`, `--no-selectors` | `generate-registry generate \| check` |
+
+`omitTestIdAttribute(props)`, the `data-testid` attribute, the `pe1.` value format and the
+`PE_TESTIDS` precedence are unchanged.
+
+### Step 1 — replace the declarations
+
+The 1.x registry file disappears: write the ID where the element is. A leftover 1.x call is
+refused with `LEGACY_DECLARATION` and its coordinates, so the build finds them for you.
+
+```tsx
+// before
+import { testIdProps } from 'playwright-elements';
+import { ids } from './testIds';
+<button {...testIdProps(ids.login.submit)}>Login</button>
+
+// after — no import, the path is the ID
+<button {...testIdProps('login.submit')}>Login</button>
+```
+
+A repeated element takes a `string`-typed local key:
+
+```tsx
+<li {...testIdProps('catalog.product', String(product.id))}>{product.name}</li>
+```
+
+### Step 2 — enable the macro
+
+```ts
+// vite.config.ts
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+export default defineConfig({ plugins: [testIdsPlugin(), react()] });
+```
+
+```json
+// tsconfig.json
+{ "compilerOptions": { "types": ["@playwright-elements/testids/macro"] } }
+```
+
+An esbuild project uses `@playwright-elements/testids/esbuild` and the same analysis; a
+template project (Vue, Angular) skips the plugin and follows the runtime lane
+(`testIds.value(stampId('path', key))`).
+
+### Step 3 — generate the module
+
 ```bash
-npm install -D @playwright-elements/testids
-```
-```typescript
-import { sid, factory, testIdProps } from '@playwright-elements/testids';
-```
-This is a separate npm package with **zero runtime dependencies** — no Playwright or lodash in `node_modules`.
-
-**Zero-dependency subpath (backward compatible, import-time isolation only):**
-```typescript
-import { sid, factory, testIdProps } from 'playwright-elements/testids';
+npx generate-registry generate   # writes src/testIds/registry.generated.ts
+npx generate-registry check      # CI gate: exit 1 when stale, 2 on a declaration error
 ```
 
-**Full import with selectors (includes Playwright dependencies):**
-```typescript
-import { sid, factory, testIdProps, $byTestId } from 'playwright-elements';
-// or
-import { $byTestId } from 'playwright-elements/testIds/selectors';
+The generated `ids` and `selectors` replace the hand-written registry, and they are typed, so a
+typo is a compile error instead of a failing selector.
+
+### Step 4 — delete the 1.x helpers
+
+A component that forwards unknown props keeps one helper:
+
+```tsx
+import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';
+<section {...omitTestIdAttribute(rest)} {...testIdProps('panel.root')}>
 ```
 
-#### Type Safety
-
-The TestId types use a **structural string brand** to prevent mixing IDs from different categories:
-
-```typescript
-// Different types for different ID categories
-const buttonId: TestId<'button'> = sid<'button'>('submit');
-const containerId: TestId<'container'> = sid<'container'>('main');
-
-// Type error: cannot assign button ID to container
-// const wrong: TestId<'container'> = buttonId; // Error!
-```
-
-**Important:** The brand is **structural** (`__testIdBrand: "pe/testids"`), so two installed copies of the package produce **interoperable types**. Plain strings are still rejected, and `Kind` is covariant (`TestId<'button'>` is assignable to `TestId<string>` but not vice versa). `unsafeId()` remains the escape hatch for third-party IDs or fixture values that cannot be statically typed.
-
-#### Usage Examples
-
-```typescript
-import { sid, factory, testIdProps, $byTestId } from 'playwright-elements';
-
-// Simple static IDs
-const submitButton = sid<'button'>('submit-button');
-
-// Factory for prefixed IDs
-const button = factory<'button'>('btn');
-const cancelButton = button('cancel'); // TestId<'button'> -> 'btn-cancel'
-
-// Use in React/JSX
-function MyComponent() {
-  return <button {...testIdProps(submitButton)}>Submit</button>;
-}
-
-// Use in tests
-const cancelBtn = $byTestId(cancelButton);
-await cancelBtn.click();
-```
-
-#### Migration from Existing ID Registry
-
-If you have an existing ID registry:
-
-```typescript
-// Old approach (your existing code)
-const ids = {
-  login: {
-    username: 'login-username',
-    password: 'login-password',
-  }
-};
-
-// New approach with TestId
-import { sid, factory } from 'playwright-elements/testids';
-
-const ids = {
-  login: {
-    username: sid<'login'>('login-username'),
-    password: sid<'login'>('login-password'),
-  }
-};
-```
-
-**Note:** The new TestId types provide **compile-time safety** and prevent ID misuse through the type system.
+`$byTestId` stays on the root package, exact-only. Prefix/contains/ends-with selection is the
+generated module's `family()` entry.
 
 ---
 

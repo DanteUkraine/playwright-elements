@@ -1,6 +1,6 @@
 {
   "name": "@playwright-elements/testids",
-  "version": "1.0.1",
+  "version": "2.0.0-rc1",
   "description": "Zero-dependency, type-safe test ID generation for Playwright and beyond.",
   "type": "commonjs",
   "main": "lib/index.js",
@@ -20,28 +20,36 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
-    "./builder": {
-      "types": "./lib/builder.d.ts",
-      "default": "./lib/builder.js"
-    },
-    "./selectors": {
-      "types": "./lib/selectors.d.ts",
-      "default": "./lib/selectors.js"
-    },
     "./strippable": {
       "types": "./lib/strippable.d.ts",
       "default": "./lib/strippable.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./stamp": {
+      "types": "./lib/stamp.d.ts",
+      "default": "./lib/stamp.js"
+    },
+    "./macro": {
+      "types": "./lib/macro.d.ts",
+      "default": "./lib/macro.js"
+    },
+    "./vite": {
+      "types": "./lib/vite/index.d.ts",
+      "default": "./lib/vite/index.js"
+    },
+    "./esbuild": {
+      "types": "./lib/esbuild/index.d.ts",
+      "default": "./lib/esbuild/index.js"
+    }
   },
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && chmod +x lib/cli/generate-registry.js",
     "clean": "tsc --build --clean tsconfig.build.json",
     "test:unit": "npx playwright test --config=playwright.unit.config.ts",
-    "ci:check-purity": "node -e \"const b=Object.keys(require.cache).length;require('./lib/builder');const a=Object.keys(require.cache).length;if(a-b!==2){console.error('Expected 2 modules, loaded '+(a-b));process.exit(1)}else{console.log('Purity OK: 2 modules loaded')}\""
+    "ci:check-purity": "node -e \"const b=Object.keys(require.cache).length;require('./lib/builder');const a=Object.keys(require.cache).length;if(a-b!==3){console.error('Expected 3 modules, loaded '+(a-b));process.exit(1)}else{console.log('Purity OK: 3 modules loaded')}\""
   },
   "repository": {
     "type": "git",
@@ -65,6 +73,18 @@
   "devDependencies": {
     "@playwright/test": "^1.62.1",
     "@types/node": "^20.11.0",
+    "esbuild": "^0.28.2",
     "typescript": "^6.0.3"
+  },
+  "bin": {
+    "generate-registry": "./lib/cli/generate-registry.js"
+  },
+  "peerDependencies": {
+    "typescript": ">=5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
   }
 }
