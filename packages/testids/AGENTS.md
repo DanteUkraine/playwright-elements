@@ -77,6 +77,11 @@ browser; `test/adapter-esbuild.spec.ts` drives the esbuild adapter's hooks on a 
 React. `test/cli-generate.spec.ts` runs the shipped bin (`lib/cli/generate-registry.js`) against
 temp projects.
 
+The four task guides live in `docs/`: `declarations.md` (what a declaration is and the path and
+key rules), `build.md` (mode, lane, the `PE_TESTIDS` matrix and what ships), `cli.md` (the
+generator, its flags and exit codes) and `migration-v2.md` (a 1.x tree to 2.0). The package README
+is the contract; these guides explain it, so a change lands in both or in neither.
+
 ## Diagnostics
 
 Every code carries `file:line:col` and a fix in one line. The catalogue is fixed: a new code is

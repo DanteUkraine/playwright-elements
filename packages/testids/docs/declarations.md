@@ -1,0 +1,106 @@
+# Write a declaration
+
+A **declaration** is the place in your source where a test ID is written once. There are three
+forms, one per lane, and a project uses exactly one lane:
+
+| Lane | You write | The build does |
+|---|---|---|
+| JSX, macro mode | `{...testIdProps('board.header')}` | removes the spread before JSX lowering |
+| templates, runtime mode | `testIds.value(stampId('board.header'))` | nothing |
+| no framework, runtime mode | `testIds.props(stampId('board.header'))` | nothing |
+
+An **stamp** is the object a declaration produces (`stampId`, `stampProps`), and the **generated
+module** is the file `generate-registry` writes so tests can import `ids` and `selectors`.
+
+## Write the first one
+
+```tsx
+// src/components/BoardHeader.tsx
+export function BoardHeader() {
+  return <header {...testIdProps('board.header')}>Board</header>
+}
+```
+
+A declaration is the ID inside the call, never the attribute: `data-testid="board.header"` is a
+build error (`RAW_ATTRIBUTE`), because an attribute written by hand cannot be proven unique or
+removed.
+
+## Declare one ID per repeat
+
+A keyed declaration takes a second argument: a value that is different per instance.
+
+```tsx
+export function WatchlistRow({ rowId, symbol }: { rowId: string; symbol: string }) {
+  return <li {...testIdProps('watchlist.row', rowId)}>{symbol}</li>
+}
+```
+
+The key must be a `string`-typed local that is live at the declaration - a parameter or a `const`
+declared above the element. A property read (`row.symbol`) or a number is refused
+(`MACRO_KEY_FORM`, `MACRO_KEY_TYPE`); compute it into a `const` first:
+
+```tsx
+const rowId = String(row.symbol)
+```
+
+The value that reaches the DOM is `pe1.<path>@<len>:<key>`; the unkeyed form is
+`pe1.<path>`. Both are what `parseStampValue` reads back.
+
+## Follow the path grammar
+
+A path is dot-separated lowercase ASCII:
+
+```text
+board.header
+watchlist.row
+checkout.address.billing   accepted
+Board.Header               refused: uppercase
+board..header              refused: empty segment
+__proto__                  refused: reserved segment
+board.header.title         refused: board.header is already a leaf
+```
+
+Four rules, all enforced at build time and by the generator:
+
+1. Every segment is lowercase ASCII with digits, `-` and `_`.
+2. `__proto__`, `constructor` and `prototype` are reserved and refused.
+3. One path is either a leaf or a branch, never both: `board.header` and `board.header.title`
+   cannot coexist.
+4. One declaration site per path **in the whole project**, whichever lane writes it. Two files
+   that declare `board.header` are `DUPLICATE_PATH`, not last-one-wins.
+
+File names, line numbers and render order never affect the value: move the component and the ID
+stays the same.
+
+## See what the declaration becomes
+
+```bash
+npx generate-registry generate   # writes src/testIds/registry.generated.ts
+```
+
+```ts
+import { ids, selectors } from '../testIds/registry.generated'
+
+await page.locator(selectors.board.header).click()
+const header: TestId<'board.header'> = ids.board.header
+```
+
+Keyed paths get a function instead of a value: `ids.watchlist.row(rowId)` and
+`selectors.watchlist.row.exact(rowId)`; `selectors.watchlist.row.family()` matches every instance
+of the path.
+
+## Check it worked
+
+Run the generator, then the gate:
+
+```bash
+npx generate-registry check   # exit 0 when the module matches the source
+```
+
+Open DevTools in dev and look at the element - a keyed row shows
+
+```html
+<li data-testid="pe1.watchlist.row@4:AAPL">AAPL</li>
+```
+
+A production build shows no `data-testid` at all, and no `pe1.` string in the chunks.
