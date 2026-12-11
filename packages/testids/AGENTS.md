@@ -60,6 +60,11 @@ loads each adapter and fails if it pulls a `vite`, `esbuild`, `react` or `@vitej
 - **A build strips whatever `--mode` says.** `PE_TESTIDS=on` is the only way to keep attributes
   in a build; `PE_TESTIDS=off` strips in dev. The four-cell grid is a test
   (`test/adapter-macro.spec.ts`), not a claim.
+- **The README is the contract, and it is frozen.** `test/readme.contract.md` is the same bytes,
+  and `npm run ci:check-readme-identity` compares them: an edit to the README has to edit the
+  snapshot in the same commit, so a contract change is visible in the diff instead of arriving
+  inside a code change. `node test/ci/check-readme-identity.mjs <brief>` checks the README
+  against a brief that carries the Appendix A markers.
 - **The artifact scan is the last line of defence, not the first.** `setAttribute('data-testid',
   …)`, `dataset.testid = …` and markup strings are refused at analysis time (`RAW_ATTRIBUTE`).
 
