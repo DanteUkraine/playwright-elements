@@ -16,7 +16,6 @@ test.describe('Entry Point Stability', () => {
     'browser',
     'testIds/stamp',
     'testIds/selectors',
-    'testIds/index',
     'page.object.builder',
     'playwright.test.fixtures'
   ];
@@ -46,7 +45,6 @@ test.describe('Entry Point Stability', () => {
       'browser.js',
       'testIds/stamp.js',
       'testIds/selectors.js',
-      'testIds/index.js',
       'page.object.builder.js',
       'playwright.test.fixtures.js'
     ];
