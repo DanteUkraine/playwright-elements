@@ -88,6 +88,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      # Before npm ci: bun writes a bun-shaped node_modules, and npm ci replaces
+      # it wholesale. The check is that the committed lock still matches the
+      # manifest - a lock that predates a dependency makes every Bun lane dirty.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Bun lockfile is frozen
+        run: bun install --frozen-lockfile
       - uses: actions/setup-node@v6
         with:
           node-version: '22'
