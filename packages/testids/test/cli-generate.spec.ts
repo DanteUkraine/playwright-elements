@@ -286,3 +286,17 @@ test('the generated module starts with the header the analyzer recognizes', () =
   // of the string in the analyzer drifted once and silently stopped matching.
   expect(text.startsWith(modelHeader)).toBe(true);
 });
+
+test('--format json reports the same relative coordinates the text mode prints', () => {
+  const dir = project({
+    'ids.ts': "import { stampId } from '@playwright-elements/testids/stamp';\nconst name = 'board.header';\nexport const header = stampId(name);\n",
+    'shim.d.ts': SHIM,
+  });
+  const text = run(dir, ['generate']);
+  expect(text.stderr).toContain('ids.ts:3:23 [MACRO_PATH_NOT_LITERAL]');
+  const json = run(dir, ['generate', '--format', 'json']);
+  const parsed = JSON.parse(json.stderr) as Array<{ location: string; code: string }>;
+  expect(parsed[0].location).toBe('src/ids.ts:3:23');
+  expect(parsed[0].location.startsWith('/')).toBe(false);
+  expect(parsed[0].code).toBe('MACRO_PATH_NOT_LITERAL');
+});

@@ -49,15 +49,23 @@ export function printDiagnostics(
   format: 'text' | 'json',
   root: string,
 ): void {
-  if (format === 'json') {
-    process.stderr.write(JSON.stringify(sortedDiagnostics(diagnostics)) + '\n');
-    return;
-  }
   const relativize = (loc: string): string =>
     isAbsolute(loc) ? relative(root, loc).split(sep).join('/') : loc;
-  const lines = sortedDiagnostics(diagnostics).map((issue) => {
-    const location = issue.location ? relativize(issue.location) : 'registry';
-    const related = issue.related ? ` (see ${relativize(issue.related)})` : '';
+  // One shape for both formats: a consumer that parses the JSON must see the
+  // same `src/ids.ts:3:23` the text mode prints, or two tools disagree about the
+  // same diagnostic.
+  const rendered = sortedDiagnostics(diagnostics).map((issue) => ({
+    ...issue,
+    location: issue.location ? relativize(issue.location) : issue.location,
+    related: issue.related ? relativize(issue.related) : issue.related,
+  }));
+  if (format === 'json') {
+    process.stderr.write(JSON.stringify(rendered) + '\n');
+    return;
+  }
+  const lines = rendered.map((issue) => {
+    const location = issue.location ?? 'registry';
+    const related = issue.related ? ` (see ${issue.related})` : '';
     return `${location} [${issue.code}] ${issue.message}${related}`;
   });
   process.stderr.write(lines.join('\n') + '\n');
