@@ -1,6 +1,8 @@
 import { devices, PlaywrightTestConfig } from '@playwright/test';
 
 const config: PlaywrightTestConfig = {
+    // Its own output directory: the root suite deletes `test-results` on start.
+    outputDir: '../test-results/integration',
     timeout: 45_000,
     expect: {
         timeout: 15_000
