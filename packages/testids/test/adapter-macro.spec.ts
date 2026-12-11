@@ -13,6 +13,7 @@ import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { testIdsPlugin } from '../src/vite/index';
 import { prepareFixture, prepareToolchain } from './toolchain';
 
@@ -150,6 +151,47 @@ test('a production build removes the attribute and the codec', async () => {
   const text = chunks(app.dir);
   expect(text).not.toContain('data-testid');
   expect(text).not.toContain('pe1.');
+});
+
+/**
+ * The same fixture, built through Vite's JS API with the plugin as an object
+ * and no config file. The config-driven builds above run the plugin inside
+ * Vite's bundled config, so a coverage dump cannot attribute their lines; this
+ * one runs every hook in this process, and the verdict has to be identical.
+ */
+test('the plugin object builds without a config file and strips the same way', async () => {
+  test.setTimeout(120_000);
+  const app = fixture();
+  const toolchain = join(prepareToolchain(), 'node_modules');
+  const load = async <T>(file: string): Promise<T> => (await import(pathToFileURL(file).href)) as T;
+  const vite = await load<{ build: (config: Record<string, unknown>) => Promise<unknown> }>(
+    join(toolchain, 'vite', 'dist', 'node', 'index.js'),
+  );
+  const react = await load<{ default: () => Record<string, unknown> }>(
+    join(toolchain, '@vitejs', 'plugin-react', 'dist', 'index.js'),
+  );
+  // Empty means unset everywhere in this suite (`build()` passes it the same
+  // way), so the restore needs no branch.
+  const saved = process.env.PE_TESTIDS;
+  process.env.PE_TESTIDS = '';
+  try {
+    await vite.build({
+      root: app.dir,
+      configFile: false,
+      logLevel: 'error',
+      plugins: [testIdsPlugin(), react.default()],
+    });
+  } finally {
+    process.env.PE_TESTIDS = saved ?? '';
+  }
+  // The build really produced the app, and the strip really happened: the
+  // fixture's own text is in the chunk, the attribute and the codec are not.
+  expect(existsSync(join(app.dir, 'dist', 'index.html'))).toBe(true);
+  const text = chunks(app.dir);
+  expect(text).toContain('Board');
+  expect(text).not.toContain('data-testid');
+  expect(text).not.toContain('pe1.');
+  expect(await domOf(app.dir)).toEqual([]);
 });
 
 test('PE_TESTIDS=on keeps the values the stamps declare', async () => {

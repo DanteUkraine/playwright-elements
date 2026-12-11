@@ -1051,9 +1051,16 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   /**
    * The module name a graph id denotes INSIDE this package (`…/lib/stamp.js` ->
    * `stamp`), in whichever installed copy the module lives.
+   *
+   * The file has to EXIST. A bundler also hands out ids that merely look like
+   * paths - Vite's own `modulepreload-polyfill` arrives as
+   * `../../<repo>/packages/testids/vite/modulepreload-polyfill.js`, which
+   * walks up to this package's manifest and would be read as the codec. It is
+   * Vite's module, not ours, and no file answers at that path.
    */
   const ownModuleName = (id: string): string | undefined => {
     const file = graphFile(id);
+    if (!existsSync(file)) return undefined;
     const root = packageRootOf(file);
     if (root === undefined) return undefined;
     const name = moduleNameIn(root, file);
