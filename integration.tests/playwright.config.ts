@@ -3,7 +3,11 @@ import { devices, PlaywrightTestConfig } from '@playwright/test';
 const config: PlaywrightTestConfig = {
     // Its own output directory: the root suite deletes `test-results` on start.
     outputDir: '../test-results/integration',
-    timeout: 45_000,
+    // One test deliberately asserts a NEGATIVE matcher, so it waits out the
+    // full 15 s expect timeout after its navigation. On a cold Windows runner
+    // Firefox needs more than the old 45 s for navigation + that wait and the
+    // test failed on the budget, not on the assertion.
+    timeout: 90_000,
     expect: {
         timeout: 15_000
     },
