@@ -125,3 +125,89 @@ test('the forwarding helper is pinned to the lane, not left to process.env', asy
   const stripping = await app.load(join(app.dir, 'src', 'panel.tsx'));
   expect(stripping?.contents).toContain('omitTestIdAttribute(rest, void 0, true)');
 });
+
+test('a real esbuild build: the E2E lane ships the values, the stripping lane ships nothing', async () => {
+  const { build } = await import('esbuild');
+  const bundle = async (app: Harness): Promise<string> => {
+    const result = await build({
+      absWorkingDir: app.dir,
+      entryPoints: ['src/view.tsx'],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'neutral',
+      jsx: 'transform',
+      jsxFactory: 'h',
+      logLevel: 'silent',
+      alias: { '@playwright-elements/testids/stamp': resolve(__dirname, '..', 'lib', 'stamp.js') },
+      plugins: [testIdsPlugin()],
+    });
+    return result.outputFiles[0].text;
+  };
+  const app = harness();
+  const stripped = await bundle(app);
+  // The attribute name and the codec are absent from the artifact, not just the DOM.
+  expect(stripped).not.toContain('pe1.');
+  const on = harness();
+  process.env.PE_TESTIDS = 'on';
+  try {
+    const kept = await bundle(on);
+    expect(kept).toContain('pe1.');
+  } finally {
+    delete process.env.PE_TESTIDS;
+  }
+});
+
+test('a real esbuild build fails on a diagnostic, with the coordinates in the error', async () => {
+  const { build } = await import('esbuild');
+  const app = harness();
+  writeFileSync(join(app.dir, 'src', 'second.tsx'), "import { h } from './h';\n\nexport const second = () => <footer {...testIdProps('board.header')}>x</footer>;\n");
+  await expect(
+    build({
+      absWorkingDir: app.dir,
+      entryPoints: ['src/view.tsx'],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      jsx: 'transform',
+      jsxFactory: 'h',
+      logLevel: 'silent',
+      alias: { '@playwright-elements/testids/stamp': resolve(__dirname, '..', 'lib', 'stamp.js') },
+      plugins: [testIdsPlugin()],
+    }),
+  ).rejects.toThrow(/view\.tsx:\d+:\d+ \[DUPLICATE_PATH\] the semantic path "board\.header" is declared more than once/);
+});
+
+test('the bundled tree carries the stamp props in the E2E lane and drops them in the strip lane', async () => {
+  const { build } = await import('esbuild');
+  const bundleToFile = async (app: Harness, name: string): Promise<string> => {
+    const result = await build({
+      absWorkingDir: app.dir,
+      entryPoints: ['src/view.tsx'],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'neutral',
+      jsx: 'transform',
+      jsxFactory: 'h',
+      logLevel: 'silent',
+      alias: { '@playwright-elements/testids/stamp': resolve(__dirname, '..', 'lib', 'stamp.js') },
+      plugins: [testIdsPlugin()],
+    });
+    const file = join(app.dir, name);
+    writeFileSync(file, result.outputFiles[0].text);
+    return file;
+  };
+  const app = harness();
+  const stripped = await import(/* @vite-ignore */ `${await bundleToFile(app, 'stripped.mjs')}?v=${Date.now()}`);
+  expect(JSON.stringify(stripped.view('AAPL'))).not.toContain('data-testid');
+  const on = harness();
+  process.env.PE_TESTIDS = 'on';
+  try {
+    const kept = await import(/* @vite-ignore */ `${await bundleToFile(on, 'kept.mjs')}?v=${Date.now()}`);
+    expect(JSON.stringify(kept.view('AAPL'))).toContain('data-testid');
+    expect(JSON.stringify(kept.view('AAPL'))).toContain('pe1.watchlist.row@4:AAPL');
+  } finally {
+    delete process.env.PE_TESTIDS;
+  }
+});
