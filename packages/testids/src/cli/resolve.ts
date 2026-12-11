@@ -9,7 +9,7 @@
 
 import { resolve } from 'node:path';
 import type { Ts } from './tsload';
-import { DECLARATION_MODULES } from './model';
+import { DECLARATION_MODULES } from '../analyze/model';
 
 type Node = import('typescript').Node;
 type Expression = import('typescript').Expression;

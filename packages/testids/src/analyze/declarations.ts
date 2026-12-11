@@ -15,9 +15,9 @@
 
 import { relative, resolve } from 'node:path';
 import { legacyTestIdPathToValue } from './legacy-value';
-import type { Ts } from './tsload';
-import type { Diagnostic } from './diagnostics';
-import { makeHelperResolver, unwrapped } from './resolve';
+import type { Ts } from '../cli/tsload';
+import type { Diagnostic } from '../cli/diagnostics';
+import { makeHelperResolver, unwrapped } from '../cli/resolve';
 import {
   RESERVED_SEGMENTS,
   isIdentifierSegment,

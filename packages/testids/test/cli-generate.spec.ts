@@ -11,7 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { GENERATOR_HEADER as modelHeader } from '../lib/cli/model';
+import { GENERATOR_HEADER as modelHeader } from '../lib/analyze/model';
 
 const BIN = resolve(__dirname, '../lib/cli/generate-registry.js');
 

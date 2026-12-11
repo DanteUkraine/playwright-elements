@@ -54,11 +54,11 @@ import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { makeHelperResolver, unwrapped } from '../cli/resolve';
-import { DECLARATION_MODULES, GENERATOR_HEADER } from '../cli/model';
+import { DECLARATION_MODULES, GENERATOR_HEADER } from '../analyze/model';
 import { resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { encodeStampValue, STAMP_VALUE_PREFIX, TEST_ID_MACRO_NAME } from '../stamp';
-import { analyzeProject } from '../cli/analyze';
+import { analyzeProject } from '../analyze/declarations';
 import { analyzeDomWrites } from '../cli/dom-writes';
 import { analyzeStamps, dedupeStamps, findSpreadMutation, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
 import type { Diagnostic } from '../cli/diagnostics';
@@ -70,7 +70,7 @@ import { applyMapSanitizing, sanitizeInlineMaps, type MapLike } from './maps';
 import { pathKey } from './paths';
 import { makeCarriesTestId, makeGeneratedRegistryRoot, makeHandwrittenRegistryChecker, makeStampProver, plainDataValue, rootIdentifierOf, staticKeyName } from './prove';
 import { makeCanonical } from './symbols';
-import { legacyTestIdPathToValue } from '../cli/legacy-value';
+import { legacyTestIdPathToValue } from '../analyze/legacy-value';
 
 export { sanitizeInlineMaps } from './maps';
 

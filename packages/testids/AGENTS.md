@@ -34,8 +34,10 @@ src/
   strippable.ts     omitTestIdAttribute, testIds, TEST_IDS_ENABLED
   attribute.ts      the attribute constant
   macro.ts          the ambient testIdProps declaration (/macro)
+  analyze/          the 1.x declaration analysis (declarations, legacy-value, model);
+                    only LEGACY_DECLARATION needs it
   cli/              node-only: program, scan, stamps (analyzer), stamp-calls, dom-writes,
-                    render-stamps, emit, header, diagnostics, tsload
+                    render-stamps, emit, header, diagnostics, tsload, resolve
   vite/             the Vite adapter (index.ts) and the shared transform (macro.ts), plus
                     the pure helpers it splits into (prove, expand, maps, html, paths, ...)
   esbuild/          the esbuild adapter over ../vite/macro

@@ -58,7 +58,7 @@ export const DECLARATION_MODULES = new Set([
  * spelled again: the analyzer recognises a generated module by this exact
  * string, so a second copy is a copy that can drift away from the writer.
  */
-export { GENERATOR_HEADER } from './header';
+export { GENERATOR_HEADER } from '../cli/header';
 
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 export const RESERVED_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
