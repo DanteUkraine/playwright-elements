@@ -262,7 +262,7 @@ Macro mode fails the build — it does not warn — when:
 
 | Entry | Exports |
 |---|---|
-| `/stamp` | `stampId`, `stampProps`, `stampSelector`, `stampExactSelector`, `stampFamilySelector`, `parseStampValue`, `encodeStampValue`, `validateStampPath`, `validateStampKey`, `isStampPath`, duplicate probes, `STAMP_VALUE_PREFIX`, `STAMP_KEY_SEPARATOR`, `STAMP_RESERVED_SEGMENTS`, `TEST_ID_MACRO_NAME`, types `TestId` / `StampKeyArgument` / `ParsedStamp` |
+| `/stamp` | `stampId`, `stampProps`, `stampSelector`, `stampExactSelector`, `stampFamilySelector`, `parseStampValue`, `encodeStampValue`, `validateStampPath`, `validateStampKey`, `isStampPath`, `findDuplicateStamps`, `findDuplicateStampValues`, `assertNoDuplicateStamps`, `STAMP_VALUE_PREFIX`, `STAMP_KEY_SEPARATOR`, `STAMP_RESERVED_SEGMENTS`, `TEST_ID_MACRO_NAME`, types `TestId` / `StampKeyArgument` / `ParsedStamp` |
 | `/strippable` | `omitTestIdAttribute`, `testIds`, `TEST_IDS_ENABLED` |
 | `/macro` | the ambient `testIdProps` (types only) |
 | `/vite`, `/esbuild` | `testIdsPlugin` |

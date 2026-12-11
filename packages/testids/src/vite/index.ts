@@ -72,7 +72,6 @@ import { makeCarriesTestId, makeGeneratedRegistryRoot, makeHandwrittenRegistryCh
 import { makeCanonical } from './symbols';
 import { legacyTestIdPathToValue } from '../analyze/legacy-value';
 
-export { sanitizeInlineMaps } from './maps';
 
 /** Options for {@link testIdsPlugin}. */
 export interface TestIdsPluginOptions {

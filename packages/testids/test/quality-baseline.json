@@ -1,0 +1,9 @@
+{
+  "$comment": "Ratchet for test/ci/check-test-traceability.sh and test/ci/check-no-skip.sh. Entries here are KNOWN gaps, not permissions: they may only shrink. Adding an entry requires a reviewer to accept an untested public element or a conditional skip. When an element becomes tested, remove it here in the same commit - both guards fail on a stale baseline.",
+  "untested": [
+    "code:SIDE_EFFECT",
+    "code:TESTID_IN_BUSINESS_CODE",
+    "code:UNSAFE_STAMP"
+  ],
+  "conditionalSkips": {}
+}

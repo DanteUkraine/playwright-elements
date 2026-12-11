@@ -8,7 +8,7 @@
 
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { GENERATOR_HEADER as modelHeader } from '../lib/analyze/model';
@@ -21,9 +21,9 @@ interface Result {
   stderr: string;
 }
 
-const run = (cwd: string, args: string[]): Result => {
+const run = (cwd: string, args: string[], bin = BIN): Result => {
   try {
-    const stdout = execFileSync(process.execPath, [BIN, ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const stdout = execFileSync(process.execPath, [bin, ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     return { status: 0, stdout, stderr: '' };
   } catch (error) {
     const failed = error as { status?: number; stdout?: string; stderr?: string };
@@ -299,4 +299,72 @@ test('--format json reports the same relative coordinates the text mode prints',
   expect(parsed[0].location).toBe('src/ids.ts:3:23');
   expect(parsed[0].location.startsWith('/')).toBe(false);
   expect(parsed[0].code).toBe('MACRO_PATH_NOT_LITERAL');
+});
+
+test('the CLI diagnostic codes: arguments, project, sources, syntax', () => {
+  const dir = project({ 'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`) });
+  const argumentsRun = run(dir, ['generate', '--attribute', 'Foo']);
+  expect(argumentsRun.status).toBe(2);
+  expect(argumentsRun.stderr).toContain('[ARGUMENTS]');
+  const projectRun = run(dir, ['generate', '--project', 'missing.json']);
+  expect(projectRun.status).toBe(2);
+  expect(projectRun.stderr).toContain('[TSCONFIG]');
+  const empty = project({});
+  const sources = run(empty, ['generate']);
+  expect(sources.status).toBe(2);
+  expect(sources.stderr).toContain('[NO_SOURCES]');
+  const broken = project({ 'Broken.tsx': 'export const = ;\n' });
+  const syntax = run(broken, ['generate']);
+  expect(syntax.status).toBe(2);
+  expect(syntax.stderr).toContain('[SYNTAX]');
+});
+
+test('the writer refuses an unsafe, escaping or unowned output', () => {
+  // A second source keeps the project scannable when the output path is an input:
+  // the CLI excludes the output from the scan, and App.tsx alone would leave none.
+  const dir = project({
+    'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`),
+    'other.ts': 'export const other = 1;\n',
+  });
+  // An output that is not a regular file is refused before anything is written.
+  const input = run(dir, ['generate', '--out', 'src']);
+  expect(input.status).toBe(2);
+  expect(input.stderr).toContain('[UNSAFE_OUTPUT]');
+  const outside = run(dir, ['generate', '--out', '../outside/ids.ts']);
+  expect(outside.status).toBe(2);
+  expect(outside.stderr).toContain('[PATH_OUTSIDE_ROOT]');
+  mkdirSync(join(dir, 'src', 'testIds'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts'), 'export const ids = {};\n');
+  const unowned = run(dir, ['generate']);
+  expect(unowned.status).toBe(2);
+  expect(unowned.stderr).toContain('[UNOWNED_OUTPUT]');
+});
+
+test('a held lock is exit 3 with OUTPUT_LOCKED', () => {
+  const dir = project({ 'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`) });
+  mkdirSync(join(dir, 'src', 'testIds'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts.lock'), '');
+  const result = run(dir, ['generate']);
+  expect(result.status).toBe(3);
+  expect(result.stderr).toContain('[OUTPUT_LOCKED]');
+  expect(existsSync(join(dir, 'src', 'testIds', 'registry.generated.ts'))).toBe(false);
+});
+
+test('without TypeScript installed the CLI exits 2 with TYPESCRIPT_MISSING', () => {
+  // The bin resolves `typescript` from its own location, so a copy of lib/ outside
+  // the repository (where node cannot walk up into node_modules) is the consumer
+  // that has the package but not the optional peer.
+  const dir = mkdtempSync(join(tmpdir(), 'pe-no-ts-'));
+  dirs.push(dir);
+  cpSync(resolve(__dirname, '../lib'), join(dir, 'lib'), { recursive: true });
+  mkdirSync(join(dir, 'app', 'src'), { recursive: true });
+  writeFileSync(
+    join(dir, 'app', 'tsconfig.json'),
+    JSON.stringify({ compilerOptions: { strict: true, noEmit: true, types: [] }, include: ['src'] }),
+  );
+  writeFileSync(join(dir, 'app', 'src', 'App.tsx'), "export const A = () => <header {...testIdProps('a.b')}>x</header>;\n");
+  const result = run(join(dir, 'app'), ['generate'], join(dir, 'lib', 'cli', 'generate-registry.js'));
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain('[TYPESCRIPT_MISSING]');
+  expect(result.stderr).toContain('npm install -D typescript');
 });

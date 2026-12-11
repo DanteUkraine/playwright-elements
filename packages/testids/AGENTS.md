@@ -77,6 +77,26 @@ browser; `test/adapter-esbuild.spec.ts` drives the esbuild adapter's hooks on a 
 React. `test/cli-generate.spec.ts` runs the shipped bin (`lib/cli/generate-registry.js`) against
 temp projects.
 
+## Diagnostics
+
+Every code carries `file:line:col` and a fix in one line. The catalogue is fixed: a new code is
+a new public name, and `check-docs-coverage` fails when one is undocumented.
+
+| Code | Meaning |
+|---|---|
+| `MACRO_NON_DOM`, `MACRO_NOT_LAST`, `MACRO_ALIAS`, `MACRO_SHADOWED`, `MACRO_MULTIPLE`, `MACRO_CALL_POSITION` | the stamp is in an unsupported position |
+| `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS` | the path is not a well-formed literal |
+| `MACRO_KEY_FORM`, `MACRO_KEY_TYPE`, `MACRO_KEY_BINDING` | the key is not a string-typed binding live at the stamp |
+| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT`, `MACRO_OUT_OF_PROJECT` | app code pulled the runtime or the registry into the browser graph, or the stamp is outside every tsconfig |
+| `RAW_ATTRIBUTE`, `UNSAFE_SPREAD` | a hand-written attribute (JSX, `setAttribute`, `dataset`, a markup string), or an unwrapped opaque spread |
+| `SIDE_EFFECT`, `TESTID_IN_BUSINESS_CODE` | emitted by the 1.x strict lane only; the macro lane cannot produce them (known gap in the traceability baseline) |
+| `RETAINED_ATTRIBUTE`, `RETAINED_TEST_ID`, `UNANALYZED_MODULE` | a production artifact still carries the attribute, a value, or a module the scan could not read |
+| `DUPLICATE_PATH`, `DUPLICATE_VALUE`, `DUPLICATE_KIND`, `LEAF_AND_GROUP` | the registry cannot be generated unambiguously |
+| `LEGACY_DECLARATION`, `DECLARATION_GRAMMAR`, `DECLARATION_PATH`, `DECLARATION_TYPE`, `DECLARATION_SCOPE`, `DUPLICATE_OPTION`, `UNKNOWN_OPTION` | 1.x declarations still in the tree, with the grammar they must become |
+| `DANGLING_REFERENCE`, `UNSAFE_STAMP` | the transform left a read of a removed name, or a 1.x stamp form the strict lane refused |
+| `OUT_OF_DATE`, `UNOWNED_OUTPUT`, `UNSAFE_OUTPUT`, `PATH_OUTSIDE_ROOT`, `OUTPUT_LOCKED` | the writer refused, or `check` found drift |
+| `ARGUMENTS`, `UNKNOWN_OPTION`, `NO_SOURCES`, `SYNTAX`, `TSCONFIG`, `TYPESCRIPT_MISSING`, `IO` | the CLI could not start the analysis |
+
 ## CLI contract
 
 `generate-registry generate | check`, flags `--project`, `--out`, `--attribute`, `--format`,

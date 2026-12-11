@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { analyzeStamps, dedupeStamps, findSpreadMutation, validateStamps, type StampRecord } from '../lib/cli/stamps';
+import { parseJsxModule, transformMacroModule } from '../lib/vite/macro';
 
 const stamp = (path: string, location: string): StampRecord => ({ path, dynamic: false, location });
 
@@ -1436,4 +1437,14 @@ const source: { attrs?: Record<string, string> } = { attrs: undefined };
 const { attrs = props } = source;
 ;(attrs as Record<string, string>)[key] = "undefined-member";`))).toEqual(['UNSAFE_SPREAD']);
   });
+});
+
+test('a stamp in a file no tsconfig includes is MACRO_OUT_OF_PROJECT', () => {
+  const code = "export const A = () => <header {...testIdProps('board.header')}>x</header>;\n";
+  const file = '/virtual/App.tsx';
+  const sourceFile = parseJsxModule(ts, file, code);
+  const result = transformMacroModule(ts, code, file, 'data-testid', true, sourceFile, undefined, false);
+  expect(result.errors.map((error) => error.code)).toEqual(['MACRO_OUT_OF_PROJECT']);
+  expect(result.errors[0].location).toBe('/virtual/App.tsx:1:36');
+  expect(result.errors[0].message).toContain('no tsconfig of this project includes');
 });
