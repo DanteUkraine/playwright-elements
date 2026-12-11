@@ -6,8 +6,14 @@
     {
       "name": "vite adapter",
       "prefix": "packages/testids/src/vite/",
-      "min": 37,
-      "target": 40
+      "min": 65,
+      "target": 68
+    },
+    {
+      "name": "esbuild adapter",
+      "prefix": "packages/testids/lib/esbuild/",
+      "min": 98,
+      "target": 99
     },
     {
       "name": "cli (generate-registry)",
@@ -17,14 +23,14 @@
     },
     {
       "name": "runtime modules",
-      "prefix": "packages/testids/src/",
+      "prefix": "packages/testids/lib/",
       "exclude": [
-        "packages/testids/src/cli/",
-        "packages/testids/src/vite/",
-        "packages/testids/src/analyze/"
+        "packages/testids/lib/cli/",
+        "packages/testids/lib/vite/",
+        "packages/testids/lib/analyze/"
       ],
-      "min": 58,
-      "target": 60
+      "min": 74,
+      "target": 78
     }
   ]
 }
