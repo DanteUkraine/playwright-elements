@@ -82,3 +82,18 @@ jobs:
         run: bun run integration:test
         timeout-minutes: 15
       - run: echo "🍏 This job's status is ${{ job.status }}."
+
+  lint:
+    name: lint (source and test suites)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint the source
+        run: npm run lint
+      - name: Lint the test suites
+        run: npm run lint:tests

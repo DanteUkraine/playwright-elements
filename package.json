@@ -52,7 +52,7 @@
     "prepare": "husky install || exit 0",
     "lint": "npx eslint .",
     "lint:src": "npx eslint src/",
-    "lint:tests": "npx eslint --config eslint.config.tests.cjs test/ integration.tests/",
+    "lint:tests": "npx eslint --config eslint.config.tests.cjs --suppressions-location test/eslint-suppressions.json test/ integration.tests/ packages/testids/test/",
     "lint:all": "npm run lint:src && npm run lint:tests",
     "ci:check-entry-points": "bash test/ci/check-entry-points.sh",
     "ci:check-subpath-purity": "bash test/ci/check-subpath-purity.sh",

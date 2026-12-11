@@ -206,13 +206,13 @@ test.describe('DOM duplicate check', () => {
       { value: 'pe1.watchlist.row@4:AAPL', path: 'watchlist.row', key: 'AAPL', count: 2 },
     ]);
     expect(() => assertNoDuplicateStamps(root)).toThrow(/duplicate test ID stamp/);
-    try {
-      assertNoDuplicateStamps(root);
-    } catch (error) {
-      const message = String(error);
-      expect(message).toContain('"pe1.watchlist.root" (path "watchlist.root") rendered 2 times');
-      expect(message).toContain('"pe1.watchlist.row@4:AAPL" (path "watchlist.row", key "AAPL") rendered 2 times');
-    }
+    // Unconditional: each fragment has to appear in the thrown message, so a
+    // message that stops naming the second value fails here rather than being
+    // skipped because the throw happened elsewhere.
+    expect(() => assertNoDuplicateStamps(root)).toThrow(/"pe1\.watchlist\.root" \(path "watchlist\.root"\) rendered 2 times/);
+    expect(() => assertNoDuplicateStamps(root)).toThrow(
+      /"pe1\.watchlist\.row@4:AAPL" \(path "watchlist\.row", key "AAPL"\) rendered 2 times/,
+    );
   });
 
   test('passes when every stamp value is unique (same symbol in two lists needs list identity)', () => {
