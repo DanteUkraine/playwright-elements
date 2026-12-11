@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.21.0-rc1] - 2026-12-10
+
+### 💥 Breaking changes
+
+The root package follows `@playwright-elements/testids@2.0.0-rc1`, which deletes the 1.x
+declaration API. Nothing in `playwright-elements` re-adds it:
+
+- `sid`, `factory`, `bareFactory`, `ns`, `unsafeId`, `defineTestId`, `defineTestIdScope`,
+  `createStrippableAttribute`, `createTestIds`, `quote`, `testIdValue` and the
+  `testId*Selector` helpers are **gone from the root entry point** as well.
+- `testIdProps` is no longer an exported function: it is the macro (`/macro` in the package,
+  nothing at run time here).
+- `$byTestId` is exact-only; the prefix/contains/ends-with variants were the 1.x selector API.
+
+### 🔧 Changed
+
+- **Dependency:** `@playwright-elements/testids` is `^2.0.0-rc1`. The root re-exports the
+  package's survivors through `./testIds/stamp`, `./testids` (zero-dependency entry) and the
+  main entry (`stampId`, `stampProps`, the three stamp selectors, `omitTestIdAttribute`,
+  `testIds`, `TEST_IDS_ENABLED`, `$byTestId`, `setTestIdAttribute`, `getTestIdAttribute`).
+- **Removed:** the orphan `src/testIds/index.ts` barrel. Nothing imported it: the main entry
+  pulls the three modules directly and `./testids` re-exports the package.
+
+---
+
 ## [2.0.0-rc1] - 2026-12-10
 
 ### 💥 Breaking changes
