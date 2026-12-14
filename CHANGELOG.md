@@ -9,15 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## playwright-elements [2.0.0] - 2026-12-14
 
-The version the release always described. `1.21.0-rc1` carried the same breaking changes as a
-*minor*, which no consumer can upgrade into; nothing shipped under it, so the line starts here.
+The first stable release of this surface. `1.21.0-rc1` and `1.21.0-rc2` did reach the registry, but
+only under the `rc` tag: `latest` has stayed on `1.20.0`. They described these deletions as a
+*minor*, and a minor cannot hold them — under a `^1` range a plain `npm update` would take thirteen
+exports and two subpaths out of a consumer's tree. The stable line therefore starts at 2.0.0;
+`1.21.0` will never be published.
 
 ### 💥 Breaking changes
 
-Same deletions as `1.21.0-rc1` — the 1.x declaration API (`sid`, `factory`, `bareFactory`, `ns`,
-`unsafeId`, `defineTestId`, `defineTestIdScope`, `createStrippableAttribute`, `createTestIds`,
-`quote`, `testIdValue`, the `testId*Selector` helpers), `testIdProps` as a runtime function, and the
-prefix/contains/ends-with variants of `$byTestId`.
+Removed from the root entry point (present in the published `1.20.0`): `sid`, `factory`,
+`bareFactory`, `ns`, `unsafeId`, `isIdFactory`, `createStrippableAttribute`, `createTestIds`,
+`testIdValue`, `testIdProps` as a runtime function, and the four `testId*Selector` helpers.
+Removed from the `exports` map: `./testIds/builder` and `./testIds/selectors`.
 
 ### 🔧 Changed
 
