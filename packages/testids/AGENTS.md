@@ -65,6 +65,11 @@ loads each adapter and fails if it pulls a `vite`, `esbuild`, `react` or `@vitej
   snapshot in the same commit, so a contract change is visible in the diff instead of arriving
   inside a code change. `node test/ci/check-readme-identity.mjs <brief>` checks the README
   against a brief that carries the Appendix A markers.
+- **A path assertion compares `pathKey`, not `path.resolve`.** Every id this package hands to a
+  bundler, and every id it compares, goes through `src/vite/paths.ts` (native realpath, posix
+  separators, 8.3 names resolved). A test that builds its expectation with `path.resolve` passes on
+  Linux and fails on Windows, where the same file is spelled with backslashes and a different drive
+  case: that is exactly how the lane-flag specs went red on `windows-latest`.
 - **The artifact scan is the last line of defence, not the first.** `setAttribute('data-testid',
   …)`, `dataset.testid = …` and markup strings are refused at analysis time (`RAW_ATTRIBUTE`).
 

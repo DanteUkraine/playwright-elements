@@ -10,11 +10,14 @@
 
 import { test, expect } from '@playwright/test';
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { testIdsPlugin } from '../src/vite/index';
+import { pathKey } from '../src/vite/paths';
 
-const lib = resolve(__dirname, '..', 'lib');
-const STRIPPABLE = resolve(lib, 'strippable.js');
+// `pathKey`, not `path.resolve`: the plugin answers in the normalised spelling
+// (realpath, posix separators - see `src/vite/paths.ts`), and a Windows
+// `resolve` spells the same file with backslashes and a different drive case.
+const lib = pathKey(__dirname, '..', 'lib');
+const STRIPPABLE = pathKey(lib, 'strippable.js');
 
 const plugin = () => testIdsPlugin();
 
@@ -33,14 +36,14 @@ const inLane = (value: string | undefined, body: () => void): void => {
 
 test('the stripping lane resolves the flag to the constant', () => {
   inLane(undefined, () => {
-    expect(plugin().resolveId('./flag', STRIPPABLE)).toBe(resolve(lib, 'flag.strip.js'));
-    expect(plugin().resolveId('./flag.js', STRIPPABLE)).toBe(resolve(lib, 'flag.strip.js'));
+    expect(plugin().resolveId('./flag', STRIPPABLE)).toBe(pathKey(lib, 'flag.strip.js'));
+    expect(plugin().resolveId('./flag.js', STRIPPABLE)).toBe(pathKey(lib, 'flag.strip.js'));
   });
 });
 
 test('the E2E lane resolves the flag to the constant that keeps it', () => {
   inLane('on', () => {
-    expect(plugin().resolveId('./flag', STRIPPABLE)).toBe(resolve(lib, 'flag.keep.js'));
+    expect(plugin().resolveId('./flag', STRIPPABLE)).toBe(pathKey(lib, 'flag.keep.js'));
   });
 });
 
@@ -48,7 +51,7 @@ test('only this package\'s own flag import is redirected', () => {
   inLane(undefined, () => {
     // A consumer module that happens to spell `./flag` keeps its own meaning,
     // and this package's other relative imports are left alone.
-    expect(plugin().resolveId('./flag', resolve(__dirname, 'fixtures/consumer.ts'))).toBeNull();
+    expect(plugin().resolveId('./flag', pathKey(__dirname, 'fixtures/consumer.ts'))).toBeNull();
     expect(plugin().resolveId('./stamp', STRIPPABLE)).toBeNull();
     expect(plugin().resolveId('./flag')).toBeNull();
   });
@@ -59,7 +62,7 @@ test('both variants exist and are the constants they claim to be', () => {
     ['flag.strip.js', false],
     ['flag.keep.js', true],
   ] as const) {
-    const path = resolve(lib, file);
+    const path = pathKey(lib, file);
     expect(existsSync(path)).toBe(true);
     expect((require(path) as { TEST_IDS_ENABLED: boolean }).TEST_IDS_ENABLED).toBe(expected);
   }

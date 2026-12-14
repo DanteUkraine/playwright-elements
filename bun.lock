@@ -5,7 +5,7 @@
     "": {
       "name": "playwright-elements",
       "dependencies": {
-        "@playwright-elements/testids": "^2.0.0-rc1",
+        "@playwright-elements/testids": "^2.0.0",
         "lodash.clonedeep": "^4.5.0",
       },
       "devDependencies": {
@@ -47,7 +47,7 @@
     },
     "packages/testids": {
       "name": "@playwright-elements/testids",
-      "version": "2.0.0-rc1",
+      "version": "2.0.0",
       "bin": {
         "generate-registry": "./lib/cli/generate-registry.js",
       },
@@ -58,7 +58,7 @@
         "typescript": "^6.0.3",
       },
       "peerDependencies": {
-        "typescript": ">=5.0.0",
+        "typescript": ">=5.0.0 <7.0.0",
       },
       "optionalPeers": [
         "typescript",

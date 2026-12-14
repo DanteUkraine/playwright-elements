@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { testIdsPlugin, type EsbuildBuild, type EsbuildLoadResult, type EsbuildResolveResult } from '../lib/esbuild/index';
+import { pathKey } from '../src/vite/paths';
 
 const FIXTURE = resolve(__dirname, 'fixtures/no-framework');
 
@@ -148,13 +149,15 @@ test('the forwarding helper is pinned to the lane, not left to process.env', asy
 test('the lane flag resolves to the constant of the lane, and only for this package', async () => {
   const app = harness();
   await app.start();
-  const strippable = resolve(__dirname, '..', 'lib', 'strippable.js');
+  const strippable = pathKey(__dirname, '..', 'lib', 'strippable.js');
   // The stripping lane, then the E2E lane: the module `strippable` imports
   // becomes a constant, so no `process.env` read survives into the artifact.
-  expect(app.resolve('./flag', strippable)).toEqual({ path: resolve(__dirname, '..', 'lib', 'flag.strip.js') });
+  // `pathKey` on the expectations too: the adapter answers in the normalised
+  // spelling, and on Windows `path.resolve` spells the same file differently.
+  expect(app.resolve('./flag', strippable)).toEqual({ path: pathKey(__dirname, '..', 'lib', 'flag.strip.js') });
   process.env.PE_TESTIDS = 'on';
   try {
-    expect(app.resolve('./flag', strippable)).toEqual({ path: resolve(__dirname, '..', 'lib', 'flag.keep.js') });
+    expect(app.resolve('./flag', strippable)).toEqual({ path: pathKey(__dirname, '..', 'lib', 'flag.keep.js') });
   } finally {
     delete process.env.PE_TESTIDS;
   }
