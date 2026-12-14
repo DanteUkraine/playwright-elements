@@ -18,7 +18,3 @@ export const quoted = (value: string): string =>
   JSON.stringify(value).replace(/[\u2028\u2029]/g, (char) =>
     char === '\u2028' ? '\\u2028' : '\\u2029',
   );
-
-export interface RenderOptions {
-  readonly attribute: string;
-}

@@ -7,11 +7,12 @@
  *   testIds.props(stampId('p'))   // { 'data-testid': 'pe1.p' }, or a frozen {}
  *   omitTestIdAttribute(props)    // props unchanged, or a copy without the attribute
  *
- * The flag is a module constant folded by the bundler: `PE_TESTIDS=on|off`
- * overrides in both directions, otherwise `NODE_ENV !== 'production'` decides.
- * A browser bundle has no `process.env` unless the bundler defines it, so in
- * runtime mode the build must define `NODE_ENV` — otherwise the fallback reads
- * "not production" and the attribute ships.
+ * The flag comes from `./flag`. In Node it reads `PE_TESTIDS=on|off` (both
+ * directions override) and falls back to `NODE_ENV !== 'production'`; in a
+ * bundle the adapters resolve `./flag` to `./flag.strip` or `./flag.keep`, so
+ * the artifact carries the lane the build chose as a constant. The environment
+ * alone never decides in a browser: there is no `process` there, and no
+ * `define` survives the `typeof process` guard.
  *
  * Browser-safe, zero-dependency.
  *
@@ -20,13 +21,9 @@
 
 import { DEFAULT_TEST_ID_ATTRIBUTE } from './attribute';
 import type { TestId } from './builder';
+import { TEST_IDS_ENABLED } from './flag';
 
-const ENV: Record<string, string | undefined> | undefined =
-  typeof process !== 'undefined' && process.env ? process.env : undefined;
-
-/** R5 — the active mode, so a consumer can assert on it. */
-export const TEST_IDS_ENABLED: boolean =
-  ENV?.PE_TESTIDS === 'on' ? true : ENV?.PE_TESTIDS === 'off' ? false : ENV?.NODE_ENV !== 'production';
+export { TEST_IDS_ENABLED };
 
 /** R8 — one frozen instance shared by every stripped value. */
 const NOTHING: Readonly<Record<string, string>> = Object.freeze({});
@@ -57,9 +54,24 @@ export const testIds = Object.freeze({
  * `__proto__` key stays a plain property instead of re-pointing the copy's
  * prototype. Values are read exactly once: the enabled lane hands the object
  * to the host, which reads every prop, so a getter runs there too.
+ *
+ * `strip` is the build's decision, written into the call by the adapter:
+ * `{...omitTestIdAttribute(props)}` is rewritten to
+ * `omitTestIdAttribute(props, void 0, <lane>)`. It is not a knob for call
+ * sites — the CLI refuses a hand-written attribute or strip argument on a DOM
+ * spread (`UNSAFE_SPREAD`), because a call the transformer did not rewrite
+ * cannot see the lane. The default is the same decision read from the flag, so
+ * Node keeps working and an unrewritten call still follows `PE_TESTIDS` /
+ * `NODE_ENV` there.
+ *
+ * @internal The third argument is written by the build adapters, not by hand.
  */
-export const omitTestIdAttribute = <P extends object>(props: P, attribute: string = DEFAULT_TEST_ID_ATTRIBUTE): P => {
-  if (TEST_IDS_ENABLED) return props;
+export const omitTestIdAttribute = <P extends object>(
+  props: P,
+  attribute: string = DEFAULT_TEST_ID_ATTRIBUTE,
+  strip: boolean = !TEST_IDS_ENABLED,
+): P => {
+  if (!strip) return props;
   const reserved = attribute.toLowerCase();
   const out: Record<string, unknown> = {};
   for (const key of Reflect.ownKeys(props)) {

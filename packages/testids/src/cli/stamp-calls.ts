@@ -6,24 +6,35 @@
  * the value to `testIds.value`/`testIds.props`. The generator has to see both
  * forms or a project that uses the runtime lane cannot produce its module.
  *
- * The call must come from this package (`/stamp` or the root entry) — the
- * import statement is the proof, so a local `stampId` from `./utils` is not a
- * declaration. The path must be a string literal obeying the path grammar, and
- * a key must be a string-typed expression. A leftover 1.x
- * `defineTestId`/`defineTestIdScope` call is reported as `LEGACY_DECLARATION`
- * with its coordinates.
+ * The call must come from this package (`/stamp` or the root entry). Two
+ * proofs are accepted, because a project can reach the helper two ways:
  *
- * No new diagnostic codes: the catalogue is fixed, so the stamp codes are
- * reused and the message names `stampId`.
+ * - the checker: the callee's symbol resolves (through aliases and re-exports)
+ *   to a declaration inside this package's `lib/`. A local barrel
+ *   (`export { stampId } from '@playwright-elements/testids/stamp'`) resolves
+ *   here, which is the case the textual scan silently missed;
+ * - the import statement: a named import of a package entry, which is what
+ *   `require`-shaped code and a namespace import (`t.stampId`) leave behind.
+ *
+ * A `stampId` that neither proof covers and that is not declared in the file is
+ * `UNRESOLVED_STAMP_IMPORT`: the generator cannot see the path, so `check`
+ * would stay green over a registry that is missing it. The path must be a
+ * string literal obeying the path grammar, and a key must be a string-typed
+ * expression. A leftover 1.x `defineTestId`/`defineTestIdScope` call is reported
+ * as `LEGACY_DECLARATION` with its coordinates.
  */
 
 import { validateStampPath } from '../stamp';
+import { isOwnPackageFile } from '../vite/paths';
 import type { Diagnostic } from './diagnostics';
 import type { StampRecord } from './stamps';
 import type { Ts } from './tsload';
 
 /** Modules whose `stampId` export is the runtime declaration form. */
 const STAMP_MODULES: ReadonlySet<string> = new Set(['@playwright-elements/testids', '@playwright-elements/testids/stamp']);
+
+/** The call form the generator recognises. */
+const STAMP_CALL = 'stampId';
 
 /** The 1.x declaration helpers that must not survive in a 2.0 tree. */
 const LEGACY_NAMES: ReadonlySet<string> = new Set(['defineTestId', 'defineTestIdScope']);
@@ -64,6 +75,40 @@ const collectBindings = (ts: Ts, sourceFile: SourceFile): Bindings => {
   return { named, namespaces };
 };
 
+/**
+ * The exported name a callee is PROVED to name in this package, through the
+ * checker. Follows one local alias hop (`const declare = stampId`) because a
+ * call through an alias is still a declaration site the registry must contain.
+ */
+const provedByChecker = (
+  ts: Ts,
+  checker: TypeChecker,
+  expression: Node,
+  depth = 0,
+): string | undefined => {
+  if (depth > 2) return undefined;
+  const target = ts.isIdentifier(expression)
+    ? expression
+    : ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.name)
+      ? expression.name
+      : undefined;
+  if (target === undefined) return undefined;
+  let symbol: import('typescript').Symbol | undefined = checker.getSymbolAtLocation(target);
+  if (symbol === undefined) return undefined;
+  // A re-export chain is several aliases deep: `import` -> barrel export ->
+  // another barrel -> the package. One hop stopped at the first barrel and the
+  // call looked unprovable.
+  while ((symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol);
+  const declarations = symbol.getDeclarations() ?? [];
+  if (declarations.some((declaration) => isOwnPackageFile(declaration.getSourceFile().fileName.replace(/\\/g, '/')))) {
+    const name = symbol.getName();
+    if (name !== 'default' && name !== '__export') return name;
+  }
+  const local = declarations.find((declaration) => ts.isVariableDeclaration(declaration));
+  const initializer = local !== undefined && ts.isVariableDeclaration(local) ? local.initializer : undefined;
+  return initializer === undefined ? undefined : provedByChecker(ts, checker, initializer, depth + 1);
+};
+
 export function analyzeStampCalls(
   ts: Ts,
   sourceFile: SourceFile,
@@ -78,9 +123,34 @@ export function analyzeStampCalls(
     return `${file}:${pos.line + 1}:${pos.character + 1}`;
   };
 
+  /** True when the callee is spelled `stampId`, bare or through a namespace. */
+  const namesStampCall = (tsx: Ts, expression: Node): boolean => {
+    if (tsx.isIdentifier(expression)) return expression.text === STAMP_CALL;
+    return tsx.isPropertyAccessExpression(expression) && expression.name.text === STAMP_CALL;
+  };
+
+  /** True when the file itself declares the callee: then it is the user's own. */
+  const declaredLocally = (expression: Node): boolean => {
+    const target = ts.isIdentifier(expression)
+      ? expression
+      : ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.name)
+        ? expression.name
+        : undefined;
+    if (target === undefined) return true;
+    const symbol = checker.getSymbolAtLocation(target);
+    const declarations = symbol?.getDeclarations() ?? [];
+    return declarations.some(
+      (declaration) => declaration.getSourceFile() === sourceFile && !ts.isImportSpecifier(declaration) && !ts.isImportClause(declaration),
+    );
+  };
+
   /** The exported name a call expression names, when it comes from this package. */
   const calledName = (call: import('typescript').CallExpression): string | undefined => {
     const expression = call.expression;
+    // The checker first: it follows a barrel, a re-export chain and one alias
+    // hop, none of which the import statement alone can prove.
+    const proved = provedByChecker(ts, checker, expression);
+    if (proved !== undefined) return proved;
     if (ts.isIdentifier(expression)) return bindings.named.get(expression.text);
     if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.name) && ts.isIdentifier(expression.expression)) {
       if (bindings.namespaces.has(expression.expression.text)) return expression.name.text;
@@ -130,6 +200,13 @@ export function analyzeStampCalls(
             });
           }
         }
+      } else if (name === undefined && namesStampCall(ts, node.expression) && !declaredLocally(node.expression)) {
+        diagnostics.push({
+          code: 'UNRESOLVED_STAMP_IMPORT',
+          location: at(node),
+          message:
+            'this call names stampId, but the generator cannot prove it is this package\'s helper: a path declared through an alias, a require or a re-export it cannot follow would be missing from the registry while `check` stayed green; import stampId from @playwright-elements/testids/stamp at this call site',
+        });
       } else if (name !== undefined && LEGACY_NAMES.has(name)) {
         diagnostics.push({
           code: 'LEGACY_DECLARATION',

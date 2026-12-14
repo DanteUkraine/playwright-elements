@@ -199,9 +199,11 @@ for (const [name, value] of Object.entries(testIds.props(stampId('watchlist.row'
 
 `testIds.props` gives `{ 'data-testid': … }`, or a frozen `{}` when stripped.
 
-Folding needs the build to know `process.env.NODE_ENV` as a literal (Vite and the esbuild adapter
-do this for you). A bare pipeline must `define` it — otherwise the attribute stays in production,
-because the browser has no `process.env` to read.
+The flag is a module, not an environment read: the adapters resolve the package's `lib/flag.js`
+to `flag.strip.js` or `flag.keep.js`, so the lane the build chose is the lane the bundle runs — in
+every output format, in library builds, and with no `process.env` in sight. A pipeline that wires
+no adapter must swap that module itself; a `define` cannot do it, because `process` does not exist
+in a browser and no `define` survives the `typeof process` guard.
 
 ---
 
@@ -217,7 +219,7 @@ because the browser has no `process.env` to read.
 | `MACRO_ALIAS` | `const s = testIdProps` | call the macro inline |
 | `LEGACY_DECLARATION` | a `defineTestId` from 1.x is still there | replace with a stamp / `stampId` |
 | Test can't find the element | the registry is stale, or the value is E2E-only | `npx generate-registry check`; build with `PE_TESTIDS=on` |
-| `data-testid` still in production | you are in runtime mode without a `define`, or an artifact kept it | see [Environment variables](#environment-variables--the-whole-matrix) |
+| `data-testid` still in production | the module that declares it was bundled without the adapter, so the lane flag never reached it | see [Environment variables](#environment-variables--the-whole-matrix) |
 | Nothing renders at all | the plugin is not in `plugins`, or `types` is not set | run the real build, not just `tsc` |
 
 ## Environment variables — the whole matrix
@@ -234,10 +236,10 @@ Two different questions get confused here, so keep them apart:
 | `PE_TESTIDS=off` | strip, even in a dev build | the same two places |
 | unset | `vite dev` emits, `vite build` strips (macro mode) / `NODE_ENV` decides (runtime mode) | — |
 
-`NODE_ENV` is only the fallback for the runtime-mode flag: `TEST_IDS_ENABLED = PE_TESTIDS over-
-ride ?? NODE_ENV !== 'production'`. A browser bundle has no `process.env` unless the bundler
-`define`s it, so in runtime mode you must define `NODE_ENV` (Vite and the esbuild adapter do) —
-otherwise the fallback reads "not production" and the attribute ships.
+`NODE_ENV` is only the fallback *in Node* (tests, SSR, the CLI):
+`TEST_IDS_ENABLED = PE_TESTIDS override ?? NODE_ENV !== 'production'`. In a bundle the environment
+is irrelevant: the adapters hand the graph a constant variant of the flag module, so `PE_TESTIDS`
+is read once, by the build, and the artifact cannot disagree with it.
 
 Measured on a one-component fixture, macro mode, `vite build`:
 
@@ -258,7 +260,7 @@ dev always emits — no variable involved.
 | Macro | `vite dev` | present | value + codec |
 | Macro | `PE_TESTIDS=on vite build` | present | value + codec |
 | Macro | `vite build` | absent | **nothing** — 222 bytes measured, zero `pe1.` |
-| Runtime | `vite build` + defined `NODE_ENV` | absent | value builder + `pe1.` codec — 6 850 bytes measured, `pe1.` present |
+| Runtime | `vite build` | absent | value builder + `pe1.` codec — 6 850 bytes measured, `pe1.` present |
 
 **Macro mode strips the bundle; runtime mode strips the attribute.** If bundle size or a strict
 artifact scan is the requirement, use macro mode.
@@ -327,7 +329,7 @@ Macro mode fails the build — it does not warn — when:
 
 ## What survives
 
-The v2 surface is the macro lane `1.1.0-rc2` already ships:
+The v2 surface is the macro lane `2.0.0` ships:
 
 | Entry | Exports |
 |---|---|

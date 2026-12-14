@@ -36,6 +36,8 @@ export interface MacroTransformResult {
   readonly code: string | null;
   readonly stamps: StampRecord[];
   readonly errors: Diagnostic[];
+  /** The edits that produced `code`, so a caller can map lines back. */
+  readonly edits?: MacroEdit[];
 }
 
 /** The runtime module the dev/E2E lane imports the stamp helper from. */
@@ -110,6 +112,17 @@ export const forceForwardHelper = (
  * program is left as written - the spreads it feeds are refused as opaque, so
  * no attribute can ride along unproven.
  */
+export const helperEdits = (
+  ts: Ts,
+  code: string,
+  attribute: string,
+  strip: boolean,
+  checked?: { readonly sourceFile: import('typescript').SourceFile; readonly checker: import('typescript').TypeChecker },
+): MacroEdit[] => {
+  if (!code.includes(FORWARD_HELPER_NAME) || !checked || checked.sourceFile.text !== code) return [];
+  return forceForwardHelper(ts, checked.sourceFile, attribute, strip, checked.checker);
+};
+
 export const forceHelperModule = (
   ts: Ts,
   code: string,
@@ -117,8 +130,7 @@ export const forceHelperModule = (
   strip: boolean,
   checked?: { readonly sourceFile: import('typescript').SourceFile; readonly checker: import('typescript').TypeChecker },
 ): string | null => {
-  if (!code.includes(FORWARD_HELPER_NAME) || !checked || checked.sourceFile.text !== code) return null;
-  const edits = forceForwardHelper(ts, checked.sourceFile, attribute, strip, checked.checker);
+  const edits = helperEdits(ts, code, attribute, strip, checked);
   return edits.length ? applyEdits(code, edits) : null;
 };
 
@@ -205,7 +217,7 @@ export function transformMacroModule(
       replacement: `import { stampProps as ${alias} } from '${STAMP_RUNTIME_MODULE}';\n`,
     });
   }
-  return { code: applyEdits(code, edits), stamps: analysis.stamps, errors: [] };
+  return { code: applyEdits(code, edits), stamps: analysis.stamps, errors: [], edits };
 }
 
 /** Parses a module for macro analysis; returns undefined when it is not JSX. */

@@ -1,6 +1,6 @@
 {
   "name": "playwright-elements",
-  "version": "1.21.0-rc2",
+  "version": "2.0.0",
   "description": "Playwright extension for type-safe test IDs, production stripping, and fluent element selectors.",
   "type": "commonjs",
   "main": "lib/index.js",
@@ -38,7 +38,7 @@
     "generate-index": "./lib/index.generator.cli.js"
   },
   "scripts": {
-    "build": "npm run build --workspace @playwright-elements/testids && tsc -p tsconfig.build.json",
+    "build": "node -e \"require('node:fs').rmSync('lib',{recursive:true,force:true})\" && npm run build --workspace @playwright-elements/testids && tsc -p tsconfig.build.json",
     "clean": "tsc --build --clean",
     "install:deps": "npm install --registry=https://registry.npmjs.org",
     "install:browsers": "npx playwright install --force chrome chromium msedge firefox webkit --with-deps",
@@ -60,16 +60,14 @@
     "ci:check-readme-identity": "node test/ci/check-readme-identity.mjs",
     "ci:check-docs-coverage": "bash test/ci/check-docs-coverage.sh",
     "ci:check-coverage": "bash test/ci/check-coverage.sh",
+    "ci:check-published-surface": "node test/ci/check-published-surface.mjs",
     "ci:check-test-traceability": "bash test/ci/check-test-traceability.sh",
     "ci:check-no-skip": "bash test/ci/check-no-skip.sh",
     "ci:check-tree-clean": "bash test/ci/check-tree-clean.sh",
     "ci:check-all": "npm run ci:check-entry-points && npm run ci:check-subpath-purity && npm run ci:check-readme-fences && npm run ci:check-readme-identity && npm run ci:check-docs-coverage && npm run ci:check-test-traceability && npm run ci:check-no-skip && npm run ci:check-tree-clean",
     "test:types": "npx tsc --noEmit -p tsconfig.types.json",
     "test:regression": "npx playwright test test/regression --config=playwright.unit.config.ts",
-    "test:types-runtime": "npx playwright test test/types --config=playwright.unit.config.ts",
-    "test:selectors": "npx playwright test test/selectors --config=playwright.unit.config.ts",
-    "test:validation": "npx playwright test test/validation --config=playwright.unit.config.ts",
-    "test:collisions": "npx playwright test test/collisions --config=playwright.unit.config.ts"
+    "test:types-runtime": "npx playwright test test/types --config=playwright.unit.config.ts"
   },
   "repository": {
     "type": "git",
@@ -111,7 +109,7 @@
     "typescript": "^6.0.3"
   },
   "dependencies": {
-    "@playwright-elements/testids": "^2.0.0-rc1",
+    "@playwright-elements/testids": "^2.0.0",
     "lodash.clonedeep": "^4.5.0"
   },
   "optionalDependencies": {

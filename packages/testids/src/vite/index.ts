@@ -55,10 +55,11 @@ import { analyzeProject } from '../analyze/declarations';
 import { analyzeDomWrites } from '../cli/dom-writes';
 import { analyzeStamps, dedupeStamps, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
 import type { Diagnostic } from '../cli/diagnostics';
-import { forceHelperModule, isMacroModuleId, isMacroScriptId, parseJsxModule, parseModule, transformMacroModule } from './macro';
+import { applyEdits, helperEdits, isMacroModuleId, isMacroScriptId, parseJsxModule, parseModule, transformMacroModule } from './macro';
 import { findHtmlAttribute } from './html';
 import { applyMapSanitizing, sanitizeInlineMaps, type MapLike } from './maps';
-import { pathKey } from './paths';
+import { lineShiftMap, type LineSourceMap } from './source-map';
+import { flagVariant, isOwnStrippable, pathKey } from './paths';
 
 
 /** Options for {@link testIdsPlugin}. */
@@ -102,13 +103,25 @@ interface HookContext {
 
 interface TransformResult {
   code: string;
-  map: null;
+  /**
+   * `null` when the edit did not move a line - Vite then keeps its own mapping,
+   * which is exact. A map when it did: the alternative was claiming the lines
+   * were unchanged while a multi-line stamp shifted every one of them.
+   */
+  map: LineSourceMap | null;
 }
 
 export interface TestIdsVitePlugin {
   readonly name: string;
   readonly enforce: 'pre';
   apply(config: ViteConfigLike, env: { command: 'build' | 'serve' }): boolean;
+  /**
+   * Points the lane flag module (`./flag` inside `strippable`) at the constant
+   * variant this build needs. The flag cannot come from the environment in a
+   * bundle: a browser has no `process`, and no `define` survives the
+   * `typeof process` guard, so the copy would always report "enabled".
+   */
+  resolveId(source: string, importer?: string): string | null;
   configResolved(config: ViteConfigLike): void;
   transformIndexHtml(html: string): string;
   buildStart(this: HookContext): Promise<void>;
@@ -619,7 +632,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           `  RETAINED_ATTRIBUTE: "${attribute}" reaches ${fileName}; ` +
             (inHtmlString
               ? 'an HTML string written by a module carries the attribute name, and a strict build serves no test attributes'
-              : "a raw attribute arrived through a spread the analysis could not read. Use {...testIdProps(id)}, or set `verify: 'off'` when your own code legitimately names the attribute"),
+              : "a raw attribute arrived through a spread the analysis could not read. Use {...testIdProps(id)}, and keep the attribute name out of your own code: a production build serves no test attributes, and 2.0 has no switch that turns this check off"),
         );
       }
     }
@@ -1231,8 +1244,10 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         known = macroFiles.get(file);
       }
       const checked = known && known.sourceFile.text === code ? { sourceFile: known.sourceFile, checker: known.checker } : undefined;
-      const forced = forceHelperModule(tsModule, code, attribute, strip, checked);
-      return forced === null ? null : { code: forced, map: null };
+      const helperPlan = helperEdits(tsModule, code, attribute, strip, checked);
+      if (helperPlan.length === 0) return null;
+      const forced = applyEdits(code, helperPlan);
+      return { code: forced, map: lineShiftMap(code, forced, helperPlan, file) };
     }
     let entry = macroFiles.get(file);
     if (entry && entry.sourceFile.text !== code) {
@@ -1303,7 +1318,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     macroTokensByFile.set(file, tokens);
     rebuildMacroTokens();
     if (result.code === null) return null;
-    return { code: result.code, map: null };
+    return { code: result.code, map: lineShiftMap(code, result.code, result.edits ?? [], file) };
   };
 
   /**
@@ -1389,6 +1404,19 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   return {
     name: 'playwright-elements-testids',
     enforce: 'pre',
+    /**
+     * The lane flag as a module, not an environment read. Only the copy of
+     * `./flag` that `strippable` imports is redirected: a module of its own
+     * named `./flag` keeps its meaning, and the package's own file is resolved
+     * by path, so nothing in the consumer's project has to change.
+     */
+    resolveId(source, importer) {
+      if (importer === undefined) return null;
+      if (source !== './flag' && source !== './flag.js') return null;
+      const from = pathKey(importer.split('?')[0]);
+      if (!isOwnStrippable(from)) return null;
+      return flagVariant(from, macroStrip());
+    },
     apply(_config, env) {
       // Macro mode serves in dev AND build: dev/E2E inject the attribute,
       // production strips it (PE_TESTIDS overrides, see macroStrip).

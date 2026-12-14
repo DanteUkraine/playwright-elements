@@ -7,7 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [1.21.0-rc1] - 2026-12-10
+## playwright-elements [2.0.0] - 2026-12-14
+
+The version the release always described. `1.21.0-rc1` carried the same breaking changes as a
+*minor*, which no consumer can upgrade into; nothing shipped under it, so the line starts here.
+
+### 💥 Breaking changes
+
+Same deletions as `1.21.0-rc1` — the 1.x declaration API (`sid`, `factory`, `bareFactory`, `ns`,
+`unsafeId`, `defineTestId`, `defineTestIdScope`, `createStrippableAttribute`, `createTestIds`,
+`quote`, `testIdValue`, the `testId*Selector` helpers), `testIdProps` as a runtime function, and the
+prefix/contains/ends-with variants of `$byTestId`.
+
+### 🔧 Changed
+
+- **Dependency:** `@playwright-elements/testids` is `^2.0.0`. Publishing this package before the
+  testids release leaves a range nobody can install, so the tag order is testids, then this — and
+  `publish.yml` now refuses the second publish until `npm view` resolves the dependency.
+- `setTestIdAttribute` keeps one honest scope: it syncs `$byTestId` with Playwright's own
+  `use.testIdAttribute`. Stamps always write `data-testid`; a project that configures another
+  attribute for its own selectors is not stamping its elements.
+
+---
+
+## playwright-elements [1.21.0-rc1] - 2026-12-10
 
 ### 💥 Breaking changes
 
@@ -32,7 +55,50 @@ declaration API. Nothing in `playwright-elements` re-adds it:
 
 ---
 
-## [2.0.0-rc1] - 2026-12-10
+## @playwright-elements/testids [2.0.0] - 2026-12-14
+
+### 💥 Breaking changes
+
+- `generate-registry --attribute` is gone: the adapters and `stampProps` always write
+  `data-testid`, so a registry that named another attribute described a DOM the stamps never
+  produce. The generated `testIdAttribute` is a constant. The flag now exits 2 (`ARGUMENTS`).
+- `omitTestIdAttribute(props, attribute?, strip?)` gains its third parameter — the lane the build
+  chose. It was already being written into the call by both adapters and ignored by the helper, so
+  a `vite build` with `staging`-style environment settings stripped the stamps and kept the
+  attribute of every spread it had rewritten.
+- `peerDependencies.typescript` is `>=5.0.0 <7.0.0`. TypeScript 7 is the native compiler and
+  ships without `ScriptKind`/`ScriptTarget`; the CLI now says so in one diagnostic
+  (`TYPESCRIPT_MISSING`) instead of throwing `Cannot read properties of undefined (reading 'TSX')`.
+
+### ✨ Added
+
+- `lib/flag.{strip,keep}.js`: the lane as a module. Both adapters resolve the package's own
+  `./flag` import to the constant, so the lane reaches a bundle in every output format, in library
+  builds, and with no `process.env` in sight. `define` could never do this: a browser has no
+  `process`, and no `define` survives the `typeof process` guard.
+- `UNRESOLVED_STAMP_IMPORT`: a `stampId` call the generator cannot prove is this package's. Before,
+  such a call was skipped silently and `check` stayed green over a registry that lacked the path.
+- A fallback scan with no tsconfig now says what it did not scan.
+
+### 🐛 Fixed
+
+- `stampId` reached through a local barrel (or any re-export chain) is a declaration again: the
+  call is proved through the checker, not by matching the import text.
+- Stamps in `.mts`/`.cts` modules are scanned; the file loop dropped them after the directory walk
+  had accepted them.
+- A previously generated module at another path is no longer a `DUPLICATE_PATH` against the
+  generator's own output: any file carrying the generator header is skipped.
+- The transform emits a source map when an edit moves a line, instead of claiming `map: null` for
+  text whose line numbers changed. When the edit stays on one line it still answers `null`, which
+  is then the truth.
+- `check` no longer reports drift on a CRLF checkout of an unchanged registry, and the repository
+  ships `.gitattributes` to keep the working tree LF.
+- The parse-error path prints `cli [ARGUMENTS] message` like every other diagnostic, instead of a
+  bare prefix.
+
+---
+
+## @playwright-elements/testids [2.0.0-rc1] - 2026-12-10
 
 ### 💥 Breaking changes
 

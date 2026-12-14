@@ -1,6 +1,6 @@
 {
   "name": "@playwright-elements/testids",
-  "version": "2.0.0-rc1",
+  "version": "2.0.0",
   "description": "Zero-dependency, type-safe test ID generation for Playwright and beyond.",
   "type": "commonjs",
   "main": "lib/index.js",
@@ -46,10 +46,9 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && chmod +x lib/cli/generate-registry.js",
+    "build": "node -e \"require('node:fs').rmSync('lib',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && chmod +x lib/cli/generate-registry.js",
     "clean": "tsc --build --clean tsconfig.build.json",
-    "test:unit": "npx playwright test --config=playwright.unit.config.ts",
-    "ci:check-purity": "node -e \"const b=Object.keys(require.cache).length;require('./lib/builder');const a=Object.keys(require.cache).length;if(a-b!==3){console.error('Expected 3 modules, loaded '+(a-b));process.exit(1)}else{console.log('Purity OK: 3 modules loaded')}\""
+    "test:unit": "npx playwright test --config=playwright.unit.config.ts"
   },
   "repository": {
     "type": "git",
@@ -80,7 +79,7 @@
     "generate-registry": "./lib/cli/generate-registry.js"
   },
   "peerDependencies": {
-    "typescript": ">=5.0.0"
+    "typescript": ">=5.0.0 <7.0.0"
   },
   "peerDependenciesMeta": {
     "typescript": {

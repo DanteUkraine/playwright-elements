@@ -1,12 +1,10 @@
 /**
  * The esbuild adapter, on a fixture with no React.
  *
- * `esbuild` itself is not a dependency of this package and the repository does
- * not install it, so the suite drives the adapter's own hooks — `onStart` and
- * `onLoad` — with the protocol esbuild documents. That proves the transform and
- * the diagnostics on a framework-free TSX module; it does not prove the binary
- * accepts the plugin object, which is a separate install decision (the PR body
- * lists it under "Unverified" with the command that settles it).
+ * The suite drives the adapter's own hooks — `onStart`, `onResolve` and
+ * `onLoad` — with the protocol esbuild documents, and the last tests run the
+ * real binary (`esbuild` is a devDependency of this package) against a fixture
+ * with no framework: the hooks and the artifact are both covered.
  */
 
 import { test, expect } from '@playwright/test';
@@ -14,7 +12,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { testIdsPlugin, type EsbuildBuild, type EsbuildLoadResult } from '../lib/esbuild/index';
+import { testIdsPlugin, type EsbuildBuild, type EsbuildLoadResult, type EsbuildResolveResult } from '../lib/esbuild/index';
 
 const FIXTURE = resolve(__dirname, 'fixtures/no-framework');
 
@@ -22,6 +20,7 @@ interface Harness {
   readonly dir: string;
   readonly start: () => Promise<void>;
   readonly load: (file: string) => Promise<EsbuildLoadResult | null>;
+  readonly resolve: (specifier: string, importer: string) => EsbuildResolveResult | null;
   readonly loaded: string[];
 }
 
@@ -34,6 +33,10 @@ const harness = (): Harness => {
   const loaded: string[] = [];
   let startHook: (() => Promise<void> | void) | undefined;
   let loadHook: ((args: { path: string }) => Promise<EsbuildLoadResult | null> | EsbuildLoadResult | null) | undefined;
+  let resolveHook: ((args: { path: string; importer: string }) => EsbuildResolveResult | null) | undefined;
+  // esbuild consults a callback only when its filter matches; the harness has
+  // to do the same or the filter stops being part of the contract under test.
+  let resolveFilter: RegExp | undefined;
   const build: EsbuildBuild = {
     initialOptions: { absWorkingDir: dir },
     onStart: (callback) => {
@@ -42,9 +45,13 @@ const harness = (): Harness => {
     onLoad: (_options, callback) => {
       loadHook = callback;
     },
+    onResolve: (options, callback) => {
+      resolveFilter = options.filter;
+      resolveHook = callback;
+    },
   };
   testIdsPlugin().setup(build);
-  if (!startHook || !loadHook) throw new Error('the plugin did not register its hooks');
+  if (!startHook || !loadHook || !resolveHook || !resolveFilter) throw new Error('the plugin did not register its hooks');
   return {
     dir,
     loaded,
@@ -55,6 +62,7 @@ const harness = (): Harness => {
       loaded.push(file);
       return loadHook!({ path: file });
     },
+    resolve: (specifier, importer) => (resolveFilter!.test(specifier) ? resolveHook!({ path: specifier, importer }) : null),
   };
 };
 
@@ -125,6 +133,34 @@ test('the forwarding helper is pinned to the lane, not left to process.env', asy
   await app.start();
   const stripping = await app.load(join(app.dir, 'src', 'panel.tsx'));
   expect(stripping?.contents).toContain('omitTestIdAttribute(rest, void 0, true)');
+
+  // The rewrite means nothing unless the helper obeys the argument while the
+  // environment says the opposite - that is the case this test used to miss:
+  // the old assertion named the inert third argument and stayed green.
+  const helper = require(resolve(__dirname, '..', 'lib', 'strippable.js')) as typeof import('../lib/strippable');
+  expect(helper.TEST_IDS_ENABLED).toBe(true);
+  const props = { id: 1, 'data-testid': 'x' };
+  expect(Object.hasOwn(helper.omitTestIdAttribute(props), 'data-testid')).toBe(true);
+  expect(Object.hasOwn(helper.omitTestIdAttribute(props, void 0, true), 'data-testid')).toBe(false);
+  expect(Object.hasOwn(helper.omitTestIdAttribute(props, void 0, false), 'data-testid')).toBe(true);
+});
+
+test('the lane flag resolves to the constant of the lane, and only for this package', async () => {
+  const app = harness();
+  await app.start();
+  const strippable = resolve(__dirname, '..', 'lib', 'strippable.js');
+  // The stripping lane, then the E2E lane: the module `strippable` imports
+  // becomes a constant, so no `process.env` read survives into the artifact.
+  expect(app.resolve('./flag', strippable)).toEqual({ path: resolve(__dirname, '..', 'lib', 'flag.strip.js') });
+  process.env.PE_TESTIDS = 'on';
+  try {
+    expect(app.resolve('./flag', strippable)).toEqual({ path: resolve(__dirname, '..', 'lib', 'flag.keep.js') });
+  } finally {
+    delete process.env.PE_TESTIDS;
+  }
+  // A consumer module that happens to spell `./flag` keeps its own meaning.
+  expect(app.resolve('./flag', join(app.dir, 'src', 'panel.tsx'))).toBeNull();
+  expect(app.resolve('./stamp', strippable)).toBeNull();
 });
 
 test('a real esbuild build: the E2E lane ships the values, the stripping lane ships nothing', async () => {

@@ -19,6 +19,12 @@ export interface ProjectSpec {
   readonly files: readonly string[];
   readonly options: unknown;
   /**
+   * What the resolution could not see. The fallback scan guesses the file set
+   * from a directory walk, so it must say which guesses it made: a narrow gate
+   * that stays quiet is indistinguishable from a complete one.
+   */
+  readonly notes?: readonly string[];
+  /**
    * Every project config in the tree — the root config plus every referenced
    * one, recursively — each with its own file list and compiler options. A
    * monorepo's subprojects can map the same path alias (`@kit`) to different
@@ -218,7 +224,8 @@ export function resolveProject(ts: Ts, cwd: string, projectFlag: string | undefi
   // Fallback: deterministic scan of src/ for TS/TSX sources.
   const root = resolve(cwd);
   const acc: string[] = [];
-  walk(join(root, 'src'), acc);
+  const srcDir = join(root, 'src');
+  walk(srcDir, acc);
   const options = {
     target: ts.ScriptTarget.ESNext,
     module: ts.ModuleKind.ESNext,
@@ -229,7 +236,10 @@ export function resolveProject(ts: Ts, cwd: string, projectFlag: string | undefi
     allowJs: false,
   };
   const files = acc.map((f) => resolve(f)).filter((f) => isScannable(f, outFile)).sort();
-  return { root, files, options, projects: [{ root, files, options }] };
+  const notes = [
+    `no tsconfig.json found: only ${existsSync(srcDir) ? 'src/' : 'the working directory'} was scanned, and only its TypeScript sources. A tsconfig names the project; this walk guesses it, so a source outside that root, or inside a build directory (${BUILD_DIR.source}), was NOT scanned and a stamp there is missing from the registry.`,
+  ];
+  return { root, files, options, notes, projects: [{ root, files, options }] };
 }
 
 /** True when the file is one of the project sources (not a lib file). */

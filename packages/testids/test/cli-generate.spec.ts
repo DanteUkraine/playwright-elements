@@ -7,7 +7,7 @@
  */
 
 import { test, expect } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -21,14 +21,11 @@ interface Result {
   stderr: string;
 }
 
+// `spawnSync`, not `execFileSync`: a successful run can still write to stderr
+// (the fallback-scan note), and the old helper dropped that stream on success.
 const run = (cwd: string, args: string[], bin = BIN): Result => {
-  try {
-    const stdout = execFileSync(process.execPath, [bin, ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-    return { status: 0, stdout, stderr: '' };
-  } catch (error) {
-    const failed = error as { status?: number; stdout?: string; stderr?: string };
-    return { status: failed.status ?? -1, stdout: failed.stdout ?? '', stderr: failed.stderr ?? '' };
-  }
+  const result = spawnSync(process.execPath, [bin, ...args], { cwd, encoding: 'utf8' });
+  return { status: result.status ?? -1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 };
 
 const dirs: string[] = [];
@@ -40,7 +37,7 @@ const project = (files: Record<string, string>): string => {
   writeFileSync(
     join(dir, 'tsconfig.json'),
     JSON.stringify({
-      compilerOptions: { target: 'ES2022', module: 'ESNext', jsx: 'react-jsx', strict: true, noEmit: true, types: [] },
+      compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', jsx: 'react-jsx', strict: true, noEmit: true, types: [] },
       include: ['src'],
     }),
   );
@@ -51,6 +48,14 @@ const project = (files: Record<string, string>): string => {
     writeFileSync(path, code);
   }
   return dir;
+};
+
+/** A copy of the shipped package, so a barrel can really resolve to it. */
+const installPackage = (dir: string): void => {
+  const target = join(dir, 'node_modules', '@playwright-elements', 'testids');
+  mkdirSync(target, { recursive: true });
+  cpSync(resolve(__dirname, '..', 'package.json'), join(target, 'package.json'));
+  cpSync(resolve(__dirname, '..', 'lib'), join(target, 'lib'), { recursive: true });
 };
 
 const app = (body: string): string =>
@@ -137,10 +142,62 @@ test('--project and --out are honoured', () => {
   expect(existsSync(join(dir, 'src', 'testIds'))).toBe(false);
 });
 
-test('--attribute flows into testIdAttribute', () => {
+test('--attribute is gone: the registry states the one attribute the lane writes', () => {
   const dir = project({ 'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`) });
-  expect(run(dir, ['generate', '--attribute', 'data-pw']).status).toBe(0);
-  expect(readFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts'), 'utf8')).toContain('export const testIdAttribute = "data-pw";');
+  const refused = run(dir, ['generate', '--attribute', 'data-pw']);
+  expect(refused.status).toBe(2);
+  expect(refused.stderr).toContain('[ARGUMENTS]');
+  expect(refused.stderr).toContain("Unknown option '--attribute'");
+  expect(run(dir, ['generate']).status).toBe(0);
+  // A registry that named another attribute would describe a DOM the stamps
+  // never produce, so the export is a constant, not an option.
+  expect(readFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts'), 'utf8')).toContain('export const testIdAttribute = "data-testid";');
+});
+
+test('a stamp in a .mts module is a declaration, not a silent omission', () => {
+  const dir = project({
+    'footer.mts': `import { stampId } from '@playwright-elements/testids/stamp';\nexport const footer = () => stampId('promo.footer');\n`,
+  });
+  expect(run(dir, ['generate']).status).toBe(0);
+  expect(readFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts'), 'utf8')).toContain('footer: stampId("promo.footer")');
+});
+
+test('a stampId re-exported through a local barrel still declares its path', () => {
+  const dir = project({
+    'barrel.ts': `export { stampId } from '@playwright-elements/testids/stamp';\n`,
+    'banner.ts': `import { stampId } from './barrel';\nexport const banner = () => stampId('promo.banner');\n`,
+  });
+  installPackage(dir);
+  const result = run(dir, ['generate']);
+  expect(result.stderr).toBe('');
+  expect(result.status).toBe(0);
+  expect(readFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts'), 'utf8')).toContain('banner: stampId("promo.banner")');
+});
+
+test('a stampId the generator cannot prove is refused instead of skipped', () => {
+  const dir = project({
+    'opaque.ts': `declare const helpers: any;\nexport const banner = () => helpers.stampId('promo.banner');\n`,
+  });
+  const result = run(dir, ['generate']);
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain('src/opaque.ts:2:29 [UNRESOLVED_STAMP_IMPORT]');
+});
+
+test('a previously generated module at another path is not a duplicate declaration', () => {
+  const dir = project({ 'view.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`) });
+  expect(run(dir, ['generate', '--out', 'src/testIds/older.ts']).status).toBe(0);
+  const second = run(dir, ['generate', '--out', 'src/testIds/registry.generated.ts']);
+  expect(second.stderr).toBe('');
+  expect(second.status).toBe(0);
+});
+
+test('the fallback scan says what it did not scan', () => {
+  const dir = project({ 'view.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`) });
+  rmSync(join(dir, 'tsconfig.json'));
+  const result = run(dir, ['generate']);
+  expect(result.status).toBe(0);
+  expect(result.stderr).toContain('no tsconfig.json found');
+  expect(result.stderr).toContain('was NOT scanned');
 });
 
 test('arguments: unknown command and unknown flag exit 2; --version and --help exit 0', () => {
@@ -305,7 +362,11 @@ test('the CLI diagnostic codes: arguments, project, sources, syntax', () => {
   const dir = project({ 'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`) });
   const argumentsRun = run(dir, ['generate', '--attribute', 'Foo']);
   expect(argumentsRun.status).toBe(2);
+  // A removed flag is an unknown option, not a bad value: the value check went
+  // with the flag. It is still reported as ARGUMENTS, like every other parse
+  // failure, so `--format json` consumers see one shape.
   expect(argumentsRun.stderr).toContain('[ARGUMENTS]');
+  expect(argumentsRun.stderr).toContain("Unknown option '--attribute'");
   const projectRun = run(dir, ['generate', '--project', 'missing.json']);
   expect(projectRun.status).toBe(2);
   expect(projectRun.stderr).toContain('[TSCONFIG]');

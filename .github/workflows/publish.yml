@@ -49,6 +49,18 @@ jobs:
             echo "dist-tag=latest" >> "$GITHUB_OUTPUT"
           fi
 
+      # Publishing the framework first leaves a dependency range nobody can
+      # install: the tag order is testids, then the framework.
+      - name: The dependency is already on the registry
+        if: steps.determine.outputs.package == 'framework'
+        run: |
+          RANGE=$(node -p "require('./package.json').dependencies['@playwright-elements/testids']")
+          echo "Requiring @playwright-elements/testids@$RANGE from the registry"
+          npm view "@playwright-elements/testids@$RANGE" version || {
+            echo "::error::@playwright-elements/testids@$RANGE is not published. Release the testids tag first - the framework cannot install without it."
+            exit 1
+          }
+
       - name: Replace md links with github pages links
         if: steps.determine.outputs.package == 'framework'
         run: npm run modify:readme

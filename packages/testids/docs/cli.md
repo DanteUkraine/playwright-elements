@@ -17,12 +17,15 @@ npx generate-registry check      # CI gate: exit 1 when the file is missing or s
 |---|---|
 | `--project <tsconfig>` | the TS project to scan (default: the nearest `tsconfig.json`, else a `src/` scan) |
 | `--out <file>` | the module to write (default: `src/testIds/registry.generated.ts`) |
-| `--attribute <name>` | the test-ID attribute; a lowercase `data-*` name (default: `data-testid`) |
 | `--format <text\|json>` | diagnostic format (default: `text`) |
 | `--version`, `-v` | print the version and exit 0 |
 | `--help`, `-h` | print the usage and exit 0 |
 
 Flags may come before the verb: `generate-registry --project tsconfig.app.json` runs `generate`.
+
+The test-ID attribute is `data-testid` and is not configurable: the build adapters and
+`stampProps` write it, so a registry that claimed another name would describe a DOM the stamps
+never produce. `--attribute` was removed in 2.0: it is an unknown option and exits 2 (`ARGUMENTS`).
 
 ## Exit codes
 
@@ -46,10 +49,11 @@ coordinates. Data - the version, the help text - goes to stdout.
 
 | Code | When |
 |---|---|
-| `ARGUMENTS` | `--attribute` is not a lowercase `data-*` name, or `--format` is neither `text` nor `json` |
+| `ARGUMENTS` | `--format` is neither `text` nor `json` |
 | `NO_SOURCES` | the project has no TypeScript sources to scan |
 | `SYNTAX` | a scanned file does not parse |
 | `TSCONFIG` | the tsconfig could not be read |
+| `UNRESOLVED_STAMP_IMPORT` | a `stampId` call the generator cannot prove is the package's, so its path would be missing from the registry |
 | `TYPESCRIPT_MISSING` | `typescript` is not installed where the CLI can load it |
 | `DUPLICATE_PATH`, `DUPLICATE_VALUE`, `DUPLICATE_KIND`, `LEAF_AND_GROUP` | two declarations describe the same ID, or one path is both a leaf and a branch |
 | `LEGACY_DECLARATION`, `DECLARATION_*` | a 1.x declaration is still in the tree; the diagnostic teaches the stamp it must become |

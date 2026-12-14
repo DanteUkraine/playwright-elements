@@ -52,6 +52,39 @@ test('an own __proto__ key stays a plain property', () => {
   expect(JSON.parse(output)).toEqual({ own: true, proto: true });
 });
 
+test('the injected lane decision wins over the environment, and the default keeps the environment', () => {
+  // Six cells: two environments x the default, `false` and `true`. The build
+  // adapters write the third argument; an unrewritten call must still follow
+  // the flag, and neither may invert the other.
+  const lane = (env: Record<string, string>) =>
+    JSON.parse(
+      child(
+        env,
+        `
+    const props = { id: 1, 'data-testid': 'x' };
+    const read = (value) => (Object.hasOwn(value, 'data-testid') ? 'kept' : 'stripped');
+    console.log(JSON.stringify({
+      default: read(m.omitTestIdAttribute(props)),
+      keep: read(m.omitTestIdAttribute(props, void 0, false)),
+      strip: read(m.omitTestIdAttribute(props, void 0, true)),
+    }));
+  `,
+      ),
+    );
+  expect(lane({})).toEqual({ default: 'kept', keep: 'kept', strip: 'stripped' });
+  expect(lane({ NODE_ENV: 'production' })).toEqual({ default: 'stripped', keep: 'kept', strip: 'stripped' });
+});
+
+test('the flag module is a constant the adapters can swap', () => {
+  // The two variants are what the resolvers hand a bundle: unconditional
+  // constants, so the lane cannot be decided by an environment a browser does
+  // not have.
+  const strip = child({}, `console.log(JSON.stringify(require(${JSON.stringify(resolve(__dirname, '../lib/flag.strip.js'))}).TEST_IDS_ENABLED));`);
+  const keep = child({}, `console.log(JSON.stringify(require(${JSON.stringify(resolve(__dirname, '../lib/flag.keep.js'))}).TEST_IDS_ENABLED));`);
+  expect(JSON.parse(strip)).toBe(false);
+  expect(JSON.parse(keep)).toBe(true);
+});
+
 test('testIds.value and testIds.props follow the same flag', () => {
   const enabled = child({}, `
     const id = m.testIds.value('pe1.board.header');

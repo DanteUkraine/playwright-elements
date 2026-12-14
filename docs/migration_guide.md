@@ -91,7 +91,7 @@ await $('.element').expect().toBeVisible();
 
 ## Test IDs (2.0)
 
-`@playwright-elements/testids@2.0.0-rc1` keeps one way to declare an ID and deletes the rest. The
+`@playwright-elements/testids@2.0.0` keeps one way to declare an ID and deletes the rest. The
 1.x builder, the declarative API and three subpaths are gone — not deprecated.
 
 ### What changed
@@ -109,6 +109,18 @@ await $('.element').expect().toBeVisible();
 
 `omitTestIdAttribute(props)`, the `data-testid` attribute, the `pe1.` value format and the
 `PE_TESTIDS` precedence are unchanged.
+
+Two attribute knobs went away, because neither could be honoured end to end:
+
+- `generate-registry --attribute` — the adapters and `stampProps` always write `data-testid`, so
+  a registry that named another attribute described a DOM the stamps never produce. The flag now
+  exits 2 (`UNKNOWN_OPTION`), and the generated `testIdAttribute` is a constant.
+- `testIdsPlugin({ attribute })` — gone with the rest of the 1.x options.
+
+`setTestIdAttribute` (root entry) stays, with one honest scope: it syncs `$byTestId` with
+Playwright's own `use.testIdAttribute`, for applications whose existing markup uses a different
+attribute. The **stamps** still emit `data-testid`; a project that configures another attribute for
+its own selectors is not stamping its elements.
 
 ### Step 1 — replace the declarations
 

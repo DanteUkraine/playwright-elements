@@ -88,12 +88,12 @@ if (!failed) ok('the 2.0 surface is present in README / docs / root README / AGE
 // 3. CLI contract in the agent guide: commands, flags, exit codes, diagnostics.
 const cliMust = [
   'generate', 'check',
-  '--project', '--out', '--attribute', '--format', '--version',
+  '--project', '--out', '--format', '--version',
   '0', '1', '2', '3',
   'DUPLICATE_PATH', 'DUPLICATE_KIND', 'DUPLICATE_VALUE', 'LEAF_AND_GROUP',
   'OUT_OF_DATE', 'UNOWNED_OUTPUT', 'UNSAFE_OUTPUT', 'PATH_OUTSIDE_ROOT', 'OUTPUT_LOCKED',
   'TYPESCRIPT_MISSING', 'RAW_ATTRIBUTE', 'UNSAFE_SPREAD',
-  'LEGACY_DECLARATION', 'RETAINED_ATTRIBUTE', 'RETAINED_TEST_ID',
+  'LEGACY_DECLARATION', 'UNRESOLVED_STAMP_IMPORT', 'RETAINED_ATTRIBUTE', 'RETAINED_TEST_ID',
   'UNANALYZED_MODULE',
 ];
 const missingCli = cliMust.filter((c) => !agents.includes(c));

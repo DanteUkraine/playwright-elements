@@ -16,6 +16,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
+import { printDiagnostics } from './diagnostics';
 
 const COMMANDS = ['generate', 'check'] as const;
 type Command = (typeof COMMANDS)[number];
@@ -39,7 +40,6 @@ Commands:
 Options:
   --project <tsconfig>   TS project to scan (default: nearest tsconfig.json, else src/ scan).
   --out <file>           Output module (default: src/testIds/registry.generated.ts).
-  --attribute <name>     Test ID attribute (default: data-testid).
   --format <text|json>   Diagnostic format (default: text).
   --version, -v          Print the version and exit.
   --help, -h             Print this help.
@@ -57,7 +57,6 @@ interface CliOptions {
   format: 'text' | 'json';
   project?: string;
   out?: string;
-  attribute?: string;
 }
 
 function parseCli(argv: string[]): CliOptions {
@@ -93,7 +92,6 @@ function parseCli(argv: string[]): CliOptions {
       options: {
         project: { type: 'string' },
         out: { type: 'string' },
-        attribute: { type: 'string' },
         format: { type: 'string' },
         version: { type: 'boolean', short: 'v' },
         help: { type: 'boolean', short: 'h' },
@@ -101,7 +99,14 @@ function parseCli(argv: string[]): CliOptions {
       allowPositionals: false,
     }).values;
   } catch (error) {
-    process.stderr.write(`generate-registry: ${error instanceof Error ? error.message : String(error)}\n\n${help}`);
+    // Same shape as every other diagnostic: `cli [ARGUMENTS] message`. A bare
+    // prefix here was the one place the CLI broke its own output contract.
+    printDiagnostics(
+      [{ code: 'ARGUMENTS', location: 'cli', message: error instanceof Error ? error.message : String(error) }],
+      'text',
+      process.cwd(),
+    );
+    process.stderr.write(`\n${help}`);
     process.exit(2);
   }
   if (values.help) {
@@ -122,7 +127,6 @@ function parseCli(argv: string[]): CliOptions {
     format: format as 'text' | 'json',
     project: values.project,
     out: values.out,
-    attribute: values.attribute,
   };
 }
 

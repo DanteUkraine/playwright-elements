@@ -39,6 +39,16 @@ interface CoverageModule {
     chunkBest: Map<string, number>,
     relative: (file: string) => string,
   ): string[];
+  evaluateGroups(
+    groups: readonly { name: string; prefix: string; exclude?: readonly string[]; min: number; target: number }[],
+    files: readonly (readonly [string, FileCoverage])[],
+  ): {
+    readonly name: string;
+    readonly pct: number;
+    readonly total: number;
+    readonly empty: boolean;
+    readonly ok: boolean;
+  }[];
 }
 
 const SCRIPT = resolve(__dirname, '../../../test/ci/check-coverage.mjs');
@@ -59,6 +69,26 @@ const fileReport = (path: string, statements: readonly number[]): Record<string,
   });
   return { path, statementMap, s, branchMap: {}, b: {}, fnMap: {}, f: {} };
 };
+
+test('a group whose prefix matches no measured file fails instead of reporting 100%', async () => {
+  // The old formula answered 100 for an empty group, so a renamed prefix or a
+  // group that outlived its files looked like perfect coverage of nothing.
+  const module = await load();
+  const files = [['packages/testids/lib/cli/a.js', { toSummary: () => ({ lines: { covered: 9, total: 10 } }) }] as const];
+  const [cli, ghost] = module.evaluateGroups(
+    [
+      { name: 'cli', prefix: 'packages/testids/lib/cli/', min: 90, target: 92 },
+      { name: 'ghost', prefix: 'packages/testids/lib/nope/', min: 1, target: 2 },
+    ],
+    files,
+  );
+  expect(cli.ok).toBe(true);
+  expect(cli.pct).toBe(90);
+  expect(ghost.empty).toBe(true);
+  expect(ghost.total).toBe(0);
+  expect(ghost.pct).toBe(0);
+  expect(ghost.ok).toBe(false);
+});
 
 test('a c8 record without an `l` map still reports its covered lines', async () => {
   const module = await load();

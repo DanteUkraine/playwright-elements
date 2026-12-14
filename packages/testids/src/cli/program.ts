@@ -13,9 +13,11 @@
 import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import process from 'node:process';
+import { DEFAULT_TEST_ID_ATTRIBUTE } from '../attribute';
 import { Failure, printDiagnostics, type Diagnostic } from './diagnostics';
 import { analyzeDomWrites } from './dom-writes';
 import { emit } from './emit';
+import { GENERATOR_HEADER } from './header';
 import { renderStamps } from './render-stamps';
 import { resolveProject } from './scan';
 import { analyzeStampCalls } from './stamp-calls';
@@ -27,24 +29,18 @@ export interface RunOptions {
   format: 'text' | 'json';
   project?: string;
   out?: string;
-  attribute?: string;
 }
-
-const ATTRIBUTE = /^data-[a-z][a-z0-9_-]*$/;
 
 export async function run(options: RunOptions): Promise<void> {
   const cwd = process.cwd();
   try {
-    const attribute = options.attribute ?? 'data-testid';
-    if (!ATTRIBUTE.test(attribute)) {
-      throw new Failure(
-        [{ code: 'ARGUMENTS', location: 'cli', message: `--attribute must be a lowercase data-* name, got ${JSON.stringify(attribute)}` }],
-        2,
-      );
-    }
+    const attribute = DEFAULT_TEST_ID_ATTRIBUTE;
     const ts = await loadTypescript();
     const out = resolve(cwd, options.out ?? 'src/testIds/registry.generated.ts');
     const project = resolveProject(ts, cwd, options.project, out);
+    // Not a diagnostic: the run succeeds. But a gate that could not see part of
+    // the project has to say so, or green means less than it looks.
+    for (const note of project.notes ?? []) process.stderr.write(`generate-registry: ${note}\n`);
     if (!project.files.length) {
       throw new Failure(
         [{ code: 'NO_SOURCES', location: project.tsconfig ?? project.root, message: 'No TypeScript sources found to scan (tests, .d.ts, generated output and build artifacts are excluded)' }],
@@ -73,11 +69,18 @@ export async function run(options: RunOptions): Promise<void> {
       }
       const checker = program.getTypeChecker();
       for (const file of sub.files) {
-        if (!/\.[jt]sx?$/.test(file)) continue;
+        // `.mts`/`.cts` are TypeScript modules too: the fallback scan always
+        // accepted them, and dropping them here made a stamp in one invisible
+        // while `check` stayed green.
+        if (!/\.[cm]?[jt]sx?$/.test(file)) continue;
         const sourceFile = program.getSourceFile(file);
         if (!sourceFile) continue;
+        // A previously generated module declares every path it contains, so
+        // scanning one turns the generator's own output into a duplicate
+        // declaration when `--out` changes. Ownership, not the path, decides.
+        if (sourceFile.text.startsWith(GENERATOR_HEADER)) continue;
         // The stamp is a JSX spread; only a TSX/JSX module can carry one.
-        if (/\.[jt]sx$/.test(file)) {
+        if (/\.[cm]?[jt]sx$/.test(file)) {
           const result = analyzeStamps(ts, sourceFile, checker, file, attribute);
           stamps.push(...result.stamps);
           stampDiagnostics.push(...result.diagnostics);
@@ -98,7 +101,7 @@ export async function run(options: RunOptions): Promise<void> {
       ).values(),
     ];
     if (diagnostics.length) throw new Failure(diagnostics, 2);
-    const contents = renderStamps(stamps, { attribute });
+    const contents = renderStamps(stamps);
     // Every scanned file and tsconfig is an input: writing the output over one
     // of them would destroy a source, so `emit` refuses it by inode.
     const inputs = new Set<string>([

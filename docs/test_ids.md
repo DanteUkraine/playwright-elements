@@ -165,9 +165,11 @@ for (const [name, value] of Object.entries(testIds.props(stampId('watchlist.row'
 }
 ```
 
-`testIds.props` gives `{ 'data-testid': … }`, or a frozen `{}` when stripped. Folding needs the
-build to know `process.env.NODE_ENV` as a literal (Vite and the esbuild adapter do this for you);
-a bare pipeline must `define` it, or the attribute stays in production.
+`testIds.props` gives `{ 'data-testid': … }`, or a frozen `{}` when stripped. The lane reaches the
+bundle as a module constant: the adapters resolve the package's `lib/flag.js` to `flag.strip.js`
+or `flag.keep.js`, so no `define` is involved and a library build behaves like an app build. A
+pipeline with no adapter must swap that module itself — `define` cannot help, because `process`
+does not exist in a browser and no `define` survives the `typeof process` guard.
 
 ## Environment variables
 
@@ -196,7 +198,7 @@ always emits — no variable involved.
 | Macro | `vite dev` | present | value + codec |
 | Macro | `PE_TESTIDS=on vite build` | present | value + codec |
 | Macro | `vite build` | absent | **nothing** |
-| Runtime | `vite build` + defined `NODE_ENV` | absent | value builder + `pe1.` codec |
+| Runtime | `vite build` | absent | value builder + `pe1.` codec |
 
 ## The generated module
 

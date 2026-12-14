@@ -105,6 +105,24 @@ jobs:
         run: npm run lint
       - name: Lint the test suites
         run: npm run lint:tests
+  published-surface:
+    name: published surface (both tarballs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      # Not the tree: the tarballs, unpacked where an install would put them.
+      # A subpath that resolves only inside the repository, a bin that ships
+      # without its file, or a dependency range the release cannot satisfy
+      # fails here and not in a consumer's first `npm install`.
+      - name: Check the published surface
+        run: npm run ci:check-published-surface
   coverage:
     name: coverage gate (package suite under V8)
     runs-on: ubuntu-latest

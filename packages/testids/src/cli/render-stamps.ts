@@ -16,7 +16,8 @@
  * LF, trailing newline, no timestamps or absolute paths.
  */
 
-import { GENERATOR_HEADER, compare, quoted, type RenderOptions } from './header';
+import { DEFAULT_TEST_ID_ATTRIBUTE } from '../attribute';
+import { GENERATOR_HEADER, compare, quoted } from './header';
 import type { StampRecord } from './stamps';
 
 type Tree<T> = Map<string, Tree<T> | T>;
@@ -46,7 +47,7 @@ function treeSource<T>(tree: Tree<T>, leaf: (value: T) => string, depth = 1): st
     .join('\n');
 }
 
-export function renderStamps(stamps: readonly StampRecord[], options: RenderOptions): string {
+export function renderStamps(stamps: readonly StampRecord[]): string {
   const sorted = [...stamps].sort((a, b) => compare(a.path, b.path));
   const idLeaves = sorted.map((stamp): [readonly string[], string] => {
     const segments = stamp.path.split('.');
@@ -71,7 +72,10 @@ export function renderStamps(stamps: readonly StampRecord[], options: RenderOpti
     `import { stampExactSelector, stampFamilySelector, stampId, stampSelector } from '@playwright-elements/testids/stamp';`,
     `import type { TestId } from '@playwright-elements/testids/stamp';`,
     '',
-    `export const testIdAttribute = ${quoted(options.attribute)};`,
+    // The attribute is fixed: the adapters and `stampProps` write `data-testid`
+    // and nothing in the lane can configure it, so the registry states the one
+    // value instead of mirroring a flag that no longer exists.
+    `export const testIdAttribute = ${quoted(DEFAULT_TEST_ID_ATTRIBUTE)};`,
     '',
     `export const ids = {\n${treeSource(treeFrom(idLeaves), (value) => value)}\n} as const`,
     '',

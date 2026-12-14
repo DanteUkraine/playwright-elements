@@ -98,6 +98,7 @@ a new public name, and `check-docs-coverage` fails when one is undocumented.
 | `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS` | the path is not a well-formed literal |
 | `MACRO_KEY_FORM`, `MACRO_KEY_TYPE`, `MACRO_KEY_BINDING` | the key is not a string-typed binding live at the stamp |
 | `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT`, `MACRO_OUT_OF_PROJECT` | app code pulled the runtime or the registry into the browser graph, or the stamp is outside every tsconfig |
+| `UNRESOLVED_STAMP_IMPORT` | a `stampId` call the generator cannot prove is this package's: the path would be missing from the registry while `check` stayed green |
 | `RAW_ATTRIBUTE`, `UNSAFE_SPREAD` | a hand-written attribute (JSX, `setAttribute`, `dataset`, a markup string), or an unwrapped opaque spread |
 | `RETAINED_ATTRIBUTE`, `RETAINED_TEST_ID`, `UNANALYZED_MODULE` | a production artifact still carries the attribute, a value, or a module the scan could not read |
 | `DUPLICATE_PATH`, `DUPLICATE_VALUE`, `DUPLICATE_KIND`, `LEAF_AND_GROUP` | the registry cannot be generated unambiguously |
@@ -107,7 +108,7 @@ a new public name, and `check-docs-coverage` fails when one is undocumented.
 
 ## CLI contract
 
-`generate-registry generate | check`, flags `--project`, `--out`, `--attribute`, `--format`,
+`generate-registry generate | check`, flags `--project`, `--out`, `--format`,
 `--version`, `--help`. Exit codes: `0` success, `1` drift (`check` only), `2` arguments,
 declarations or an incomplete migration, `3` I/O or lock. Diagnostics go to stderr as
 `file:line:col [CODE] message` (or a JSON array with `--format json`); data goes to stdout.

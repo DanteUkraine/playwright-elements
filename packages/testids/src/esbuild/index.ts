@@ -38,7 +38,7 @@ import { resolveProject } from '../cli/scan';
 import { analyzeStamps, dedupeStamps, validateStamps, type StampRecord } from '../cli/stamps';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import type { Diagnostic } from '../cli/diagnostics';
-import { pathKey } from '../vite/paths';
+import { flagVariant, isOwnStrippable, pathKey } from '../vite/paths';
 import {
   forceHelperModule,
   isMacroModuleId,
@@ -62,10 +62,18 @@ export interface EsbuildBuild {
     readonly tsconfig?: string;
   };
   onStart(callback: () => Promise<void> | void): void;
+  onResolve(
+    options: { readonly filter: RegExp },
+    callback: (args: { readonly path: string; readonly importer: string }) => EsbuildResolveResult | null,
+  ): void;
   onLoad(
     options: { readonly filter: RegExp },
     callback: (args: { readonly path: string }) => Promise<EsbuildLoadResult | null> | EsbuildLoadResult | null,
   ): void;
+}
+
+export interface EsbuildResolveResult {
+  readonly path: string;
 }
 
 export interface EsbuildLoadResult {
@@ -85,6 +93,15 @@ const stripLane = (): boolean => {
   if (flag === 'on') return false;
   return true;
 };
+
+/**
+ * The lane flag as a module. `strippable` imports `./flag`, and this decides
+ * which copy the bundle receives: a browser has no `process`, no `define`
+ * survives the guard in `./flag`, and an esbuild plugin cannot add a `define`
+ * at all. The variant is taken from the importer's own directory, so every
+ * copy of the package (pnpm, a nested duplicate) gets the flag that belongs to
+ * it.
+ */
 
 const format = (diagnostics: readonly Diagnostic[]): string =>
   diagnostics.map((d) => `  ${d.location ?? 'build'} [${d.code}] ${d.message}`).join('\n');
@@ -156,6 +173,14 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
         if (diagnostics.length) {
           throw new Error(`[playwright-elements/testids] macro build failed:\n${format(diagnostics)}`);
         }
+      });
+      // Go regexps have no non-capturing groups, so this filter is what
+      // esbuild can compile. The importer check keeps a consumer module that
+      // happens to spell `./flag` untouched.
+      build.onResolve({ filter: /^\.\/flag(\.js)?$/ }, (args) => {
+        const from = pathKey(args.importer.split('?')[0]);
+        if (!isOwnStrippable(from)) return null;
+        return { path: flagVariant(from, stripLane()) };
       });
       build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
         if (!ts) return null;

@@ -51,7 +51,7 @@ for entry in stamp strippable vite macro; do
     echo "  ✅ PASS: packages/testids/lib/${entry}.js"
     PASSED=$((PASSED + 1))
   else
-    echo "  ❌ FAIL: packages/testids/lib/${entry}.js"
+    echo "  ❌ FAIL: packages/testids/lib/${entry}.js (standalone package entry)"
     FAILED=$((FAILED + 1))
   fi
 done

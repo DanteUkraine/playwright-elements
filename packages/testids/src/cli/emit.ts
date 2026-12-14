@@ -33,6 +33,17 @@ import { GENERATOR_HEADER } from './header';
 const owned = (text: string): boolean =>
   text.startsWith(GENERATOR_HEADER + '\n') || text.startsWith(GENERATOR_HEADER + '\r\n');
 
+/**
+ * The same text with CRLF folded to LF.
+ *
+ * The writer emits LF and compares bytes, but a checkout with `core.autocrlf`
+ * (Git for Windows' default, and no `.gitattributes` can bind a consumer's
+ * clone) hands back CRLF. Comparing raw bytes then reports drift on a registry
+ * nobody edited - forever, because regenerating writes LF and git rewrites it
+ * again. The translation is not an edit, so it is not drift.
+ */
+const foldEol = (buffer: Buffer): Buffer => Buffer.from(buffer.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
+
 const fileIdentity = (info: Stats): string => `${info.dev}:${info.ino}`;
 
 const optionalStat = (file: string): Stats | undefined => {
@@ -70,7 +81,7 @@ export function emit(root: string, out: string, inputs: ReadonlySet<string>, con
   const expected = Buffer.from(contents, 'utf8');
   const existingInfo = optionalStat(out);
   const existing = existingInfo && !existingInfo.isSymbolicLink() ? readFileSync(out) : undefined;
-  if (existing?.equals(expected)) return location;
+  if (existing?.equals(expected) || (existing !== undefined && foldEol(existing).equals(expected))) return location;
   if (check) {
     throw new Failure(
       [{ code: 'OUT_OF_DATE', location, message: 'Registry is out of date or missing. Run generate-registry.' }],
@@ -99,7 +110,7 @@ export function emit(root: string, out: string, inputs: ReadonlySet<string>, con
     outputPath(root, out, inputs);
     const currentInfo = optionalStat(out);
     const current = currentInfo && !currentInfo.isSymbolicLink() ? readFileSync(out) : undefined;
-    if (current?.equals(expected)) return location;
+    if (current?.equals(expected) || (current !== undefined && foldEol(current).equals(expected))) return location;
     if (current !== undefined && !owned(current.toString('utf8'))) {
       fail('UNOWNED_OUTPUT', location, 'Output changed while generating');
     }

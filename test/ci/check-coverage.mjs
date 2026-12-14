@@ -120,6 +120,40 @@ export const lostLinesOf = (coverage, chunkBest, relative) => {
   return lost;
 };
 
+/**
+ * Per-group line coverage.
+ *
+ * A group whose prefix matches no file is a FAILURE, not 100%: the old formula
+ * divided by zero and answered `100`, so a renamed or misspelled prefix - or a
+ * group that outlived its files - reported a perfect score while measuring
+ * nothing. The floor was the only signal that an area was still covered, and it
+ * could be satisfied by the absence of the area.
+ */
+export const evaluateGroups = (groups, files) =>
+  groups.map((group) => {
+    let covered = 0;
+    let total = 0;
+    for (const [rel, data] of files) {
+      if (!rel.startsWith(group.prefix)) continue;
+      if ((group.exclude ?? []).some((prefix) => rel.startsWith(prefix))) continue;
+      const lines = data.toSummary().lines;
+      covered += lines.covered;
+      total += lines.total;
+    }
+    const pct = total ? +(100 * covered / total).toFixed(2) : 0;
+    return {
+      name: group.name,
+      prefix: group.prefix,
+      covered,
+      total,
+      pct,
+      min: group.min,
+      target: group.target,
+      empty: total === 0,
+      ok: total > 0 && pct >= group.min,
+    };
+  });
+
 const main = () => {
   const root = process.cwd();
   const dumpDir = process.argv[2] ?? process.env.PE_COVERAGE_DIR;
@@ -210,30 +244,26 @@ const main = () => {
     process.exit(1);
   }
 
-  let failed = false;
+  const verdicts = evaluateGroups(groups, files);
+  let failed = verdicts.some((verdict) => !verdict.ok);
   console.log('Group                              Lines      Min   Target   CI');
   console.log('-------------------------------------------------------------------------');
-  for (const group of groups) {
-    let covered = 0;
-    let total = 0;
-    for (const [rel, data] of files) {
-      if (!rel.startsWith(group.prefix)) continue;
-      if ((group.exclude ?? []).some((prefix) => rel.startsWith(prefix))) continue;
-      const lines = data.toSummary().lines;
-      covered += lines.covered;
-      total += lines.total;
-    }
-    const pct = total ? +(100 * covered / total).toFixed(2) : 100;
-    const ok = pct >= group.min;
-    if (!ok) failed = true;
+  for (const verdict of verdicts) {
     const pad = (value, width) => String(value).padEnd(width);
+    const shown = verdict.empty ? 'no files' : `${verdict.pct}%`;
     console.log(
-      `${pad(group.name, 34)} ${pad(`${pct}%`, 9)} ${pad(`${group.min}%`, 5)} ${pad(`${group.target}%`, 8)} ${ok ? 'pass' : 'FAIL'}`,
+      `${pad(verdict.name, 34)} ${pad(shown, 9)} ${pad(`${verdict.min}%`, 5)} ${pad(`${verdict.target}%`, 8)} ${verdict.ok ? 'pass' : 'FAIL'}`,
     );
-    if (!ok) {
-      console.log(`  ${covered}/${total} lines; below the ratchet. Raise coverage, or lower the min only with a reviewer's sign-off.`);
-    } else if (pct < group.target) {
-      console.log(`  ${covered}/${total} lines; ${(group.target - pct).toFixed(2)} points below the release target.`);
+    if (verdict.empty) {
+      console.log(
+        `  the prefix ${JSON.stringify(verdict.prefix)} matched no measured file. A group that measures nothing cannot pass: fix the prefix, or delete the group.`,
+      );
+    } else if (verdict.pct < verdict.min) {
+      console.log(
+        `  ${verdict.covered}/${verdict.total} lines; below the ratchet. Raise coverage, or lower the min only with a reviewer's sign-off.`,
+      );
+    } else if (verdict.pct < verdict.target) {
+      console.log(`  ${verdict.covered}/${verdict.total} lines; ${(verdict.target - verdict.pct).toFixed(2)} points below the release target.`);
     }
   }
   console.log('');

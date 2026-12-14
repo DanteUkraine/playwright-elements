@@ -53,14 +53,20 @@ test('the root entry is the union of the two', () => {
   expect(lib('index.js')).toEqual([...new Set([...STAMP, 'TEST_IDS_ENABLED', 'omitTestIdAttribute', 'testIds'])].sort());
 });
 
-test('loading the stamp or the strippable entry pulls two modules and no dependency', () => {
-  for (const entry of ['stamp', 'strippable']) {
+test('loading the stamp or the strippable entry pulls only package modules, no dependency', () => {
+  // `strippable` pulls three: the attribute constant, the lane flag and itself.
+  // The flag is a module on purpose - the build adapters swap THAT module for a
+  // constant, so the lane cannot be decided by a `process` a browser lacks.
+  for (const [entry, expected] of [
+    ['stamp', '2'],
+    ['strippable', '3'],
+  ] as const) {
     const loaded = execFileSync(
       process.execPath,
       ['-e', `const b=Object.keys(require.cache).length;require(${JSON.stringify(resolve(pkgRoot, 'lib', `${entry}.js`))});console.log(Object.keys(require.cache).length-b)`],
       { encoding: 'utf8', env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' } },
     ).trim();
-    expect(loaded, `${entry} loaded ${loaded} modules`).toBe('2');
+    expect(loaded, `${entry} loaded ${loaded} modules`).toBe(expected);
   }
 });
 
