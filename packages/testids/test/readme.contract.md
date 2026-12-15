@@ -202,11 +202,11 @@ reads `.ts`/`.tsx`, so a `stampId` call inside a `.vue` or `.svelte` template is
 
 | In JSX, in this lane | What the generator says |
 |---|---|
-| `data-testid={testIds.value(…)}}` | `RAW_ATTRIBUTE` - an explicit attribute in JSX is macro mode's to refuse |
+| `data-testid={testIds.value(…)}` | `RAW_ATTRIBUTE` - an explicit attribute in JSX is macro mode's to refuse |
 | `{...testIds.props(…)}` | `UNSAFE_SPREAD` - macro mode cannot read the keys of a non-literal spread |
 | `stampId(path)` inside a helper such as `tid` | `MACRO_PATH_NOT_LITERAL` - the path has to be a literal at the call site |
 
-`tid` above is therefore a test-lane helper, not a generator-friendly one. A project that mixes
+The `tid` helper below is therefore a test-lane helper, not a generator-friendly one. A project that mixes
 macro JSX with runtime templates has to keep the runtime part out of the project the generator
 reads, or drive the ids by pattern (`getByTestId(/^pe1\./)`) and skip `check`.
 
