@@ -251,88 +251,91 @@ Test IDs provide:
 
 ### How do I create a Test ID?
 
-```typescript
-import { sid, factory } from 'playwright-elements';
-
-// Static ID
-const buttonId = sid<'button'>('submit-button');
-
-// Factory for dynamic IDs
-const button = factory<'button'>('btn');
-const submitId = button('submit'); // 'btn-submit'
-```
-
-### How do I use Test IDs in React components?
+Write it where the element is. In JSX the stamp is a macro (no import, the build rewrites it):
 
 ```tsx
-import { testIdProps } from 'playwright-elements';
-import { ids } from './testIds';
-
-function MyButton() {
-  return <button {...testIdProps(ids.button.submit)}>Submit</button>;
+export function SubmitButton() {
+  return <button {...testIdProps('checkout.submit')}>Submit</button>
 }
 ```
 
-This spreads `data-testid="btn-submit"` onto the element.
+A list item needs one ID per instance — pass a `string`-typed local as the second argument:
+
+```tsx
+export function Row({ rowId, label }: { rowId: string; label: string }) {
+  return <li {...testIdProps('checkout.row', rowId)}>{label}</li>
+}
+```
+
+Outside JSX (Vue, Angular, plain TS) you build the value yourself:
+
+```typescript
+import { stampId } from '@playwright-elements/testids/stamp';
+import { testIds } from '@playwright-elements/testids/strippable';
+
+const id = testIds.value(stampId('checkout.submit'));
+```
+
+Then `npx generate-registry generate` writes the typed module your tests import.
+
+### How do I use Test IDs in React components?
+
+Add the plugin to `vite.config.ts`, add `"types": ["@playwright-elements/testids/macro"]` to
+`tsconfig.json`, and spread the stamp as the last spread on a DOM element. A component that
+forwards unknown props must wrap them first:
+
+```tsx
+import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';
+
+function Panel({ title, ...rest }: { title: string } & ComponentProps<'section'>) {
+  return <section {...omitTestIdAttribute(rest)} {...testIdProps('panel.root')}>{title}</section>
+}
+```
+
+The build refuses an unwrapped opaque spread with `UNSAFE_SPREAD`, because a caller could pass
+`data-testid` under a key no static analysis can see.
 
 ### How do I select elements by Test ID?
 
 ```typescript
-import { $byTestId, $byTestIdPrefix } from 'playwright-elements';
+import { $byTestId } from 'playwright-elements';
+import { ids, selectors } from './testIds/registry.generated';
 
-// Exact match
-const button = $byTestId(ids.button.submit);
-
-// Prefix match (all buttons)
-const allButtons = $byTestIdPrefix(buttonFactory);
+const submit = $byTestId(ids.checkout.submit);       // exact, typed
+await page.locator(selectors.checkout.submit).click(); // the CSS selector string
 ```
+
+`$byTestId` is exact-only in 2.0: a path family is a `selectors.<path>.family()` entry in the
+generated module, and keyed IDs are `selectors.<path>.exact(key)`.
 
 ### What's the difference between `$byTestId` and Playwright's `getByTestId`?
 
-`$byTestId` creates a CSS selector (`[data-testid="..."`]) while Playwright's `getByTestId` uses a native locator. The CSS approach:
-
-1. Works when passing selectors to `page.locator()`
-2. Is consistent with other selector types
-3. Can be composed with other selectors
-
-The exact-match semantics are identical.
+`$byTestId` creates a CSS selector (`[data-testid="..."]`) while Playwright's `getByTestId` uses
+a native locator. The CSS approach works when passing selectors to `page.locator()`, is
+consistent with the other selector types and composes with them. The exact-match semantics are
+identical.
 
 ### Can I use Test IDs without the full playwright-elements?
 
-Yes! There are two options:
+Yes — `@playwright-elements/testids` is a separate npm package with **zero runtime
+dependencies** and no `vite` peer dependency. Its `/vite` and `/esbuild` adapters are subpaths
+over one framework-neutral transform, and `/stamp`, `/strippable`, `/macro` load nothing else.
 
-**Option 1 — Standalone package (recommended):**
-```bash
-npm install -D @playwright-elements/testids
-```
-```typescript
-import { sid, factory, testIdProps } from '@playwright-elements/testids';
-```
-This is a separate npm package with **zero runtime dependencies**. Nothing from Playwright or lodash is installed in your `node_modules`.
-
-**Option 2 — Subpath import (backward compatible):**
-```typescript
-import { sid, factory, testIdProps } from 'playwright-elements/testids';
-```
-This loads zero Playwright modules at runtime, but still installs the full `playwright-elements` package.
+The root package re-exports the survivors through `playwright-elements/testids` and
+`playwright-elements/testIds/stamp` for projects that already depend on it.
 
 ### How do I validate my Test IDs?
 
-Use `assertNoPrefixCollisions`:
+Two commands and one flag:
 
-```typescript
-import { assertNoPrefixCollisions, factory, sid } from 'playwright-elements';
-
-const ids = {
-  button: factory<'button'>('btn'),
-  nav: {
-    item: sid<'nav.item'>('btn-item'), // This will cause a collision!
-  }
-} as const;
-
-// This will throw an error if collisions are detected
-assertNoPrefixCollisions(ids);
+```bash
+npx generate-registry generate   # writes the module
+npx generate-registry check      # exit 1 on drift, exit 2 on a declaration error
 ```
+
+Duplicate paths, leaf/branch conflicts, a non-literal path, a key that is not a string-typed
+binding and a hand-written `data-testid` all fail with `file:line:col` — the build judges the
+whole project, exactly like the CLI.
 
 ---
 
@@ -659,18 +662,23 @@ test('my test', async ({ auth }) => {
 
 ### How do I handle dynamic content?
 
-Use factories and prefix selectors:
+Pass a key to the stamp, and select the family when you do not know the key:
+
+```tsx
+// In the component — productId is a string-typed local
+<div {...testIdProps('list.item', productId)} />
+```
 
 ```typescript
-const item = factory<'list.item'>('list-item');
+// One instance
+await page.locator(selectors.list.item.exact(productId)).click();
 
-// In component
-<div {...testIdProps(item(product.id))} />
-
-// In test
-const allItems = $byTestIdPrefix(item);
-await allItems.filter({ hasText: 'Product 123' }).first().click();
+// Every instance of the family
+await page.locator(selectors.list.item.family()).filter({ hasText: 'Product 123' }).first().click();
 ```
+
+The generated module carries `exact(key)` and `family()` for every keyed path; the stamp itself
+accepts only a string-typed binding, so a number or a property read is a build error.
 
 ---
 

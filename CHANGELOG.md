@@ -7,6 +7,170 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## @playwright-elements/testids [2.0.1] - 2026-12-15
+
+### 🐛 Fixed
+
+- The Vite adapter's build time grew with the square of the project: for every module it validated
+  all stamps of the project again and rebuilt the list of their values, and the artifact scan then
+  searched each emitted file once per value. The uniqueness check now costs what the module
+  declares, the list is built once per scan, and a file is read in one pass. A build of 2,000
+  components with 6,000 stamps went from 22.5 s to 4.8 s. Diagnostics and output are unchanged.
+
+---
+
+## playwright-elements [2.0.0] - 2026-12-14
+
+The first stable release of this surface. `1.21.0-rc1` and `1.21.0-rc2` did reach the registry, but
+only under the `rc` tag: `latest` has stayed on `1.20.0`. They described these deletions as a
+*minor*, and a minor cannot hold them — under a `^1` range a plain `npm update` would take eighteen
+exports and two subpaths out of a consumer's tree. The stable line therefore starts at 2.0.0;
+`1.21.0` will never be published.
+
+### 💥 Breaking changes
+
+Removed from the root entry point (present in the published `1.20.0`), eighteen values in total:
+`sid`, `factory`, `bareFactory`, `ns`, `unsafeId`, `isIdFactory`, `assertNoPrefixCollisions`,
+`createStrippableAttribute`, `createTestIds`, `testIdValue`, `testIdProps` as a runtime function,
+the four `testId*Selector` helpers, `$byTestIdPrefix`, `$byTestIdContaining` and
+`$byTestIdEndingWith`. Removed from the `exports` map: `./testIds/builder` and `./testIds/selectors`.
+The types `IdFactory` and `StrippableAttribute` go with them.
+
+### 🔧 Changed
+
+- **Dependency:** `@playwright-elements/testids` is `^2.0.0`. Publishing this package before the
+  testids release leaves a range nobody can install, so the tag order is testids, then this — and
+  `publish.yml` now refuses the second publish until `npm view` resolves the dependency.
+- `setTestIdAttribute` keeps one honest scope: it syncs `$byTestId` with Playwright's own
+  `use.testIdAttribute`. Stamps always write `data-testid`; a project that configures another
+  attribute for its own selectors is not stamping its elements.
+
+---
+
+## playwright-elements [1.21.0-rc1] - 2026-12-10
+
+### 💥 Breaking changes
+
+The root package follows `@playwright-elements/testids@2.0.0-rc1`, which deletes the 1.x
+declaration API. Nothing in `playwright-elements` re-adds it:
+
+- `sid`, `factory`, `bareFactory`, `ns`, `unsafeId`, `defineTestId`, `defineTestIdScope`,
+  `createStrippableAttribute`, `createTestIds`, `quote`, `testIdValue` and the
+  `testId*Selector` helpers are **gone from the root entry point** as well.
+- `testIdProps` is no longer an exported function: it is the macro (`/macro` in the package,
+  nothing at run time here).
+- `$byTestId` is exact-only; the prefix/contains/ends-with variants were the 1.x selector API.
+
+### 🔧 Changed
+
+- **Dependency:** `@playwright-elements/testids` is `^2.0.0-rc1`. The root re-exports the
+  package's survivors through `./testIds/stamp`, `./testids` (zero-dependency entry) and the
+  main entry (`stampId`, `stampProps`, the three stamp selectors, `omitTestIdAttribute`,
+  `testIds`, `TEST_IDS_ENABLED`, `$byTestId`, `setTestIdAttribute`, `getTestIdAttribute`).
+- **Removed:** the orphan `src/testIds/index.ts` barrel. Nothing imported it: the main entry
+  pulls the three modules directly and `./testids` re-exports the package.
+
+---
+
+## @playwright-elements/testids [2.0.0] - 2026-12-14
+
+### 💥 Breaking changes
+
+- `generate-registry --attribute` is gone: the adapters and `stampProps` always write
+  `data-testid`, so a registry that named another attribute described a DOM the stamps never
+  produce. The generated `testIdAttribute` is a constant. The flag now exits 2 (`ARGUMENTS`).
+- `omitTestIdAttribute(props, attribute?, strip?)` gains its third parameter — the lane the build
+  chose. It was already being written into the call by both adapters and ignored by the helper, so
+  a build where `process.env` is not defined at all - the esbuild adapter, or any bundler with no
+  `define` - kept the attribute of every spread whose stamp it had just stripped. A `vite build`
+  was never affected: Vite folds `NODE_ENV` to `production` for every mode, `staging` included.
+- **Runtime mode strips in the browser by default.** `TEST_IDS_ENABLED` read `process.env` through
+  an alias, which no bundler can fold: a `vite build` of a template app (no plugin) shipped
+  `data-testid` to production, and `PE_TESTIDS=off` had no effect there because a browser has no
+  environment. The two inputs are now read as literal `process.env.PE_TESTIDS` and
+  `process.env.NODE_ENV` expressions, so the lane a bundle gets is the one its bundler folded.
+  When neither is known - a browser artifact with no `define` at all - the answer is now "strip";
+  Node (tests, SSR, the CLI) still enables.
+- `peerDependencies.typescript` is `>=5.0.0 <7.0.0`. TypeScript 7 is the native compiler and
+  ships without `ScriptKind`/`ScriptTarget`; the CLI now says so in one diagnostic
+  (`TYPESCRIPT_MISSING`) instead of throwing `Cannot read properties of undefined (reading 'TSX')`.
+
+### ✨ Added
+
+- `lib/flag.{strip,keep}.js`: the lane as a module. Both adapters resolve the package's own
+  `./flag` import to the constant, so the lane reaches a bundle in every output format and in
+  library builds, with no `process.env` in sight. A project with no adapter folds
+  `process.env.PE_TESTIDS` / `process.env.NODE_ENV` through its own `define`; the module names both
+  literally, which is what makes that work.
+- `UNRESOLVED_STAMP_IMPORT`: a `stampId` call the generator cannot prove is this package's. Before,
+  such a call was skipped silently and `check` stayed green over a registry that lacked the path.
+- `testIdsPlugin({ lane })` on the esbuild adapter. esbuild hands a plugin no `command`, so
+  `esbuild --serve` was the same build as `esbuild` and stripped the test IDs a dev loop needs.
+  The option is read once when the build starts and wins over `PE_TESTIDS` in both directions.
+- A fallback scan with no tsconfig now says what it did not scan.
+
+### 🐛 Fixed
+
+- `stampId` reached through a local barrel (or any re-export chain) is a declaration again: the
+  call is proved through the checker, not by matching the import text.
+- Stamps in `.mts`/`.cts` modules are scanned; the file loop dropped them after the directory walk
+  had accepted them.
+- A previously generated module at another path is no longer a `DUPLICATE_PATH` against the
+  generator's own output: any file carrying the generator header is skipped.
+- The transform emits a source map when an edit moves a line, instead of claiming `map: null` for
+  text whose line numbers changed. When the edit stays on one line it still answers `null`, which
+  is then the truth.
+- `check` no longer reports drift on a CRLF checkout of an unchanged registry, and the repository
+  ships `.gitattributes` to keep the working tree LF.
+- The parse-error path prints `cli [ARGUMENTS] message` like every other diagnostic, instead of a
+  bare prefix.
+
+---
+
+## @playwright-elements/testids [2.0.0-rc1] - 2026-12-10
+
+### 💥 Breaking changes
+
+`@playwright-elements/testids` 2.0 is the macro lane only. One declaration form, one plugin call,
+one CLI verb pair, and no bundler in the core.
+
+**Deleted, not renamed** — the survivors already cover each one:
+
+| 1.x | 2.0 |
+|---|---|
+| `sid`, `factory`, `bareFactory`, `ns`, `unsafeId`, `defineTestId`, `defineTestIdScope` | `stampId` (code) or `{...testIdProps('p')}` (JSX) |
+| `testIdValue(id)` | `testIds.value(id)` |
+| `createStrippableAttribute`, `createTestIds`, `quote` | `testIds` |
+| `testIdSelector`/`testIdPrefixSelector`/`testIdContainsSelector`/`testIdEndsWithSelector` | `stampSelector`, `stampExactSelector`, `stampFamilySelector` |
+| `testIdsPlugin({ macro: true, strip: 'strict' })` | `testIdsPlugin()` |
+| the `/builder`, `/registry`, `/selectors` subpaths | removed — the generated module imports `/stamp` only |
+| the `migrate` and `discover` CLI verbs, `--macro`, `--no-selectors` | `generate-registry generate` / `check` |
+
+**Kept unchanged:** the `data-testid` attribute, the `pe1.` value format, `PE_TESTIDS`
+precedence, `omitTestIdAttribute(props)`, `stampId`/`stampProps`/`parseStampValue`, the
+diagnostic codes, and every `pe1.` selector helper.
+
+### ✨ Added
+
+- **`/macro`** — the ambient `testIdProps` declaration, so the stamp needs no import:
+  `{ "types": ["@playwright-elements/testids/macro"] }`.
+- **`/esbuild`** — an adapter over the same transform, typed structurally, so esbuild is not a
+  dependency. The Vite adapter and this one share `analyze`/`transform`/`core`; neither pulls a
+  framework module (checked by `check-subpath-purity`).
+- **`RAW_ATTRIBUTE` for hand-written DOM writes** — `setAttribute('data-testid', …)`,
+  `element.dataset.testid = …` and markup strings that spell the attribute now fail the build
+  with `file:line:col`, instead of surviving until the artifact scan.
+
+### 🔧 Changed
+
+- **No `vite` peer dependency.** Vite and esbuild are adapters, not requirements.
+- **The CLI reads two declaration forms**: `{...testIdProps('p')}` in JSX and
+  `stampId('p'[, key])` in code, judged against one project-wide path table.
+- **The generated module's header has one source** (`cli/header.ts`), so the analyzer recognises
+  the file the CLI writes instead of a copy that had drifted.
+
+---
+
 ## [1.20.0] - 2026-11-10
 
 ### 🔧 Tooling & Dependencies

@@ -2,6 +2,11 @@ import { defineConfig, devices } from '@playwright/test';
 
 
 export default defineConfig({
+  // A run deletes its output directory before it starts. Two suites running
+  // at once (the integration lane and a gate, say) must not delete each
+  // other's traces, so every config owns its own directory under the one
+  // gitignored `test-results/`.
+  outputDir: 'test-results/unit',
   projects: [
     {
       name: 'Types tests',

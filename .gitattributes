@@ -1,0 +1,7 @@
+# LF in the working tree on every platform: the generated registry is compared
+# byte for byte, so a checkout that rewrites its line endings makes `check` fail
+# forever on a file nobody edited. See test/ci/check-coverage.sh and
+# packages/testids/src/cli/emit.ts.
+* text=auto eol=lf
+*.png binary
+*.jpg binary

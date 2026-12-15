@@ -202,49 +202,62 @@ await app.header.navigation.items.first().click();
 - **Reusable** - Define once, use everywhere
 - **Maintainable** - Changes in one place propagate throughout
 
-### Type-Safe Test IDs (v1.19.0+)
+### Type-Safe Test IDs (2.0)
 
-For even better type safety, use the Test IDs module:
+A test ID exists once, in the component, and ships never. You write a *stamp* where the element
+is; `generate-registry` turns every stamp into a typed module your tests import; the production
+build takes the ID — and its value — back out.
 
-```typescript
-// testIds.ts
-import { factory, sid } from 'playwright-elements';
-
-export const ids = {
-  login: {
-    username: sid<'login.username'>('username-input'),
-    password: sid<'login.password'>('password-input'),
-    submit: sid<'login.submit'>('submit-button'),
-  },
-  button: factory<'button'>('btn')
-} as const;
-
-// Use in components (React example)
-import { testIdProps } from 'playwright-elements';
-import { ids } from './testIds';
-
-function LoginForm() {
+```tsx
+// components/LoginForm.tsx —— macro mode: the plugin rewrites the stamp
+export function LoginForm() {
   return (
     <form>
-      <input {...testIdProps(ids.login.username)} type="text" />
-      <input {...testIdProps(ids.login.password)} type="password" />
-      <button {...testIdProps(ids.login.submit)} type="submit">Login</button>
+      <input {...testIdProps('login.username')} type="text" />
+      <input {...testIdProps('login.password')} type="password" />
+      <button {...testIdProps('login.submit')} type="submit">Login</button>
     </form>
   );
 }
+```
 
-// Use in tests
+```bash
+npx generate-registry generate   # writes src/testIds/registry.generated.ts
+npx generate-registry check      # CI gate: exit 1 when the module is stale
+```
+
+```typescript
+// tests/login.spec.ts
 import { $byTestId } from 'playwright-elements';
+import { ids, selectors } from '../../src/testIds/registry.generated';
 
 const usernameField = $byTestId(ids.login.username);
 await usernameField.fill('admin');
+await page.locator(selectors.login.submit).click();
+```
+
+Two files enable it, and nothing else:
+
+```ts
+// vite.config.ts
+import { testIdsPlugin } from '@playwright-elements/testids/vite';
+export default defineConfig({ plugins: [testIdsPlugin(), react()] });
+```
+
+```json
+// tsconfig.json —— the macro needs no import
+{ "compilerOptions": { "types": ["@playwright-elements/testids/macro"] } }
 ```
 
 **Benefits:**
-- **Compile-time type checking** - Prevent selector typos
-- **Autocompletion** - IDE suggests available IDs
-- **Refactoring support** - Change IDs in one place
-- **Zero runtime overhead** - All types are erased at compile time
+- **One source** — the ID is written where the element is, not in a parallel registry
+- **Compile-time checking** — the generated module is typed, so a typo is a type error
+- **Nothing in production** — macro mode removes the attribute before JSX lowering
+- **Framework-neutral** — the stamp is a build transform; React, Vue, Svelte or no framework
+
+Whether the attribute appears at all is one variable, `PE_TESTIDS`: `on` emits even in a
+production build (the E2E lane), `off` strips even in dev. The full contract is
+[the Test IDs page](./test_ids.md).
 
 ---
 

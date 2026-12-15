@@ -1,45 +1,15 @@
 /**
- * Zero-dependency entry point for the testIds module.
- * This re-exports only the builder utilities without any Playwright or lodash dependencies.
+ * Zero-dependency entry point for test IDs.
  *
- * Use this import path: `playwright-elements/testids`
+ * Re-exports the stamp codec and the runtime stripping helpers from
+ * `@playwright-elements/testids` — no Playwright, no lodash. Import this path
+ * when the caller must not pull the browser automation library:
  *
- * For selectors ($byTestId, etc.), import from the main entry point or from:
- * `playwright-elements/testIds/selectors`
+ *   import { stampId, testIds } from 'playwright-elements/testids'
  *
- * For zero-dep string selectors (no Playwright), import from:
- * `@playwright-elements/testids/selectors`
+ * The Playwright-bound selectors (`$byTestId`) live on the main entry point.
+ *
+ * @packageDocumentation
  */
 
-export type {
-  TestId,
-  IdFactory,
-} from './testIds/builder';
-
-export {
-  sid,
-  factory,
-  bareFactory,
-  ns,
-  testIdProps,
-  testIdValue,
-  isIdFactory,
-  unsafeId,
-  assertNoPrefixCollisions,
-} from './testIds/builder';
-
-export {
-  createStrippableAttribute,
-  createTestIds,
-  testIds,
-  TEST_IDS_ENABLED,
-} from '@playwright-elements/testids';
-
-export type { StrippableAttribute } from '@playwright-elements/testids';
-
-export {
-  testIdSelector,
-  testIdPrefixSelector,
-  testIdContainsSelector,
-  testIdEndsWithSelector,
-} from '@playwright-elements/testids';
+export * from '@playwright-elements/testids';

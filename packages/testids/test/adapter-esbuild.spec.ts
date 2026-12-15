@@ -1,0 +1,318 @@
+/**
+ * The esbuild adapter, on a fixture with no React.
+ *
+ * The suite drives the adapter's own hooks — `onStart`, `onResolve` and
+ * `onLoad` — with the protocol esbuild documents, and the last tests run the
+ * real binary (`esbuild` is a devDependency of this package) against a fixture
+ * with no framework: the hooks and the artifact are both covered.
+ */
+
+import { test, expect } from '@playwright/test';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  testIdsPlugin,
+  type EsbuildBuild,
+  type EsbuildLoadResult,
+  type EsbuildPluginOptions,
+  type EsbuildResolveResult,
+} from '../lib/esbuild/index';
+import { pathKey } from '../src/vite/paths';
+
+const FIXTURE = resolve(__dirname, 'fixtures/no-framework');
+
+interface Harness {
+  readonly dir: string;
+  readonly start: () => Promise<void>;
+  readonly load: (file: string) => Promise<EsbuildLoadResult | null>;
+  readonly resolve: (specifier: string, importer: string) => EsbuildResolveResult | null;
+  readonly loaded: string[];
+}
+
+const dirs: string[] = [];
+
+const harness = (options: EsbuildPluginOptions = {}): Harness => {
+  const dir = mkdtempSync(join(tmpdir(), 'pe-esbuild-'));
+  dirs.push(dir);
+  cpSync(FIXTURE, dir, { recursive: true });
+  const loaded: string[] = [];
+  let startHook: (() => Promise<void> | void) | undefined;
+  let loadHook: ((args: { path: string }) => Promise<EsbuildLoadResult | null> | EsbuildLoadResult | null) | undefined;
+  let resolveHook: ((args: { path: string; importer: string }) => EsbuildResolveResult | null) | undefined;
+  // esbuild consults a callback only when its filter matches; the harness has
+  // to do the same or the filter stops being part of the contract under test.
+  let resolveFilter: RegExp | undefined;
+  const build: EsbuildBuild = {
+    initialOptions: { absWorkingDir: dir },
+    onStart: (callback) => {
+      startHook = callback;
+    },
+    onLoad: (_options, callback) => {
+      loadHook = callback;
+    },
+    onResolve: (options, callback) => {
+      resolveFilter = options.filter;
+      resolveHook = callback;
+    },
+  };
+  testIdsPlugin(options).setup(build);
+  if (!startHook || !loadHook || !resolveHook || !resolveFilter) throw new Error('the plugin did not register its hooks');
+  return {
+    dir,
+    loaded,
+    start: async () => {
+      await startHook!();
+    },
+    load: async (file) => {
+      loaded.push(file);
+      return loadHook!({ path: file });
+    },
+    resolve: (specifier, importer) => (resolveFilter!.test(specifier) ? resolveHook!({ path: specifier, importer }) : null),
+  };
+};
+
+test.afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+test('the fixture has no framework installed', () => {
+  expect(existsSync(join(FIXTURE, 'node_modules'))).toBe(false);
+  expect(existsSync(join(FIXTURE, 'src', 'h.ts'))).toBe(true);
+  const pkg = JSON.parse(readFileSync(resolve(__dirname, '..', 'package.json'), 'utf8')) as { dependencies?: Record<string, string> };
+  expect(pkg.dependencies ?? {}).toEqual({});
+});
+
+test('a stripping build removes both stamps and leaves JSX for the bundler', async () => {
+  const app = harness();
+  await app.start();
+  const result = await app.load(join(app.dir, 'src', 'view.tsx'));
+  expect(result?.loader).toBe('tsx');
+  expect(result?.contents).not.toContain('testIdProps');
+  expect(result?.contents).not.toContain('pe1.');
+  expect(result?.contents).not.toContain('stampProps');
+  // The adapter rewrites the stamp, not the syntax: the element is still JSX.
+  expect(result?.contents).toContain('<header>Board</header>');
+});
+
+test('PE_TESTIDS=on keeps the stamps and imports the runtime', async () => {
+  // The lane is read once, when the build starts: the environment has to be in
+  // place before the plugin is constructed, as it is in a real build.
+  process.env.PE_TESTIDS = 'on';
+  try {
+    const app = harness();
+    await app.start();
+    const result = await app.load(join(app.dir, 'src', 'view.tsx'));
+    expect(result?.contents).toContain("import { stampProps as __peStampProps } from '@playwright-elements/testids/stamp';");
+    expect(result?.contents).toContain("{...__peStampProps('board.header')}");
+    expect(result?.contents).toContain("{...__peStampProps('watchlist.row', rowId)}");
+  } finally {
+    delete process.env.PE_TESTIDS;
+  }
+});
+
+test('a path declared once in JSX and once in code fails onStart in both lanes', async () => {
+  // The adapter analysed JSX modules only, so a `stampId` call in a plain
+  // module declared a path the build never compared with the JSX one.
+  for (const lane of ['strip', 'keep'] as const) {
+    const app = harness({ lane });
+    writeFileSync(
+      join(app.dir, 'src', 'code.ts'),
+      "import { stampId } from '@playwright-elements/testids/stamp';\nexport const again = stampId('board.header');\n",
+    );
+    await expect(app.start(), lane).rejects.toThrow(/DUPLICATE_PATH/);
+    await expect(app.start(), lane).rejects.toThrow(/code\.ts:\d+:\d+/);
+  }
+});
+
+test('the generated registry is not a second declaration site, wherever it is written', async () => {
+  for (const out of ['src/testIds/registry.generated.ts', 'src/gen/ids.ts']) {
+    const app = harness();
+    const cli = spawnSync(process.execPath, [resolve(__dirname, '../lib/cli/generate-registry.js'), 'generate', '--out', out], { cwd: app.dir, encoding: 'utf8' });
+    expect(cli.status, cli.stderr).toBe(0);
+    await expect(app.start(), out).resolves.toBeUndefined();
+  }
+});
+
+test('a duplicate path across two files fails onStart with both coordinates', async () => {
+  const app = harness();
+  writeFileSync(join(app.dir, 'src', 'second.tsx'), "import { h } from './h';\n\nexport const second = () => <footer {...testIdProps('board.header')}>x</footer>;\n");
+  await expect(app.start()).rejects.toThrow(/DUPLICATE_PATH/);
+  await expect(app.start()).rejects.toThrow(/view\.tsx:\d+:\d+/);
+});
+
+test('a hand-written DOM write fails onStart before any module loads', async () => {
+  const app = harness();
+  writeFileSync(join(app.dir, 'src', 'writer.ts'), "document.body.setAttribute('data-testid', 'board.header');\n");
+  await expect(app.start()).rejects.toThrow(/RAW_ATTRIBUTE/);
+  await expect(app.start()).rejects.toThrow(/writer\.ts:1:28/);
+});
+
+test('a module that imports the registry is refused with its coordinates', async () => {
+  const app = harness();
+  writeFileSync(join(app.dir, 'src', 'reads.ts'), "import { ids } from './testIds/registry.generated';\n\nexport const header = ids.board.header;\n");
+  await app.start();
+  await expect(app.load(join(app.dir, 'src', 'reads.ts'))).rejects.toThrow(/MACRO_REGISTRY_IMPORT/);
+});
+
+test('the forwarding helper is pinned to the lane, not left to process.env', async () => {
+  const app = harness();
+  writeFileSync(
+    join(app.dir, 'src', 'panel.tsx'),
+    "import { h } from './h';\nimport { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\n\nexport const panel = (rest: Record<string, string>) => <section {...omitTestIdAttribute(rest)}>x</section>;\n",
+  );
+  await app.start();
+  const stripping = await app.load(join(app.dir, 'src', 'panel.tsx'));
+  expect(stripping?.contents).toContain('omitTestIdAttribute(rest, void 0, true)');
+
+  // The rewrite means nothing unless the helper obeys the argument while the
+  // environment says the opposite - that is the case this test used to miss:
+  // the old assertion named the inert third argument and stayed green.
+  const helper = require(resolve(__dirname, '..', 'lib', 'strippable.js')) as typeof import('../lib/strippable');
+  expect(helper.TEST_IDS_ENABLED).toBe(true);
+  const props = { id: 1, 'data-testid': 'x' };
+  expect(Object.hasOwn(helper.omitTestIdAttribute(props), 'data-testid')).toBe(true);
+  expect(Object.hasOwn(helper.omitTestIdAttribute(props, void 0, true), 'data-testid')).toBe(false);
+  expect(Object.hasOwn(helper.omitTestIdAttribute(props, void 0, false), 'data-testid')).toBe(true);
+});
+
+test('the lane option decides for a build esbuild cannot label, and wins over the environment', async () => {
+  // esbuild hands a plugin no `command`: `esbuild --serve` is the same build as
+  // `esbuild`, so the default ("a build strips") would leave a dev bundle
+  // without IDs and fail later at a locator. The option is the way out, and it
+  // is also the strongest signal - it beats PE_TESTIDS in both directions.
+  const forcedStrip = harness({ lane: 'strip' });
+  process.env.PE_TESTIDS = 'on';
+  try {
+    await forcedStrip.start();
+    const stripped = await forcedStrip.load(join(forcedStrip.dir, 'src', 'view.tsx'));
+    expect(stripped?.contents).not.toContain('testIdProps');
+    expect(stripped?.contents).not.toContain('stampProps');
+    // The lane reaches the flag module too: the same decision, compiled in.
+    const flag = forcedStrip.resolve('./flag', pathKey(__dirname, '..', 'lib', 'strippable.js'));
+    expect(flag).toEqual({ path: pathKey(__dirname, '..', 'lib', 'flag.strip.js') });
+  } finally {
+    delete process.env.PE_TESTIDS;
+  }
+
+  const forcedKeep = harness({ lane: 'keep' });
+  process.env.PE_TESTIDS = 'off';
+  try {
+    await forcedKeep.start();
+    const kept = await forcedKeep.load(join(forcedKeep.dir, 'src', 'view.tsx'));
+    expect(kept?.contents).toContain('stampProps');
+  } finally {
+    delete process.env.PE_TESTIDS;
+  }
+});
+
+test('the lane flag resolves to the constant of the lane, and only for this package', async () => {
+  const strippable = pathKey(__dirname, '..', 'lib', 'strippable.js');
+  // The stripping lane, then the E2E lane: the module `strippable` imports
+  // becomes a constant, so no `process.env` read survives into the artifact.
+  // `pathKey` on the expectations too: the adapter answers in the normalised
+  // spelling, and on Windows `path.resolve` spells the same file differently.
+  const stripping = harness();
+  await stripping.start();
+  expect(stripping.resolve('./flag', strippable)).toEqual({ path: pathKey(__dirname, '..', 'lib', 'flag.strip.js') });
+  // A consumer module that happens to spell `./flag` keeps its own meaning.
+  expect(stripping.resolve('./flag', join(stripping.dir, 'src', 'panel.tsx'))).toBeNull();
+  expect(stripping.resolve('./stamp', strippable)).toBeNull();
+
+  process.env.PE_TESTIDS = 'on';
+  try {
+    const keeping = harness();
+    await keeping.start();
+    expect(keeping.resolve('./flag', strippable)).toEqual({ path: pathKey(__dirname, '..', 'lib', 'flag.keep.js') });
+  } finally {
+    delete process.env.PE_TESTIDS;
+  }
+});
+
+test('a real esbuild build: the E2E lane ships the values, the stripping lane ships nothing', async () => {
+  const { build } = await import('esbuild');
+  const bundle = async (app: Harness): Promise<string> => {
+    const result = await build({
+      absWorkingDir: app.dir,
+      entryPoints: ['src/view.tsx'],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'neutral',
+      jsx: 'transform',
+      jsxFactory: 'h',
+      logLevel: 'silent',
+      alias: { '@playwright-elements/testids/stamp': resolve(__dirname, '..', 'lib', 'stamp.js') },
+      plugins: [testIdsPlugin()],
+    });
+    return result.outputFiles[0].text;
+  };
+  const app = harness();
+  const stripped = await bundle(app);
+  // The attribute name and the codec are absent from the artifact, not just the DOM.
+  expect(stripped).not.toContain('pe1.');
+  const on = harness();
+  process.env.PE_TESTIDS = 'on';
+  try {
+    const kept = await bundle(on);
+    expect(kept).toContain('pe1.');
+  } finally {
+    delete process.env.PE_TESTIDS;
+  }
+});
+
+test('a real esbuild build fails on a diagnostic, with the coordinates in the error', async () => {
+  const { build } = await import('esbuild');
+  const app = harness();
+  writeFileSync(join(app.dir, 'src', 'second.tsx'), "import { h } from './h';\n\nexport const second = () => <footer {...testIdProps('board.header')}>x</footer>;\n");
+  await expect(
+    build({
+      absWorkingDir: app.dir,
+      entryPoints: ['src/view.tsx'],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      jsx: 'transform',
+      jsxFactory: 'h',
+      logLevel: 'silent',
+      alias: { '@playwright-elements/testids/stamp': resolve(__dirname, '..', 'lib', 'stamp.js') },
+      plugins: [testIdsPlugin()],
+    }),
+  ).rejects.toThrow(/view\.tsx:\d+:\d+ \[DUPLICATE_PATH\] the semantic path "board\.header" is declared more than once/);
+});
+
+test('the bundled tree carries the stamp props in the E2E lane and drops them in the strip lane', async () => {
+  const { build } = await import('esbuild');
+  const bundleToFile = async (app: Harness, name: string): Promise<string> => {
+    const result = await build({
+      absWorkingDir: app.dir,
+      entryPoints: ['src/view.tsx'],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'neutral',
+      jsx: 'transform',
+      jsxFactory: 'h',
+      logLevel: 'silent',
+      alias: { '@playwright-elements/testids/stamp': resolve(__dirname, '..', 'lib', 'stamp.js') },
+      plugins: [testIdsPlugin()],
+    });
+    const file = join(app.dir, name);
+    writeFileSync(file, result.outputFiles[0].text);
+    return file;
+  };
+  const app = harness();
+  const stripped = await import(/* @vite-ignore */ pathToFileURL(await bundleToFile(app, 'stripped.mjs')).href);
+  expect(JSON.stringify(stripped.view('AAPL'))).not.toContain('data-testid');
+  const on = harness();
+  process.env.PE_TESTIDS = 'on';
+  try {
+    const kept = await import(/* @vite-ignore */ pathToFileURL(await bundleToFile(on, 'kept.mjs')).href);
+    expect(JSON.stringify(kept.view('AAPL'))).toContain('data-testid');
+    expect(JSON.stringify(kept.view('AAPL'))).toContain('pe1.watchlist.row@4:AAPL');
+  } finally {
+    delete process.env.PE_TESTIDS;
+  }
+});
