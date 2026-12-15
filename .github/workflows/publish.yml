@@ -1,3 +1,5 @@
+# The procedure this workflow implements, including the npm-side trusted
+# publishing setup it depends on, is RELEASING.md.
 name: Publish Package to npm
 on:
   release:
@@ -25,14 +27,35 @@ jobs:
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
           echo "Release tag: $TAG"
-          if [[ "$TAG" == testids-v* ]]; then
-            echo "package=testids" >> "$GITHUB_OUTPUT"
-            echo "dir=packages/testids" >> "$GITHUB_OUTPUT"
-            PKG_VERSION=$(node -p "require('./packages/testids/package.json').version")
-          else
-            echo "package=framework" >> "$GITHUB_OUTPUT"
-            echo "dir=." >> "$GITHUB_OUTPUT"
-            PKG_VERSION=$(node -p "require('./package.json').version")
+          # Two packages, two prefixes. Anything else used to fall through to
+          # the framework branch and publish it, which turned a typo in a tag
+          # into a release of the wrong package.
+          case "$TAG" in
+            testids-v*)
+              MANIFEST="packages/testids/package.json"
+              EXPECTED="${TAG#testids-v}"
+              echo "package=testids" >> "$GITHUB_OUTPUT"
+              echo "dir=packages/testids" >> "$GITHUB_OUTPUT"
+              ;;
+            v[0-9]*)
+              MANIFEST="package.json"
+              EXPECTED="${TAG#v}"
+              echo "package=framework" >> "$GITHUB_OUTPUT"
+              echo "dir=." >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::tag $TAG names no package: the library is testids-v<version>, the framework v<version>."
+              exit 1
+              ;;
+          esac
+          PKG_VERSION=$(node -p "require('./$MANIFEST').version")
+          # The tag is the only claim about what is in the commit, so it has to
+          # agree with the manifest: a tag naming a version the manifest does
+          # not declare publishes a package whose version is not what the tag
+          # says.
+          if [[ "$PKG_VERSION" != "$EXPECTED" ]]; then
+            echo "::error::tag $TAG says $EXPECTED, $MANIFEST says $PKG_VERSION. Tag the version the manifest declares."
+            exit 1
           fi
           echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
 
@@ -61,12 +84,14 @@ jobs:
             exit 1
           }
 
-      - name: Replace md links with github pages links
-        if: steps.determine.outputs.package == 'framework'
-        run: npm run modify:readme
-
       - name: Build
         run: npm run build
+
+      # The suites run on the pull request, not here: this job is the last
+      # chance to catch a tarball that does not publish what the manifests and
+      # the docs promise, and it is the one check that needs no browsers.
+      - name: The tarballs publish what the manifests promise
+        run: npm run ci:check-published-surface
 
       - name: Publish
         run: |

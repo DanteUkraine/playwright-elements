@@ -48,7 +48,6 @@
     "test:stress": "npx playwright test --config=playwright.stress.config.ts",
     "integration:server": "npx http-server integration.tests/server -p 3457 -s",
     "integration:test": "npx playwright test integration.tests --config=integration.tests/playwright.config.ts",
-    "modify:readme": "npx ts-node prepare-readme.ts",
     "prepare": "husky install || exit 0",
     "lint": "npx eslint .",
     "lint:src": "npx eslint src/",
@@ -64,7 +63,8 @@
     "ci:check-test-traceability": "bash test/ci/check-test-traceability.sh",
     "ci:check-no-skip": "bash test/ci/check-no-skip.sh",
     "ci:check-tree-clean": "bash test/ci/check-tree-clean.sh",
-    "ci:check-all": "npm run ci:check-entry-points && npm run ci:check-subpath-purity && npm run ci:check-readme-fences && npm run ci:check-readme-identity && npm run ci:check-docs-coverage && npm run ci:check-test-traceability && npm run ci:check-no-skip && npm run ci:check-tree-clean",
+    "ci:check-lockfile": "node test/ci/check-lockfile-drift.mjs",
+    "ci:check-all": "npm run ci:check-entry-points && npm run ci:check-subpath-purity && npm run ci:check-readme-fences && npm run ci:check-readme-identity && npm run ci:check-lockfile && npm run ci:check-docs-coverage && npm run ci:check-test-traceability && npm run ci:check-no-skip && npm run ci:check-tree-clean",
     "test:types": "npx tsc --noEmit -p tsconfig.types.json",
     "test:regression": "npx playwright test test/regression --config=playwright.unit.config.ts",
     "test:types-runtime": "npx playwright test test/types --config=playwright.unit.config.ts"
@@ -96,7 +96,6 @@
     "@types/yargs": "^17.0.33",
     "@typescript-eslint/eslint-plugin": "^8.67.0",
     "@typescript-eslint/parser": "^8.67.0",
-    "@typescript/native": "npm:typescript@^7.0.0",
     "c8": "^12.0.0",
     "eslint": "^10.8.1",
     "eslint-plugin-playwright": "^2.11.0",
@@ -105,7 +104,6 @@
     "http-server": "^14.1.1",
     "husky": "^8.0.3",
     "istanbul-lib-coverage": "^3.2.2",
-    "ts-node": "^10.9.2",
     "typescript": "^6.0.3"
   },
   "dependencies": {
