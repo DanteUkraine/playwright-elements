@@ -19,6 +19,22 @@ jobs:
           node-version: '24.x'
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
+      # Trusted publishing attests provenance only from npm 11.5.1 on, and it
+      # does so silently: an older npm publishes an unsigned release and exits
+      # 0. The job pins Node 24.x, whose bundled npm satisfies this, so the
+      # check is here to make an image change fail loudly instead of quietly.
+      - name: npm is new enough to attest provenance
+        run: |
+          version="$(npm --version)"
+          IFS=. read -r major minor patch <<< "$version"
+          patch="${patch%%-*}"
+          if (( major > 11 || (major == 11 && (minor > 5 || (minor == 5 && patch >= 1))) )); then
+            echo "npm $version can attest provenance."
+            exit 0
+          fi
+          echo "::error::npm $version is older than 11.5.1, the first release that attests provenance under trusted publishing: this publish would ship an unsigned release and pass. Run it on a newer npm."
+          exit 1
+
       - name: Run npm ci
         run: npm ci
 

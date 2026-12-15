@@ -49,9 +49,30 @@ If the Node minor ever drops below that floor, add the flag rather than the conf
 npm install --package-lock-only
 node test/ci/check-lockfile-drift.mjs      # must pass: the lock describes the manifests
 
-# 2. Record the change, and merge.
-npm run build && npm run test:unit && npm run ci:check-all
+# 2. Record the change and commit it. `ci:check-tree-clean` reads the git tree,
+#    so the gauntlet below runs on a commit, never on a working copy.
+git add package.json packages/testids/package.json package-lock.json CHANGELOG.md
+git commit -m "chore(release): <version>"
+
+# 3. The gauntlet. One command on purpose - see the note under it.
+npm run test:release
 ```
+
+`test:release` runs, in this order:
+
+| Step | What it is |
+|---|---|
+| `npm run build` | both packages, from a clean `lib/` |
+| `npm run test:types` | the type-level suite |
+| `npm run test:unit` | the root suite (12 projects) |
+| `npm run test:unit --workspace @playwright-elements/testids` | **the library suite**, a separate config |
+| `npm run integration:test` | the integration suite (needs `npm run install:browsers` once) |
+| `npm run ci:check-all` | every guard, the lockfile check included |
+
+The library row is the point of the script: `packages/testids` has its own
+Playwright config and its own script, and `ci:check-all` contains no suites at
+all. The checklist used to name `npm run test:unit` alone, which is the root
+suite — a release could be signed off with the library's own suite red.
 
 Merge to `main`, wait for the `TestsPipeline` run on the merge commit to be green, and only then
 create the GitHub release **on that commit**. The publish job trusts the tag, so the tag is the
@@ -72,6 +93,19 @@ The job derives the dist-tag from the version suffix:
 
 A stable version moves `latest` for that package. `latest` on `@playwright-elements/testids` and on
 `playwright-elements` are independent: shipping the library does not move the framework's tag.
+
+### The `rc` tag after a stable release
+
+Moving `latest` does not touch `rc`, so the release candidate stays reachable long after GA.
+Measured while 2.0.0 was still unreleased: the library's dist-tags were `latest=1.0.1,
+rc=2.0.0-rc1`, the framework's `latest=1.20.0, rc=1.21.0-rc2`. That is what a pre-release tag is
+for, and leaving it costs nothing. If the rc path should disappear instead, it is one command per
+package, run after the stable publish:
+
+```bash
+npm dist-tag rm @playwright-elements/testids rc
+npm dist-tag rm playwright-elements rc
+```
 
 ## If a release is wrong
 
