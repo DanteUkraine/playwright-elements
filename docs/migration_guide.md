@@ -208,7 +208,7 @@ A: Nothing — for `@playwright/test` there is nothing to configure; assertions 
 
 ### Q: What about deep imports?
 
-A: Use the main entry point (`import { WebElement, $ } from 'playwright-elements'`) — this is where the Playwright fixtures and side effects live. The verified zero-dependency subpaths are `playwright-elements/testids`, `playwright-elements/testIds/builder`, and `playwright-elements/testIds/selectors`. If you import one of those subpaths, you get the ID/selector utilities but not the Playwright-bound fixtures.
+A: Use the main entry point (`import { WebElement, $ } from 'playwright-elements'`) — this is where the Playwright fixtures and side effects live. Two subpaths carry no Playwright dependency: `playwright-elements/testids` (the stamp codec, the registry and the runtime stripping helpers) and `playwright-elements/testIds/stamp` (the codec alone). Import either one and you get the ID utilities without the fixtures. `testIds/builder` and `testIds/selectors` were removed in 2.0 and are not exported, so an import of them fails at resolution rather than at run time.
 
 ---
 
