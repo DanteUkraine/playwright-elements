@@ -112,6 +112,20 @@ test('PE_TESTIDS=on keeps the stamps and imports the runtime', async () => {
   }
 });
 
+test('a path declared once in JSX and once in code fails onStart in both lanes', async () => {
+  // The adapter analysed JSX modules only, so a `stampId` call in a plain
+  // module declared a path the build never compared with the JSX one.
+  for (const lane of ['strip', 'keep'] as const) {
+    const app = harness({ lane });
+    writeFileSync(
+      join(app.dir, 'src', 'code.ts'),
+      "import { stampId } from '@playwright-elements/testids/stamp';\nexport const again = stampId('board.header');\n",
+    );
+    await expect(app.start(), lane).rejects.toThrow(/DUPLICATE_PATH/);
+    await expect(app.start(), lane).rejects.toThrow(/code\.ts:\d+:\d+/);
+  }
+});
+
 test('a duplicate path across two files fails onStart with both coordinates', async () => {
   const app = harness();
   writeFileSync(join(app.dir, 'src', 'second.tsx'), "import { h } from './h';\n\nexport const second = () => <footer {...testIdProps('board.header')}>x</footer>;\n");

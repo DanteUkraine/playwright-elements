@@ -54,6 +54,7 @@ import { encodeStampValue, STAMP_VALUE_PREFIX, TEST_ID_MACRO_NAME } from '../sta
 import { analyzeProject } from '../analyze/declarations';
 import { analyzeDomWrites } from '../cli/dom-writes';
 import { analyzeStamps, dedupeStamps, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
+import { analyzeStampCalls } from '../cli/stamp-calls';
 import type { Diagnostic } from '../cli/diagnostics';
 import { applyEdits, helperEdits, isMacroModuleId, isMacroScriptId, parseJsxModule, parseModule, transformMacroModule } from './macro';
 import { findHtmlAttribute } from './html';
@@ -788,10 +789,19 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         // setAttribute, dataset.testid and a markup string all write the name
         // the artifact scan must not find.
         diagnostics.push(...analyzeDomWrites(tsModule, sourceFile, file, attribute));
-        if (!/\.[jt]sx$/.test(file)) continue;
-        const result = analyzeStamps(tsModule, sourceFile, checker, file, attribute);
-        diagnostics.push(...result.diagnostics);
-        records.push(...result.stamps);
+        if (/\.[jt]sx$/.test(file)) {
+          const result = analyzeStamps(tsModule, sourceFile, checker, file, attribute);
+          diagnostics.push(...result.diagnostics);
+          records.push(...result.stamps);
+        }
+        // `stampId` in a plain module is a declaration too, and the registry is
+        // built from both forms. Without this pass a path declared once as a JSX
+        // stamp and once as a code call built fine in the E2E lane and failed
+        // only at `generate-registry check` - the CLI ran two passes, the
+        // adapter one.
+        const calls = analyzeStampCalls(tsModule, sourceFile, checker, file);
+        diagnostics.push(...calls.diagnostics);
+        records.push(...calls.stamps);
       }
     }
     macroProjectStamps = dedupeStamps(records);

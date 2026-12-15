@@ -36,6 +36,7 @@ import { resolve as resolvePath, dirname } from 'node:path';
 import { analyzeDomWrites } from '../cli/dom-writes';
 import { resolveProject } from '../cli/scan';
 import { analyzeStamps, dedupeStamps, validateStamps, type StampRecord } from '../cli/stamps';
+import { analyzeStampCalls } from '../cli/stamp-calls';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import type { Diagnostic } from '../cli/diagnostics';
 import { flagVariant, isOwnStrippable, pathKey } from '../vite/paths';
@@ -117,7 +118,12 @@ const stripLane = (options: EsbuildPluginOptions): boolean => {
  */
 
 const format = (diagnostics: readonly Diagnostic[]): string =>
-  diagnostics.map((d) => `  ${d.location ?? 'build'} [${d.code}] ${d.message}`).join('\n');
+  diagnostics
+    // `related` is the other declaration site of a duplicate, or the second
+    // half of a conflict: without it the reader sees one of the two coordinates
+    // the diagnostic exists to give them.
+    .map((d) => `  ${d.location ?? 'build'} [${d.code}] ${d.message}${d.related ? ` (see ${d.related})` : ''}`)
+    .join('\n');
 
 export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin {
   /** Per-file program data: the checker is what makes a keyed stamp provable. */
@@ -141,10 +147,17 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
         if (!sourceFile) continue;
         program.set(pathKey(file), { sourceFile, checker });
         diagnostics.push(...analyzeDomWrites(ts, sourceFile, file, MACRO_DEFAULT_ATTRIBUTE));
-        if (!isMacroModuleId(file)) continue;
-        const result = analyzeStamps(ts, sourceFile, checker, file, MACRO_DEFAULT_ATTRIBUTE);
-        diagnostics.push(...result.diagnostics);
-        stamps.push(...result.stamps);
+        if (isMacroModuleId(file)) {
+          const result = analyzeStamps(ts, sourceFile, checker, file, MACRO_DEFAULT_ATTRIBUTE);
+          diagnostics.push(...result.diagnostics);
+          stamps.push(...result.stamps);
+        }
+        // A `stampId` call in a plain module declares a path exactly like a JSX
+        // stamp does; the registry is built from both. The CLI always ran this
+        // pass, the adapter did not, so a duplicate across the two forms built.
+        const calls = analyzeStampCalls(ts, sourceFile, checker, file);
+        diagnostics.push(...calls.diagnostics);
+        stamps.push(...calls.stamps);
       }
     }
     projectStamps = dedupeStamps(stamps);

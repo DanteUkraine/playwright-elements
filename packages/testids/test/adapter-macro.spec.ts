@@ -238,6 +238,23 @@ test('a raw data-testid attribute fails the build with coordinates', () => {
   expect(result.stderr).toMatch(/App\.tsx:\d+:\d+/);
 });
 
+test('a path declared once in JSX and once in code is a duplicate in both lanes', () => {
+  // The CLI has always run two passes - the JSX macro and the plain `stampId`
+  // call - and the adapters ran only the first, so this pair built fine in the
+  // E2E lane and failed later at `generate-registry check`.
+  const app = fixture();
+  writeFileSync(
+    join(app.dir, 'src', 'code.ts'),
+    "import { stampId } from '@playwright-elements/testids/stamp';\nexport const again = stampId('board.header');\n",
+  );
+  for (const env of [{}, { PE_TESTIDS: 'on' }]) {
+    const result = build(app.dir, env);
+    expect(result.status, `PE_TESTIDS=${env.PE_TESTIDS ?? ''}`).not.toBe(0);
+    expect(result.stderr).toContain('DUPLICATE_PATH');
+    expect(result.stderr).toMatch(/code\.ts:\d+:\d+/);
+  }
+});
+
 test('a stamp that is not the last spread is refused', () => {
   const app = fixture();
   const file = join(app.dir, 'src', 'App.tsx');
