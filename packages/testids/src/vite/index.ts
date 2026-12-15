@@ -53,11 +53,12 @@ import { loadTypescript, type Ts } from '../cli/tsload';
 import { encodeStampValue, STAMP_VALUE_PREFIX, TEST_ID_MACRO_NAME } from '../stamp';
 import { analyzeProject } from '../analyze/declarations';
 import { analyzeDomWrites } from '../cli/dom-writes';
-import { analyzeStamps, dedupeStamps, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
+import { analyzeStamps, createStampIndex, dedupeStamps, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
 import { GENERATOR_HEADER } from '../cli/header';
 import { analyzeStampCalls } from '../cli/stamp-calls';
 import type { Diagnostic } from '../cli/diagnostics';
 import { applyEdits, helperEdits, isMacroModuleId, isMacroScriptId, parseJsxModule, parseModule, transformMacroModule } from './macro';
+import { tokenScanner } from './tokens';
 import { findHtmlAttribute } from './html';
 import { applyMapSanitizing, sanitizeInlineMaps, type MapLike } from './maps';
 import { lineShiftMap, type LineSourceMap } from './source-map';
@@ -177,6 +178,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   >();
   /** Every stamp declared in the project, deduplicated by declaration site. */
   let macroProjectStamps: StampRecord[] = [];
+  /** The same stamps, indexed for the per-module question. */
+  let macroStampIndex = createStampIndex(macroProjectStamps);
   /**
    * Imports written in modules Vite really transformed, with their coordinates:
    * the production graph must not depend on the generated registry or on the
@@ -195,11 +198,10 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * reported as residue left by the edited one.
    */
   const macroTokensByFile = new Map<string, Set<string>>();
-  let macroTokens = new Set<string>();
-  const rebuildMacroTokens = (): void => {
+  const scanMacroTokens = (): ((text: string) => string[]) => {
     const union = new Set<string>();
     for (const tokens of macroTokensByFile.values()) for (const token of tokens) union.add(token);
-    macroTokens = union;
+    return tokenScanner(union);
   };
   /** Production lane in macro mode: PE_TESTIDS=off strips even in dev, =on keeps even in build; else build strips. */
   const macroStrip = (): boolean => {
@@ -740,6 +742,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   const analyzeMacroProject = (): Diagnostic[] => {
     macroFiles = new Map();
     macroProjectStamps = [];
+    macroStampIndex = createStampIndex(macroProjectStamps);
     if (!tsModule) return [];
     let project;
     try {
@@ -807,6 +810,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       }
     }
     macroProjectStamps = dedupeStamps(records);
+    macroStampIndex = createStampIndex(macroProjectStamps);
     if (legacy.length) {
       diagnostics.push({
         code: 'LEGACY_DECLARATION',
@@ -1306,14 +1310,19 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       const owner = stamp.location.replace(/:\d+:\d+$/, '');
       if (!existsSync(owner) || macroFiles.has(pathKey(owner))) macroBundledStamps.delete(key);
     }
-    const others = [...macroProjectStamps, ...macroBundledStamps.values()].filter((stamp) => !stamp.location.startsWith(own));
-    const duplicates = validateStamps(dedupeStamps([...others, ...result.stamps]));
-    if (duplicates.length) {
-      ctx.error(
-        '[playwright-elements/testids] macro build failed:\n' +
-          formatMacroDiagnostics(duplicates) +
-          '\n  One semantic path has exactly one declaration site in the whole project; this verdict reflects the module as it is now.',
-      );
+    // The index answers for the project's own files. A conflict, or a bundled
+    // module from outside the project, takes the full pass, which also writes
+    // the diagnostics.
+    if (macroBundledStamps.size > 0 || !macroStampIndex.accepts(file, result.stamps)) {
+      const others = [...macroProjectStamps, ...macroBundledStamps.values()].filter((stamp) => !stamp.location.startsWith(own));
+      const duplicates = validateStamps(dedupeStamps([...others, ...result.stamps]));
+      if (duplicates.length) {
+        ctx.error(
+          '[playwright-elements/testids] macro build failed:\n' +
+            formatMacroDiagnostics(duplicates) +
+            '\n  One semantic path has exactly one declaration site in the whole project; this verdict reflects the module as it is now.',
+        );
+      }
     }
     for (const [key, stamp] of macroBundledStamps) {
       // A module's records are replaced WHOLE on every transform: a stamp
@@ -1328,7 +1337,6 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       macroBundledStamps.set(`${stamp.path}|${stamp.location}`, stamp);
     }
     macroTokensByFile.set(file, tokens);
-    rebuildMacroTokens();
     if (result.code === null) return null;
     return { code: result.code, map: lineShiftMap(code, result.code, result.edits ?? [], file) };
   };
@@ -1367,6 +1375,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   /** Scans one bundle in a stripping (production) macro build and sanitizes its maps. */
   const macroBundlePass = (ctx: HookContext | undefined, bundle: Record<string, unknown>): void => {
     const strip = macroStrip();
+    const retainedTokens = scanMacroTokens();
     const hits: string[] = [];
     for (const item of Object.values(bundle)) {
       const chunk = item as { fileName?: string; code?: unknown; source?: unknown; map?: MapLike | null };
@@ -1393,9 +1402,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       const name = typeof chunk.fileName === 'string' ? chunk.fileName : '(asset)';
       for (const text of texts) {
         if (!text) continue;
-        for (const token of macroTokens) {
-          if (text.includes(token)) hits.push(`  RETAINED_TEST_ID: "${token}" survives in ${name}`);
-        }
+        for (const token of retainedTokens(text)) hits.push(`  RETAINED_TEST_ID: "${token}" survives in ${name}`);
         if (macroCallSurvives(text)) {
           hits.push(`  UNSTRIPPED_MACRO: a testIdProps(...) call survives in ${name}; the module was not transformed (unanalyzed import or query copy)`);
         }
@@ -1463,7 +1470,6 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       macroUnknownModules.clear();
       macroAnalyzed.clear();
       macroTokensByFile.clear();
-      macroTokens = new Set();
       macroBundledStamps.clear();
       tsModule = await loadTypescript();
       // The generator judges the whole project, so the transformer must too:
@@ -1616,6 +1622,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     writeBundle(this: HookContext, options, bundle) {
       if (macroStrip()) {
         const dir = options.dir ?? join(root, 'dist');
+        const retainedTokens = scanMacroTokens();
         const hits: string[] = [];
         for (const item of Object.values(bundle)) {
           const chunk = item as { fileName?: string };
@@ -1623,9 +1630,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           const written = join(dir, chunk.fileName);
           if (!existsSync(written)) continue;
           const text = readFileSync(written, 'utf8');
-          for (const token of macroTokens) {
-            if (text.includes(token)) hits.push(`  RETAINED_TEST_ID: "${token}" reaches the emitted ${chunk.fileName}`);
-          }
+          for (const token of retainedTokens(text)) hits.push(`  RETAINED_TEST_ID: "${token}" reaches the emitted ${chunk.fileName}`);
           if (macroCallSurvives(text)) hits.push(`  UNSTRIPPED_MACRO: a testIdProps(...) call reaches the emitted ${chunk.fileName}`);
         }
         if (hits.length) {

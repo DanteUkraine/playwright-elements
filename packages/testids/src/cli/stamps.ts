@@ -2029,3 +2029,61 @@ export function validateStamps(stamps: readonly StampRecord[]): Diagnostic[] {
   }
   return diagnostics;
 }
+
+/** The file part of a stamp's `file:line:column` location. */
+const ownerOf = (stamp: StampRecord): string => stamp.location.replace(/:\d+:\d+$/, '');
+
+/**
+ * Answers "would `validateStamps` stay silent if this module declared these
+ * stamps?" in time proportional to the module, not to the project: a bundler
+ * asks once per module, and validating the whole project each time made a build
+ * quadratic. It only says yes or no; `validateStamps` writes the diagnostics.
+ */
+export interface StampIndex {
+  /** True when the project is free of conflicts with `stamps` as all that `owner` declares. */
+  accepts(owner: string, stamps: readonly StampRecord[]): boolean;
+}
+
+export function createStampIndex(stamps: readonly StampRecord[]): StampIndex {
+  /** Per path: how many sites declare it, and how many declared paths lie below it. */
+  const nodes = new Map<string, { sites: number; below: number }>();
+  const byOwner = new Map<string, StampRecord[]>();
+  let conflicts = 0;
+
+  const conflicting = (node: { sites: number; below: number }): number =>
+    node.sites > 1 || (node.sites > 0 && node.below > 0) ? 1 : 0;
+  const bump = (path: string, sites: number, below: number): void => {
+    const node = nodes.get(path) ?? { sites: 0, below: 0 };
+    conflicts -= conflicting(node);
+    node.sites += sites;
+    node.below += below;
+    conflicts += conflicting(node);
+    nodes.set(path, node);
+  };
+  const apply = (records: readonly StampRecord[], by: 1 | -1): void => {
+    for (const { path } of records) {
+      bump(path, by, 0);
+      for (let dot = path.indexOf('.'); dot !== -1; dot = path.indexOf('.', dot + 1)) bump(path.slice(0, dot), 0, by);
+    }
+  };
+
+  for (const stamp of stamps) {
+    const owner = ownerOf(stamp);
+    const records = byOwner.get(owner);
+    if (records) records.push(stamp);
+    else byOwner.set(owner, [stamp]);
+  }
+  apply(stamps, 1);
+
+  return {
+    accepts(owner, next) {
+      const declared = byOwner.get(owner) ?? [];
+      apply(declared, -1);
+      apply(next, 1);
+      const clean = conflicts === 0;
+      apply(next, -1);
+      apply(declared, 1);
+      return clean;
+    },
+  };
+}
