@@ -9,18 +9,31 @@
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
-import { omitTestIdAttribute, testIds, TEST_IDS_ENABLED } from '../src/strippable';
+import { omitTestIdAttribute, testIds } from '../src/strippable';
 
+/**
+ * The lane is a constant of the module, so every cell runs in its own process
+ * with both inputs pinned. `PE_TESTIDS` alone is not enough: the helper used to
+ * inherit `NODE_ENV` from whoever started the run, and a shell (or a runner)
+ * that exports `NODE_ENV=production` turned every "enabled" cell into a
+ * stripped one. Measured before the fix: three tests in this file failed under
+ * `NODE_ENV=production`, all seven passed with it unset.
+ */
 const child = (env: Record<string, string>, body: string): string =>
   execFileSync(process.execPath, ['-e', `const m = require(${JSON.stringify(resolve(__dirname, '../lib/strippable.js'))});\n${body}`], {
     encoding: 'utf8',
-    env: { ...process.env, PE_TESTIDS: '', ...env },
+    env: { ...process.env, PE_TESTIDS: '', NODE_ENV: 'development', ...env },
   });
 
 test('the enabled lane returns the same object', () => {
-  expect(TEST_IDS_ENABLED).toBe(true);
-  const props = { id: 'x', className: 'c' };
-  expect(omitTestIdAttribute(props)).toBe(props);
+  // Through the helper, not in this process: the module here was loaded when
+  // the worker started, and `TEST_IDS_ENABLED` would then answer for the
+  // runner's environment rather than for the lane under test.
+  const output = child({}, `
+    const props = { id: 'x', className: 'c' };
+    console.log(JSON.stringify({ enabled: m.TEST_IDS_ENABLED, same: m.omitTestIdAttribute(props) === props }));
+  `);
+  expect(JSON.parse(output)).toEqual({ enabled: true, same: true });
 });
 
 test('the stripping lane drops the attribute case-insensitively and keeps every other own enumerable key', () => {
