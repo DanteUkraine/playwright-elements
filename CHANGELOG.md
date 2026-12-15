@@ -17,10 +17,12 @@ exports and two subpaths out of a consumer's tree. The stable line therefore sta
 
 ### 💥 Breaking changes
 
-Removed from the root entry point (present in the published `1.20.0`): `sid`, `factory`,
-`bareFactory`, `ns`, `unsafeId`, `isIdFactory`, `createStrippableAttribute`, `createTestIds`,
-`testIdValue`, `testIdProps` as a runtime function, and the four `testId*Selector` helpers.
-Removed from the `exports` map: `./testIds/builder` and `./testIds/selectors`.
+Removed from the root entry point (present in the published `1.20.0`), eighteen values in total:
+`sid`, `factory`, `bareFactory`, `ns`, `unsafeId`, `isIdFactory`, `assertNoPrefixCollisions`,
+`createStrippableAttribute`, `createTestIds`, `testIdValue`, `testIdProps` as a runtime function,
+the four `testId*Selector` helpers, `$byTestIdPrefix`, `$byTestIdContaining` and
+`$byTestIdEndingWith`. Removed from the `exports` map: `./testIds/builder` and `./testIds/selectors`.
+The types `IdFactory` and `StrippableAttribute` go with them.
 
 ### 🔧 Changed
 
@@ -70,6 +72,13 @@ declaration API. Nothing in `playwright-elements` re-adds it:
   a build where `process.env` is not defined at all - the esbuild adapter, or any bundler with no
   `define` - kept the attribute of every spread whose stamp it had just stripped. A `vite build`
   was never affected: Vite folds `NODE_ENV` to `production` for every mode, `staging` included.
+- **Runtime mode strips in the browser by default.** `TEST_IDS_ENABLED` read `process.env` through
+  an alias, which no bundler can fold: a `vite build` of a template app (no plugin) shipped
+  `data-testid` to production, and `PE_TESTIDS=off` had no effect there because a browser has no
+  environment. The two inputs are now read as literal `process.env.PE_TESTIDS` and
+  `process.env.NODE_ENV` expressions, so the lane a bundle gets is the one its bundler folded.
+  When neither is known - a browser artifact with no `define` at all - the answer is now "strip";
+  Node (tests, SSR, the CLI) still enables.
 - `peerDependencies.typescript` is `>=5.0.0 <7.0.0`. TypeScript 7 is the native compiler and
   ships without `ScriptKind`/`ScriptTarget`; the CLI now says so in one diagnostic
   (`TYPESCRIPT_MISSING`) instead of throwing `Cannot read properties of undefined (reading 'TSX')`.

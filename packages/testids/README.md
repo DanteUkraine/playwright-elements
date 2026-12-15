@@ -173,14 +173,37 @@ import { testIds } from '@playwright-elements/testids/strippable'
 ```
 
 `testIds.value(id)` returns the string while test IDs are on, and `undefined` when they are off —
-every one of these template systems renders `undefined` as "no attribute". That is the whole
-trick: the strip is a value, not a build step.
+every one of these template systems renders `undefined` as "no attribute". The lane behind it is a
+constant your bundler folds, so it is still decided at build time:
+
+| Build | `data-testid` in the page |
+|---|---|
+| `vite build` (or any bundler that folds `process.env.NODE_ENV="production"`) | absent |
+| a dev server (`NODE_ENV="development"`) | present |
+| a production build with `define: { 'process.env.PE_TESTIDS': '"on"' }` | present - the E2E lane |
+| a bundle that carried no `define` at all | absent |
+| Node: tests, SSR, the CLI | present, unless `NODE_ENV=production` |
+
+The last-but-one row is the safe default and it is deliberate: an artifact that cannot say whether
+it is production must not carry the attribute. If your bundler defines neither variable, define
+`process.env.PE_TESTIDS` yourself for the lane you want.
+
+The values are read as literal `process.env.X` expressions in one place
+(`packages/testids/src/flag.ts`). That spelling is what makes the table true - an alias like
+`const env = process.env` defeats every `define`, which is exactly how an earlier build shipped
+the attribute.
+
+This lane needs no registry: `generate-registry` reads `.ts`/`.tsx`, so a `stampId` call written
+inside a `.vue` (or `.svelte`) template is not visible to it, and a template project that runs
+`generate` gets an empty module. Declare the paths in the template and select with
+`getByTestId(/^pe1\./)` patterns, or keep the declarations in `.ts` modules next to the components.
 
 Shorten it once per project if you like:
 
 ```ts
 // src/test-ids.ts
-export const tid = (path: string, key?: string) => testIds.value(stampId(path, key))
+export const tid = (path: string, key?: string) =>
+  testIds.value(stampId(path, ...(key === undefined ? [] : [key])))
 ```
 
 ## Lane C — no framework

@@ -16,6 +16,11 @@ Two decisions, and they are independent:
 | esbuild | 0.28.x, the adapter's own devDependency | not a dependency: the plugin is typed structurally and takes whatever esbuild you build with |
 | TypeScript | 6.0.3, plus a spec that rejects 7 | peer range `>=5.0.0 <7.0.0` |
 
+The lanes are proved in a browser, not inferred: macro mode by building a three-component fixture
+and reading the DOM (`adapter-macro.spec.ts`), runtime mode by building a template-shaped app with
+no plugin at all and reading the DOM in all three cells - production strips, a `development` define
+keeps, `PE_TESTIDS=on` keeps (`runtime-mode.spec.ts`).
+
 The floor is built, not assumed: a range nobody runs is a range nobody knows, and this adapter
 carried two Vite 5 workarounds in its test toolchain while the pin had moved to 8.4.1. A version
 outside the table is not refused by the plugin - it simply has no CI behind it.
@@ -116,7 +121,8 @@ grep -r "@playwright-elements/testids/stamp" dist/ && echo "RUNTIME_IMPORT in di
 |---|---|
 | `PE_TESTIDS=on` | emit, even in a production build (the E2E lane) |
 | `PE_TESTIDS=off` | strip, even in a dev build |
-| unset | `vite dev` emits; `vite build` strips (macro mode) / `NODE_ENV` decides (runtime mode) |
+| unset | `vite dev` emits; `vite build` strips - in macro mode because the plugin picks the lane, in runtime mode because the bundler folds `NODE_ENV="production"` |
+| unset, in a browser bundle with no `define` at all | strips: an artifact that cannot say whether it is production carries no attribute |
 
 Measured on a one-component fixture, macro mode, `vite build`:
 
