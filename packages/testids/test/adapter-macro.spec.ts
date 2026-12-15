@@ -12,7 +12,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { testIdsPlugin } from '../src/vite/index';
 import { prepareFixture, prepareToolchain } from './toolchain';
@@ -313,5 +313,17 @@ test('the PE_TESTIDS x --mode grid: a build strips unless the override says on',
     const cell = `PE_TESTIDS=${pe || 'unset'} --mode ${mode}`;
     expect(text.includes('pe1.'), cell).toBe(emitted);
     expect(await domOf(app.dir), cell).not.toHaveLength(emitted ? 0 : 1);
+  }
+});
+
+test('a project that ran generate still builds in both lanes, wherever the registry is written', () => {
+  for (const out of ['src/testIds/registry.generated.ts', 'src/gen/ids.ts']) {
+    const app = fixture();
+    const cli = spawnSync(process.execPath, [resolve(__dirname, '../lib/cli/generate-registry.js'), 'generate', '--out', out], { cwd: app.dir, encoding: 'utf8' });
+    expect(cli.status, cli.stderr).toBe(0);
+    for (const env of [{}, { PE_TESTIDS: 'on' }]) {
+      const result = build(app.dir, env);
+      expect(result.status, `${out} PE_TESTIDS=${env.PE_TESTIDS ?? ''}: ${result.stderr}`).toBe(0);
+    }
   }
 });

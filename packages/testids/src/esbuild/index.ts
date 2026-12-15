@@ -36,6 +36,7 @@ import { resolve as resolvePath, dirname } from 'node:path';
 import { analyzeDomWrites } from '../cli/dom-writes';
 import { resolveProject } from '../cli/scan';
 import { analyzeStamps, dedupeStamps, validateStamps, type StampRecord } from '../cli/stamps';
+import { GENERATOR_HEADER } from '../cli/header';
 import { analyzeStampCalls } from '../cli/stamp-calls';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import type { Diagnostic } from '../cli/diagnostics';
@@ -152,6 +153,8 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
           diagnostics.push(...result.diagnostics);
           stamps.push(...result.stamps);
         }
+        // The generated registry mirrors these declarations; it is not one of them.
+        if (sourceFile.text.startsWith(GENERATOR_HEADER)) continue;
         // A `stampId` call in a plain module declares a path exactly like a JSX
         // stamp does; the registry is built from both. The CLI always ran this
         // pass, the adapter did not, so a duplicate across the two forms built.
