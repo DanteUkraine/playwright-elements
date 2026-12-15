@@ -74,10 +74,16 @@ Playwright config and its own script, and `ci:check-all` contains no suites at
 all. The checklist used to name `npm run test:unit` alone, which is the root
 suite — a release could be signed off with the library's own suite red.
 
-Merge to `main`, wait for the `TestsPipeline` run on the merge commit to be green, and only then
-create the GitHub release **on that commit**. The publish job trusts the tag, so the tag is the
-only thing standing between a red tree and the registry - it runs the tarball check itself
-(`ci:check-published-surface`) but not the suites.
+`TestsPipeline` does not run on `main`: it triggers on pull requests and on pushes to
+`experiment/**`. The evidence is therefore the PR run, which builds the PR's merge result - so
+merge the branch **without a squash** (a merge commit or a fast-forward keeps the tree the run
+verified), and tag the commit that run covered. If you want a green run on the merge commit itself,
+add `push: branches: [main]` to `.github/workflows/tests_pipeline.yml` first.
+
+The publish job trusts the tag, so the tag is the only thing standing between a red tree and the
+registry - it checks the tag against the manifest, runs the tarball check
+(`ci:check-published-surface`) and refuses an npm too old to attest provenance, but it does not run
+the suites.
 
 Release the library, watch the workflow, then release the framework.
 

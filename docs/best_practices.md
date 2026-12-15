@@ -552,9 +552,15 @@ const username = $('input:nth-child(3)');
 For lists, tables, and dynamic content, the key is the instance and the path is the place:
 
 ```tsx
-// In the component — one stamp per cell, one key each
-<tr {...testIdProps('table.row', String(user.id))}>
-  <td {...testIdProps('table.cell', `${user.id}-name`)}>{user.name}</td>
+// In the component — one stamp per cell, one key each. The key is a plain
+// identifier: the analyzer refuses `String(user.id)` or a template literal in
+// the spread (`MACRO_KEY_FORM`), because the registry is generated statically
+// and a computed key would have to be guessed.
+const rowKey = String(user.id)
+const cellKey = `${user.id}-name`
+
+<tr {...testIdProps('table.row', rowKey)}>
+  <td {...testIdProps('table.cell', cellKey)}>{user.name}</td>
 </tr>
 ```
 

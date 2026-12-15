@@ -137,11 +137,23 @@ import { ids } from './testIds';
 <button {...testIdProps('login.submit')}>Login</button>
 ```
 
-A repeated element takes a `string`-typed local key:
+A repeated element takes a `string`-typed local key, computed into a `const` first: the analyzer
+refuses a call or a template literal in the spread (`MACRO_KEY_FORM`), because the registry is
+generated statically.
 
 ```tsx
-<li {...testIdProps('catalog.product', String(product.id))}>{product.name}</li>
+const productKey = String(product.id)
+<li {...testIdProps('catalog.product', productKey)}>{product.name}</li>
 ```
+
+Two things change in the DOM, and both break selectors written against 1.0.1:
+
+- **The value.** A stamp used to write its path (`data-testid="submit-button"`). It now writes an
+  encoded value (`data-testid="pe1.login.submit"`), and a keyed instance appends `@<length>:<key>`
+  (`pe1.watchlist.row@4:AAPL`). Select through the generated `selectors`, not by literal string.
+- **The attribute.** It is always `data-testid`. `createStrippableAttribute` built attributes with
+  any name (`data-section-kind` and friends); 2.0 has no equivalent, and a project that needs one
+  keeps testids 1.0.1.
 
 ### Step 2 — enable the macro
 

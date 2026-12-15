@@ -62,7 +62,8 @@ board.header.title         refused: board.header is already a leaf
 
 Four rules, all enforced at build time and by the generator:
 
-1. Every segment is lowercase ASCII with digits, `-` and `_`.
+1. Every segment starts with a lowercase ASCII letter and continues with ASCII letters and digits
+   only: no `-`, no `_`, no empty segment.
 2. `__proto__`, `constructor` and `prototype` are reserved and refused.
 3. One path is either a leaf or a branch, never both: `board.header` and `board.header.title`
    cannot coexist.
