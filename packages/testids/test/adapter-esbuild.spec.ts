@@ -12,7 +12,13 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { testIdsPlugin, type EsbuildBuild, type EsbuildLoadResult, type EsbuildResolveResult } from '../lib/esbuild/index';
+import {
+  testIdsPlugin,
+  type EsbuildBuild,
+  type EsbuildLoadResult,
+  type EsbuildPluginOptions,
+  type EsbuildResolveResult,
+} from '../lib/esbuild/index';
 import { pathKey } from '../src/vite/paths';
 
 const FIXTURE = resolve(__dirname, 'fixtures/no-framework');
@@ -27,7 +33,7 @@ interface Harness {
 
 const dirs: string[] = [];
 
-const harness = (): Harness => {
+const harness = (options: EsbuildPluginOptions = {}): Harness => {
   const dir = mkdtempSync(join(tmpdir(), 'pe-esbuild-'));
   dirs.push(dir);
   cpSync(FIXTURE, dir, { recursive: true });
@@ -51,7 +57,7 @@ const harness = (): Harness => {
       resolveHook = callback;
     },
   };
-  testIdsPlugin().setup(build);
+  testIdsPlugin(options).setup(build);
   if (!startHook || !loadHook || !resolveHook || !resolveFilter) throw new Error('the plugin did not register its hooks');
   return {
     dir,
@@ -91,9 +97,11 @@ test('a stripping build removes both stamps and leaves JSX for the bundler', asy
 });
 
 test('PE_TESTIDS=on keeps the stamps and imports the runtime', async () => {
-  const app = harness();
+  // The lane is read once, when the build starts: the environment has to be in
+  // place before the plugin is constructed, as it is in a real build.
   process.env.PE_TESTIDS = 'on';
   try {
+    const app = harness();
     await app.start();
     const result = await app.load(join(app.dir, 'src', 'view.tsx'));
     expect(result?.contents).toContain("import { stampProps as __peStampProps } from '@playwright-elements/testids/stamp';");
@@ -146,24 +154,57 @@ test('the forwarding helper is pinned to the lane, not left to process.env', asy
   expect(Object.hasOwn(helper.omitTestIdAttribute(props, void 0, false), 'data-testid')).toBe(true);
 });
 
+test('the lane option decides for a build esbuild cannot label, and wins over the environment', async () => {
+  // esbuild hands a plugin no `command`: `esbuild --serve` is the same build as
+  // `esbuild`, so the default ("a build strips") would leave a dev bundle
+  // without IDs and fail later at a locator. The option is the way out, and it
+  // is also the strongest signal - it beats PE_TESTIDS in both directions.
+  const forcedStrip = harness({ lane: 'strip' });
+  process.env.PE_TESTIDS = 'on';
+  try {
+    await forcedStrip.start();
+    const stripped = await forcedStrip.load(join(forcedStrip.dir, 'src', 'view.tsx'));
+    expect(stripped?.contents).not.toContain('testIdProps');
+    expect(stripped?.contents).not.toContain('stampProps');
+    // The lane reaches the flag module too: the same decision, compiled in.
+    const flag = forcedStrip.resolve('./flag', pathKey(__dirname, '..', 'lib', 'strippable.js'));
+    expect(flag).toEqual({ path: pathKey(__dirname, '..', 'lib', 'flag.strip.js') });
+  } finally {
+    delete process.env.PE_TESTIDS;
+  }
+
+  const forcedKeep = harness({ lane: 'keep' });
+  process.env.PE_TESTIDS = 'off';
+  try {
+    await forcedKeep.start();
+    const kept = await forcedKeep.load(join(forcedKeep.dir, 'src', 'view.tsx'));
+    expect(kept?.contents).toContain('stampProps');
+  } finally {
+    delete process.env.PE_TESTIDS;
+  }
+});
+
 test('the lane flag resolves to the constant of the lane, and only for this package', async () => {
-  const app = harness();
-  await app.start();
   const strippable = pathKey(__dirname, '..', 'lib', 'strippable.js');
   // The stripping lane, then the E2E lane: the module `strippable` imports
   // becomes a constant, so no `process.env` read survives into the artifact.
   // `pathKey` on the expectations too: the adapter answers in the normalised
   // spelling, and on Windows `path.resolve` spells the same file differently.
-  expect(app.resolve('./flag', strippable)).toEqual({ path: pathKey(__dirname, '..', 'lib', 'flag.strip.js') });
+  const stripping = harness();
+  await stripping.start();
+  expect(stripping.resolve('./flag', strippable)).toEqual({ path: pathKey(__dirname, '..', 'lib', 'flag.strip.js') });
+  // A consumer module that happens to spell `./flag` keeps its own meaning.
+  expect(stripping.resolve('./flag', join(stripping.dir, 'src', 'panel.tsx'))).toBeNull();
+  expect(stripping.resolve('./stamp', strippable)).toBeNull();
+
   process.env.PE_TESTIDS = 'on';
   try {
-    expect(app.resolve('./flag', strippable)).toEqual({ path: pathKey(__dirname, '..', 'lib', 'flag.keep.js') });
+    const keeping = harness();
+    await keeping.start();
+    expect(keeping.resolve('./flag', strippable)).toEqual({ path: pathKey(__dirname, '..', 'lib', 'flag.keep.js') });
   } finally {
     delete process.env.PE_TESTIDS;
   }
-  // A consumer module that happens to spell `./flag` keeps its own meaning.
-  expect(app.resolve('./flag', join(app.dir, 'src', 'panel.tsx'))).toBeNull();
-  expect(app.resolve('./stamp', strippable)).toBeNull();
 });
 
 test('a real esbuild build: the E2E lane ships the values, the stripping lane ships nothing', async () => {

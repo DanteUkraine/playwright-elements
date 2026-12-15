@@ -5,7 +5,8 @@ Two decisions, and they are independent:
 - **The mode** is chosen by your build config: the plugin is in `plugins` (macro mode) or it is
   not (runtime mode). An environment variable never chooses it.
 - **The lane** - does the attribute appear? - is chosen by `PE_TESTIDS`, and the whole matrix is
-  in [Environment variables](#environment-variables).
+  in [Environment variables](#environment-variables). A build tool that cannot tell its own dev
+  loop from its build - esbuild is one - also takes `lane`, which beats `PE_TESTIDS`.
 
 ## Lane A: Vite
 
@@ -45,27 +46,56 @@ await build({
   entryPoints: ['src/main.ts'],
   bundle: true,
   outdir: 'dist',
-  define: { 'process.env.NODE_ENV': '"production"' },
   plugins: [testIdsPlugin()],
 })
 ```
+
+esbuild hands a plugin no `command`: `esbuild --serve` and `esbuild` are the same build, and the
+lane is fixed when the build starts. `lane` is how a dev bundle keeps its IDs:
+
+```ts
+testIdsPlugin({ lane: 'keep' })
+```
+
+| `lane` | The build |
+|---|---|
+| `'strip'` (default) | removes the stamps |
+| `'keep'` | keeps them, as `vite dev` does |
+
+`lane` wins over `PE_TESTIDS` in both directions. It is a build decision, not a second environment
+variable: the process that runs the dev loop passes it.
+
+`define: { 'process.env.NODE_ENV': ... }` used to be part of this snippet and no longer decides
+anything here: the lane is a constant of the module the build compiles, so `NODE_ENV` changes what
+your own code sees, not what the adapter emits. Set it as `define` if your code reads it - the
+adapter does not.
 
 The adapter is a real plugin over the same transform, typed structurally (`{ name, setup }`), so
 the package never imports `esbuild` and never depends on it. On this lane the plugin:
 
 - analyses the whole project at `onStart` and fails with `file:line:col` before any module is
   rewritten;
-- rewrites each stamp: removed in a stripping build, `stampProps(...)` when `PE_TESTIDS=on`;
+- rewrites each stamp: removed in a stripping build, `stampProps(...)` in a keeping build;
 - pins `omitTestIdAttribute` to the lane's decision;
 - refuses a module that imports the generated module into the browser graph.
 
-It does **not** run the artifact scan: that scan inspects Rollup's emitted chunks and HTML, which
-esbuild does not hand over in the same shape. If you need the same verdict, run
-`npx generate-registry check` and grep the output for the attribute name:
+Two checks stop at this boundary. The first is the artifact scan, which inspects Rollup's emitted
+chunks and HTML - esbuild does not hand them over in the same shape. If you need the same verdict,
+run `npx generate-registry check` and grep the output for the attribute name:
 
 ```bash
 npx generate-registry check
 grep -r "data-testid\|pe1\." dist/ && echo "RETAINED_TEST_ID in dist" && exit 1
+```
+
+Nor does it audit the runtime import graph. Vite fails `MACRO_RUNTIME_IMPORT` when a stripping
+build pulls `@playwright-elements/testids/stamp` into a chunk; on this lane that import is not
+looked at, so a stripping build that imports it still gets the runtime - and with it the attribute
+builder. The registry import guard is the one that runs here. If your stripping build must be
+provably empty of the runtime, use the Vite adapter or check the bundle yourself:
+
+```bash
+grep -r "@playwright-elements/testids/stamp" dist/ && echo "RUNTIME_IMPORT in dist" && exit 1
 ```
 
 ## Environment variables

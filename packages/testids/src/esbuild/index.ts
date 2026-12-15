@@ -84,10 +84,23 @@ export interface EsbuildLoadResult {
 export interface EsbuildPluginOptions {
   /** Path of the generated module, so an app import of it can be refused. */
   readonly registry?: string;
+  /**
+   * The lane, when the build knows it better than the environment does.
+   *
+   * This lane has no dev mode to detect: esbuild hands a plugin no `command`,
+   * so `esbuild --serve` is the same build as `esbuild`, and a serve bundle
+   * would strip its test IDs and fail later at a locator. Pass `lane: 'keep'`
+   * for a serve/dev build; the default stays "a build strips".
+   *
+   * Precedence: `lane` wins over `PE_TESTIDS`, which overrides the build
+   * default in both directions (the same order the Vite adapter uses).
+   */
+  readonly lane?: 'strip' | 'keep';
 }
 
-/** The stamp lane: `PE_TESTIDS` overrides the build default (a build strips). */
-const stripLane = (): boolean => {
+/** The stamp lane: the explicit option, then `PE_TESTIDS`, then "a build strips". */
+const stripLane = (options: EsbuildPluginOptions): boolean => {
+  if (options.lane !== undefined) return options.lane === 'strip';
   const flag = process.env.PE_TESTIDS;
   if (flag === 'off') return true;
   if (flag === 'on') return false;
@@ -163,6 +176,9 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
   return {
     name: 'playwright-elements-testids',
     setup(build) {
+      // Read once per build: the environment cannot change mid-build, and both
+      // hooks must answer with the same lane.
+      const strip = stripLane(options);
       build.onStart(async () => {
         root = pathKey(build.initialOptions.absWorkingDir ?? process.cwd());
         registry = pathKey(resolvePath(root, options.registry ?? 'src/testIds/registry.generated.ts'));
@@ -180,7 +196,7 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
       build.onResolve({ filter: /^\.\/flag(\.js)?$/ }, (args) => {
         const from = pathKey(args.importer.split('?')[0]);
         if (!isOwnStrippable(from)) return null;
-        return { path: flagVariant(from, stripLane()) };
+        return { path: flagVariant(from, strip) };
       });
       build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
         if (!ts) return null;
@@ -189,7 +205,6 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
         const code = readFileSync(file, 'utf8');
         const known = program.get(file);
         const current = known && known.sourceFile.text === code ? known : undefined;
-        const strip = stripLane();
         if (isMacroModuleId(file)) {
           const sourceFile = current ? current.sourceFile : parseJsxModule(ts, file, code);
           const registryImport = importsRegistry(sourceFile, file);
