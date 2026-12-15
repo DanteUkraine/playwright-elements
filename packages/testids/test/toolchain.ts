@@ -10,6 +10,11 @@
  *
  * `PE_TESTIDS_TOOLCHAIN=/path/to/toolchain` (a directory whose root holds
  * `node_modules`) skips installation entirely — use it for offline runs.
+ *
+ * The spec pins two Vite majors: 8.4.1 (the ceiling the rest of the suite
+ * builds with) and 5 (the floor of the declared range, `vite5` here). The
+ * floor was the version the first adapter tests ran on, and pinning only the
+ * current major made that claim untested.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -19,19 +24,33 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
 const PKG_ROOT = resolve(__dirname, '..');
-const CACHE_ROOT = resolve(__dirname, '../../../node_modules/.cache/pe-testids-toolchain');
+/**
+ * Where installed toolchains live. Default: inside `node_modules/.cache`, so a
+ * local run keeps them with the rest of the install. CI points
+ * `PE_TESTIDS_TOOLCHAIN_CACHE` outside the repository: `npm ci` deletes
+ * `node_modules` wholesale, so a cache restored there is restored only to be
+ * removed again, and the lane pays the registry on every run.
+ */
+const CACHE_ROOT = process.env.PE_TESTIDS_TOOLCHAIN_CACHE
+  ? resolve(process.env.PE_TESTIDS_TOOLCHAIN_CACHE)
+  : resolve(__dirname, '../../../node_modules/.cache/pe-testids-toolchain');
 const FIXTURES = join(__dirname, 'fixtures');
 
 /**
  * Exact specs the fixtures build against; changing them invalidates the cache.
  *
  * Pinned, not floating: a release candidate has to be validated against one set
- * of versions, and `latest`/`^` silently changed the toolchain between runs. The
- * peer ranges stay open (`vite >=5`, `typescript >=5`) - pinning here is about
- * reproducibility, not about narrowing what consumers may install.
+ * of versions, and `latest`/`^` silently changed the toolchain between runs.
+ * Pinning here is about reproducibility, not about narrowing what consumers may
+ * install: the package declares no `vite` dependency at all (the adapter is
+ * typed structurally) and keeps `typescript` as an optional peer. The floor of
+ * the range the docs claim is the `vite5` alias below, and a spec builds it.
  */
 export const TOOLCHAIN_SPEC = [
   'vite@8.4.1',
+  // The floor of the declared range, under an alias so one install serves both
+  // majors and the floor spec does not pay a second `npm install`.
+  'vite5@npm:vite@5',
   '@vitejs/plugin-react@6.3.1',
   'react@19.3.1',
   'react-dom@19.3.1',

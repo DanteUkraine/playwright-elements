@@ -8,6 +8,18 @@ Two decisions, and they are independent:
   in [Environment variables](#environment-variables). A build tool that cannot tell its own dev
   loop from its build - esbuild is one - also takes `lane`, which beats `PE_TESTIDS`.
 
+## What is tested
+
+| Tool | Built in CI | Declared |
+|---|---|---|
+| Vite | 8.4.1 (the pin) and 5.x (the floor, `adapter-vite-floor.spec.ts`, both lanes) | 5 and later; 6.x and 7.x are not run separately |
+| esbuild | 0.28.x, the adapter's own devDependency | not a dependency: the plugin is typed structurally and takes whatever esbuild you build with |
+| TypeScript | 6.0.3, plus a spec that rejects 7 | peer range `>=5.0.0 <7.0.0` |
+
+The floor is built, not assumed: a range nobody runs is a range nobody knows, and this adapter
+carried two Vite 5 workarounds in its test toolchain while the pin had moved to 8.4.1. A version
+outside the table is not refused by the plugin - it simply has no CI behind it.
+
 ## Lane A: Vite
 
 ```ts

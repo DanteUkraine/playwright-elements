@@ -67,8 +67,9 @@ declaration API. Nothing in `playwright-elements` re-adds it:
   produce. The generated `testIdAttribute` is a constant. The flag now exits 2 (`ARGUMENTS`).
 - `omitTestIdAttribute(props, attribute?, strip?)` gains its third parameter — the lane the build
   chose. It was already being written into the call by both adapters and ignored by the helper, so
-  a `vite build` with `staging`-style environment settings stripped the stamps and kept the
-  attribute of every spread it had rewritten.
+  a build where `process.env` is not defined at all - the esbuild adapter, or any bundler with no
+  `define` - kept the attribute of every spread whose stamp it had just stripped. A `vite build`
+  was never affected: Vite folds `NODE_ENV` to `production` for every mode, `staging` included.
 - `peerDependencies.typescript` is `>=5.0.0 <7.0.0`. TypeScript 7 is the native compiler and
   ships without `ScriptKind`/`ScriptTarget`; the CLI now says so in one diagnostic
   (`TYPESCRIPT_MISSING`) instead of throwing `Cannot read properties of undefined (reading 'TSX')`.
@@ -81,6 +82,9 @@ declaration API. Nothing in `playwright-elements` re-adds it:
   `process`, and no `define` survives the `typeof process` guard.
 - `UNRESOLVED_STAMP_IMPORT`: a `stampId` call the generator cannot prove is this package's. Before,
   such a call was skipped silently and `check` stayed green over a registry that lacked the path.
+- `testIdsPlugin({ lane })` on the esbuild adapter. esbuild hands a plugin no `command`, so
+  `esbuild --serve` was the same build as `esbuild` and stripped the test IDs a dev loop needs.
+  The option is read once when the build starts and wins over `PE_TESTIDS` in both directions.
 - A fallback scan with no tsconfig now says what it did not scan.
 
 ### 🐛 Fixed

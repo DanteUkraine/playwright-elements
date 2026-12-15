@@ -443,3 +443,37 @@ test('without TypeScript installed the CLI exits 2 with TYPESCRIPT_MISSING', () 
   expect(result.stderr).toContain('[TYPESCRIPT_MISSING]');
   expect(result.stderr).toContain('npm install -D typescript');
 });
+
+test('a compiler without the API is named, with its version, instead of a TypeError', () => {
+  // TypeScript 7 is the native port: the import resolves, `version` is there,
+  // and `ScriptKind` is not, so the first `ts.ScriptKind.TSX` used to throw
+  // `Cannot read properties of undefined (reading 'TSX')` from a line with no
+  // relation to the cause. The compiler is stubbed rather than installed: the
+  // contract is the shape it answers with, not the bytes npm would download.
+  const dir = mkdtempSync(join(tmpdir(), 'pe-ts7-'));
+  dirs.push(dir);
+  cpSync(resolve(__dirname, '../lib'), join(dir, 'lib'), { recursive: true });
+  mkdirSync(join(dir, 'node_modules', 'typescript'), { recursive: true });
+  writeFileSync(
+    join(dir, 'node_modules', 'typescript', 'package.json'),
+    JSON.stringify({ name: 'typescript', version: '7.0.0', main: 'index.js' }),
+  );
+  writeFileSync(
+    join(dir, 'node_modules', 'typescript', 'index.js'),
+    "module.exports = { version: '7.0.0-native', createProgram() { throw new Error('not reached'); } };\n",
+  );
+  mkdirSync(join(dir, 'app', 'src'), { recursive: true });
+  writeFileSync(
+    join(dir, 'app', 'tsconfig.json'),
+    JSON.stringify({ compilerOptions: { strict: true, noEmit: true, types: [] }, include: ['src'] }),
+  );
+  writeFileSync(join(dir, 'app', 'src', 'App.tsx'), "export const A = () => <header {...testIdProps('a.b')}>x</header>;\n");
+  const result = run(join(dir, 'app'), ['generate'], join(dir, 'lib', 'cli', 'generate-registry.js'));
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain('[TYPESCRIPT_MISSING]');
+  // The reader has to learn which compiler answered and which member is gone.
+  expect(result.stderr).toContain('7.0.0-native');
+  expect(result.stderr).toContain('missing ScriptKind, ScriptTarget, ModuleKind');
+  expect(result.stderr).toContain('npm i -D typescript@6');
+  expect(result.stderr).not.toContain("reading 'TSX'");
+});
