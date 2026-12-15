@@ -6,10 +6,13 @@ You write an ID where the element is, one command turns every declaration into a
 your tests import, and the production build takes the ID (and its value) back out.
 
 ```
-your JSX ──► testIdProps('board.grid') ──┐
-                                          ├──► generate-registry ──► ids / selectors ──► your tests
-your template ──► stampId('board.grid') ─┘
+your JSX      ──► testIdProps('board.grid') ──► generate-registry ──► ids / selectors ──► your tests
+your template ──► stampId('board.grid') ─────────────────────────────► testIds.value(…) ──► the page
 ```
+
+Two lanes, and only the first one has a registry: `generate-registry` reads `.ts`/`.tsx` sources, so
+it sees a JSX stamp and cannot see a `stampId` call written inside a template. A template project
+needs no registry - it carries the ids as values at runtime.
 
 ## Before you start
 
@@ -193,10 +196,19 @@ The values are read as literal `process.env.X` expressions in one place
 `const env = process.env` defeats every `define`, which is exactly how an earlier build shipped
 the attribute.
 
-This lane needs no registry: `generate-registry` reads `.ts`/`.tsx`, so a `stampId` call written
-inside a `.vue` (or `.svelte`) template is not visible to it, and a template project that runs
-`generate` gets an empty module. Declare the paths in the template and select with
-`getByTestId(/^pe1\./)` patterns, or keep the declarations in `.ts` modules next to the components.
+This lane needs no registry, and that is not an oversight: the generator is a macro-mode tool. It
+reads `.ts`/`.tsx`, so a `stampId` call inside a `.vue` or `.svelte` template is invisible to it -
+`generate` writes an empty module - and in JSX it refuses the two forms this lane uses:
+
+| In JSX, in this lane | What the generator says |
+|---|---|
+| `data-testid={testIds.value(…)}}` | `RAW_ATTRIBUTE` - an explicit attribute in JSX is macro mode's to refuse |
+| `{...testIds.props(…)}` | `UNSAFE_SPREAD` - macro mode cannot read the keys of a non-literal spread |
+| `stampId(path)` inside a helper such as `tid` | `MACRO_PATH_NOT_LITERAL` - the path has to be a literal at the call site |
+
+`tid` above is therefore a test-lane helper, not a generator-friendly one. A project that mixes
+macro JSX with runtime templates has to keep the runtime part out of the project the generator
+reads, or drive the ids by pattern (`getByTestId(/^pe1\./)`) and skip `check`.
 
 Shorten it once per project if you like:
 
@@ -222,11 +234,13 @@ for (const [name, value] of Object.entries(testIds.props(stampId('watchlist.row'
 
 `testIds.props` gives `{ 'data-testid': … }`, or a frozen `{}` when stripped.
 
-The flag is a module, not an environment read: the adapters resolve the package's `lib/flag.js`
-to `flag.strip.js` or `flag.keep.js`, so the lane the build chose is the lane the bundle runs — in
+The flag is a module, not a runtime lookup: the adapters resolve the package's `lib/flag.js` to
+`flag.strip.js` or `flag.keep.js`, so the lane the build chose is the lane the bundle runs — in
 every output format, in library builds, and with no `process.env` in sight. A pipeline that wires
-no adapter must swap that module itself; a `define` cannot do it, because `process` does not exist
-in a browser and no `define` survives the `typeof process` guard.
+no adapter can still pick the lane the ordinary way: `lib/flag.js` reads `process.env.PE_TESTIDS`
+and `process.env.NODE_ENV` as literal expressions, so a `define` for either one is folded by the
+bundler. That is runtime mode, and the table in [Lane B](#lane-b--templates-runtime-mode) is what it
+produces.
 
 ---
 

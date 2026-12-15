@@ -165,11 +165,12 @@ for (const [name, value] of Object.entries(testIds.props(stampId('watchlist.row'
 }
 ```
 
-`testIds.props` gives `{ 'data-testid': … }`, or a frozen `{}` when stripped. The lane reaches the
-bundle as a module constant: the adapters resolve the package's `lib/flag.js` to `flag.strip.js`
-or `flag.keep.js`, so no `define` is involved and a library build behaves like an app build. A
-pipeline with no adapter must swap that module itself — `define` cannot help, because `process`
-does not exist in a browser and no `define` survives the `typeof process` guard.
+`testIds.props` gives `{ 'data-testid': … }`, or a frozen `{}` when stripped. With an adapter the
+lane reaches the bundle as a module constant: the plugin resolves the package's `lib/flag.js` to
+`flag.strip.js` or `flag.keep.js`, so a library build behaves like an app build. With no adapter it
+is an ordinary environment read that a bundler can fold - `lib/flag.js` names
+`process.env.PE_TESTIDS` and `process.env.NODE_ENV` literally, so a `define` for either one decides
+the lane.
 
 ## Environment variables
 

@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The first stable release of this surface. `1.21.0-rc1` and `1.21.0-rc2` did reach the registry, but
 only under the `rc` tag: `latest` has stayed on `1.20.0`. They described these deletions as a
-*minor*, and a minor cannot hold them — under a `^1` range a plain `npm update` would take thirteen
+*minor*, and a minor cannot hold them — under a `^1` range a plain `npm update` would take eighteen
 exports and two subpaths out of a consumer's tree. The stable line therefore starts at 2.0.0;
 `1.21.0` will never be published.
 
@@ -86,9 +86,10 @@ declaration API. Nothing in `playwright-elements` re-adds it:
 ### ✨ Added
 
 - `lib/flag.{strip,keep}.js`: the lane as a module. Both adapters resolve the package's own
-  `./flag` import to the constant, so the lane reaches a bundle in every output format, in library
-  builds, and with no `process.env` in sight. `define` could never do this: a browser has no
-  `process`, and no `define` survives the `typeof process` guard.
+  `./flag` import to the constant, so the lane reaches a bundle in every output format and in
+  library builds, with no `process.env` in sight. A project with no adapter folds
+  `process.env.PE_TESTIDS` / `process.env.NODE_ENV` through its own `define`; the module names both
+  literally, which is what makes that work.
 - `UNRESOLVED_STAMP_IMPORT`: a `stampId` call the generator cannot prove is this package's. Before,
   such a call was skipped silently and `check` stayed green over a registry that lacked the path.
 - `testIdsPlugin({ lane })` on the esbuild adapter. esbuild hands a plugin no `command`, so

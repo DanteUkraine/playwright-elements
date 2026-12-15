@@ -114,7 +114,8 @@ Two attribute knobs went away, because neither could be honoured end to end:
 
 - `generate-registry --attribute` — the adapters and `stampProps` always write `data-testid`, so
   a registry that named another attribute described a DOM the stamps never produce. The flag now
-  exits 2 (`UNKNOWN_OPTION`), and the generated `testIdAttribute` is a constant.
+  exits 2 with `[ARGUMENTS] Unknown option '--attribute'`, and the generated `testIdAttribute` is a
+  constant.
 - `testIdsPlugin({ attribute })` — gone with the rest of the 1.x options.
 
 `setTestIdAttribute` (root entry) stays, with one honest scope: it syncs `$byTestId` with
@@ -124,8 +125,11 @@ its own selectors is not stamping its elements.
 
 ### Step 1 — replace the declarations
 
-The 1.x registry file disappears: write the ID where the element is. A leftover 1.x call is
-refused with `LEGACY_DECLARATION` and its coordinates, so the build finds them for you.
+The 1.x registry file disappears: write the ID where the element is. Of the 1.x API, the two
+functions that 2.0 does not export either way - `defineTestId` and `defineTestIdScope` - are refused
+with `LEGACY_DECLARATION` and their coordinates, so the analyzer finds them for you. `sid`,
+`factory` and the other 1.0.1 factories are not diagnosed: 2.0 has no export by those names, so the
+import itself is the error and `tsc` reports it before any build runs.
 
 ```tsx
 // before
