@@ -24,8 +24,8 @@ import {
   findDuplicateStamps,
   findDuplicateStampValues,
   assertNoDuplicateStamps,
+  type TestId,
 } from '../src/stamp';
-import type { TestId } from '../src/builder';
 
 test.describe('path grammar', () => {
   test('accepts dot-separated segments starting with a lowercase ASCII letter', () => {
@@ -62,6 +62,18 @@ test.describe('path grammar', () => {
       expect(STAMP_RESERVED_SEGMENTS.has(segment)).toBe(true);
       expect(validateStampPath(`watchlist.${segment}`)).toMatch(/reserved/);
     }
+  });
+
+  test('the reserved set refuses every mutator at runtime, not just in the type', () => {
+    // `ReadonlySet` is erased: plain JavaScript, or a consumer that casts, sees
+    // a mutable Set. Emptying it would let `constructor.__proto__` through the
+    // registry, so the value has to defend itself.
+    const writable = STAMP_RESERVED_SEGMENTS as Set<string>;
+    expect(() => writable.add('watchlist')).toThrow(/read-only/);
+    expect(() => writable.delete('constructor')).toThrow(/read-only/);
+    expect(() => writable.clear()).toThrow(/read-only/);
+    expect([...STAMP_RESERVED_SEGMENTS]).toEqual(['__proto__', 'constructor', 'prototype']);
+    expect(STAMP_RESERVED_SEGMENTS instanceof Set).toBe(true);
   });
 
   test('isStampPath is the boolean form', () => {

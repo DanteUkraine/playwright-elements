@@ -154,6 +154,20 @@ test('--attribute is gone: the registry states the one attribute the lane writes
   expect(readFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts'), 'utf8')).toContain('export const testIdAttribute = "data-testid";');
 });
 
+test('--format rejects a value it does not know with the same diagnostic shape', () => {
+  const dir = project({ 'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`) });
+  const refused = run(dir, ['generate', '--format', 'yaml']);
+  expect(refused.status).toBe(2);
+  // The value check runs after parseArgs, so it has to build its own
+  // diagnostic: a bare `generate-registry: ...` line here was the one place the
+  // CLI broke the `cli [CODE] message` contract for a reason that is still
+  // ARGUMENTS.
+  expect(refused.stderr).toContain('[ARGUMENTS]');
+  expect(refused.stderr).toContain('--format must be text or json');
+  expect(refused.stderr).toContain('Usage: generate-registry');
+  expect(run(dir, ['generate', '--format', 'json']).status).toBe(0);
+});
+
 test('a stamp in a .mts module is a declaration, not a silent omission', () => {
   const dir = project({
     'footer.mts': `import { stampId } from '@playwright-elements/testids/stamp';\nexport const footer = () => stampId('promo.footer');\n`,

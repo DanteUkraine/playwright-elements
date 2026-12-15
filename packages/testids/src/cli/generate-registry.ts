@@ -119,7 +119,12 @@ function parseCli(argv: string[]): CliOptions {
   }
   const format = values.format ?? 'text';
   if (format !== 'text' && format !== 'json') {
-    process.stderr.write('generate-registry: --format must be text or json\n');
+    printDiagnostics(
+      [{ code: 'ARGUMENTS', location: 'cli', message: '--format must be text or json' }],
+      'text',
+      process.cwd(),
+    );
+    process.stderr.write(`\n${help}`);
     process.exit(2);
   }
   return {

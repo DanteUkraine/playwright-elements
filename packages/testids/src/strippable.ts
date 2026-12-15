@@ -20,12 +20,15 @@
  */
 
 import { DEFAULT_TEST_ID_ATTRIBUTE } from './attribute';
-import type { TestId } from './builder';
+import type { TestId } from './stamp';
 import { TEST_IDS_ENABLED } from './flag';
 
 export { TEST_IDS_ENABLED };
 
-/** R8 — one frozen instance shared by every stripped value. */
+/**
+ * The frozen `{}` a stripped call returns: one instance for every stripped
+ * `props`, so a spread of it adds nothing, and the same object every time.
+ */
 const NOTHING: Readonly<Record<string, string>> = Object.freeze({});
 
 /**

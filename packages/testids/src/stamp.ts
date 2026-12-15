@@ -39,13 +39,34 @@
  */
 
 import { DEFAULT_TEST_ID_ATTRIBUTE } from './attribute';
-import type { TestId } from './builder';
 
 /** A CSS attribute value in double quotes (the only place this module needs it). */
 const cssQuote = (value: string): string => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 
-/** The branded ID type the codec produces (re-exported: `/stamp` owns the type). */
-export type { TestId } from './builder';
+/**
+ * Branded string type for `data-testid` values, the type `/stamp` produces.
+ *
+ * A structural string brand (`"pe/testids"`) and not a `unique symbol`: two
+ * installed copies of this package have to produce interoperable types, and a
+ * symbol would make them mutually unassignable - a realistic outcome once two
+ * packages depend on this one through different versions.
+ *
+ * `Kind` is optional (it defaults to `string`) and groups IDs for the editor
+ * only: `TestId<'button'>` is assignable to `TestId<string>`, not the other way
+ * round.
+ *
+ * Plain strings are still rejected: `string` lacks `__testIdBrand`.
+ *
+ * @example
+ * ```typescript
+ * type HeaderId = TestId<'board.header'>
+ * const header: HeaderId = ids.board.header
+ * ```
+ */
+export type TestId<Kind extends string = string> = string & {
+  readonly __testIdBrand: 'pe/testids';
+  readonly __kind: Kind;
+};
 
 /** The reserved macro name recognized in JSX spread position. */
 export const TEST_ID_MACRO_NAME = 'testIdProps';
@@ -57,10 +78,35 @@ export const STAMP_VALUE_PREFIX = 'pe1.';
 export const STAMP_KEY_SEPARATOR = '@';
 
 /**
+ * A `Set` whose surface is read-only because its mutators throw, not because
+ * the type hides them: `ReadonlySet` is erased at runtime, and a consumer that
+ * reaches this value through `any` or plain JavaScript would otherwise empty
+ * the guard the registry relies on.
+ */
+class ReservedSegments extends Set<string> {
+  constructor(values: readonly string[]) {
+    super();
+    for (const value of values) Set.prototype.add.call(this, value);
+  }
+
+  override add(): this {
+    throw new TypeError('STAMP_RESERVED_SEGMENTS is read-only');
+  }
+
+  override delete(): boolean {
+    throw new TypeError('STAMP_RESERVED_SEGMENTS is read-only');
+  }
+
+  override clear(): void {
+    throw new TypeError('STAMP_RESERVED_SEGMENTS is read-only');
+  }
+}
+
+/**
  * Path segments that are unsafe when the generated registry builds nested
  * objects from path segments (`constructor`, `prototype`, `__proto__`).
  */
-export const STAMP_RESERVED_SEGMENTS: ReadonlySet<string> = new Set([
+export const STAMP_RESERVED_SEGMENTS: ReadonlySet<string> = new ReservedSegments([
   '__proto__',
   'constructor',
   'prototype',
