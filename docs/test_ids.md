@@ -12,9 +12,8 @@ You write an ID where the element is, one command turns every declaration into a
 your tests import, and the production build takes the ID — and its value — back out.
 
 ```
-your JSX ──► testIdProps('board.grid') ──┐
-                                         ├──► generate-registry ──► ids / selectors ──► your tests
-your template ──► stampId('board.grid') ─┘
+your JSX      ──► testIdProps('board.grid') ──► generate-registry ──► ids / selectors ──► your tests
+your template ──► stampId('board.grid') ─────────────────────────────► testIds.value(…) ──► the page
 ```
 
 This page is the site version of the package contract. The authoritative text — every diagnostic

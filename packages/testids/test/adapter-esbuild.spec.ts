@@ -8,6 +8,7 @@
  */
 
 import { test, expect } from '@playwright/test';
+import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -123,6 +124,15 @@ test('a path declared once in JSX and once in code fails onStart in both lanes',
     );
     await expect(app.start(), lane).rejects.toThrow(/DUPLICATE_PATH/);
     await expect(app.start(), lane).rejects.toThrow(/code\.ts:\d+:\d+/);
+  }
+});
+
+test('the generated registry is not a second declaration site, wherever it is written', async () => {
+  for (const out of ['src/testIds/registry.generated.ts', 'src/gen/ids.ts']) {
+    const app = harness();
+    const cli = spawnSync(process.execPath, [resolve(__dirname, '../lib/cli/generate-registry.js'), 'generate', '--out', out], { cwd: app.dir, encoding: 'utf8' });
+    expect(cli.status, cli.stderr).toBe(0);
+    await expect(app.start(), out).resolves.toBeUndefined();
   }
 });
 

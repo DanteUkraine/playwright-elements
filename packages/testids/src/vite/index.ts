@@ -54,6 +54,7 @@ import { encodeStampValue, STAMP_VALUE_PREFIX, TEST_ID_MACRO_NAME } from '../sta
 import { analyzeProject } from '../analyze/declarations';
 import { analyzeDomWrites } from '../cli/dom-writes';
 import { analyzeStamps, dedupeStamps, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
+import { GENERATOR_HEADER } from '../cli/header';
 import { analyzeStampCalls } from '../cli/stamp-calls';
 import type { Diagnostic } from '../cli/diagnostics';
 import { applyEdits, helperEdits, isMacroModuleId, isMacroScriptId, parseJsxModule, parseModule, transformMacroModule } from './macro';
@@ -118,9 +119,8 @@ export interface TestIdsVitePlugin {
   apply(config: ViteConfigLike, env: { command: 'build' | 'serve' }): boolean;
   /**
    * Points the lane flag module (`./flag` inside `strippable`) at the constant
-   * variant this build needs. The flag cannot come from the environment in a
-   * bundle: a browser has no `process`, and no `define` survives the
-   * `typeof process` guard, so the copy would always report "enabled".
+   * variant this build needs, so the lane does not depend on how the bundler
+   * folds `process.env`.
    */
   resolveId(source: string, importer?: string): string | null;
   configResolved(config: ViteConfigLike): void;
@@ -794,6 +794,8 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
           diagnostics.push(...result.diagnostics);
           records.push(...result.stamps);
         }
+        // The generated registry mirrors these declarations; it is not one of them.
+        if (sourceFile.text.startsWith(GENERATOR_HEADER)) continue;
         // `stampId` in a plain module is a declaration too, and the registry is
         // built from both forms. Without this pass a path declared once as a JSX
         // stamp and once as a code call built fine in the E2E lane and failed

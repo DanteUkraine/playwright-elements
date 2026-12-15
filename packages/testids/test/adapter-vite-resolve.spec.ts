@@ -1,10 +1,8 @@
 /**
  * The Vite adapter's lane flag redirect, at the resolver level.
  *
- * The flag cannot come from the environment inside a bundle: a browser has no
- * `process`, and no `define` survives the `typeof process` guard, so a bundled
- * copy of `flag.js` reports "enabled" in every artifact. The adapter therefore
- * resolves the package's own `./flag` import to a constant variant. These are
+ * The adapter resolves the package's own `./flag` import to a constant variant,
+ * so the lane does not depend on how the bundler folds `process.env`. These are
  * the three properties that redirect depends on.
  */
 
