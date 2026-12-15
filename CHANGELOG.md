@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## @playwright-elements/testids [2.0.1] - 2026-12-15
+
+### 🐛 Fixed
+
+- The Vite adapter's build time grew with the square of the project: for every module it validated
+  all stamps of the project again and rebuilt the list of their values, and the artifact scan then
+  searched each emitted file once per value. The uniqueness check now costs what the module
+  declares, the list is built once per scan, and a file is read in one pass. A build of 2,000
+  components with 6,000 stamps went from 22.5 s to 4.8 s. Diagnostics and output are unchanged.
+
+---
+
 ## playwright-elements [2.0.0] - 2026-12-14
 
 The first stable release of this surface. `1.21.0-rc1` and `1.21.0-rc2` did reach the registry, but
