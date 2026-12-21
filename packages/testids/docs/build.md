@@ -14,6 +14,7 @@ Two decisions, and they are independent:
 |---|---|---|
 | Vite | 8.4.1 (the pin) and 5.x (the floor, `adapter-vite-floor.spec.ts`, both lanes) | 5 and later; 6.x and 7.x are not run separately |
 | esbuild | 0.28.x, the adapter's own devDependency | not a dependency: the plugin is typed structurally and takes whatever esbuild you build with |
+| Next.js | 16.4.6, Turbopack and webpack, both lanes, an App Router and a Pages Router page, and `next dev` (`adapter-next.spec.ts`) | not a dependency: the config and the bundler hooks are typed structurally |
 | TypeScript | 6.0.3, plus a spec that rejects 7 | peer range `>=5.0.0 <7.0.0` |
 
 The lanes are proved in a browser, not inferred: macro mode by building a three-component fixture
@@ -119,6 +120,67 @@ provably empty of the runtime, use the Vite adapter or check the bundle yourself
 ```bash
 grep -r "@playwright-elements/testids/stamp" dist/ && echo "RUNTIME_IMPORT in dist" && exit 1
 ```
+
+## Lane D: Next.js
+
+```ts
+// next.config.ts
+import type { NextConfig } from 'next'
+import { withTestIds } from '@playwright-elements/testids/next'
+
+const config: NextConfig = { reactStrictMode: true }
+
+export default withTestIds(config, { forward: ['next/link#default'] })
+```
+
+`withTestIds` returns the async config function Next.js accepts, typed as the config it is given,
+and awaits a function config first. It adds the transform to `turbopack.rules` and to `webpack`, so `next build`,
+`next build --webpack` and `next dev` all run it.
+
+| Command | The lane |
+|---|---|
+| `next build` | strips |
+| `next dev` | keeps |
+
+`PE_TESTIDS` overrides the command and `lane` overrides `PE_TESTIDS`, as on Lane C. `registry` and
+`forward` mean what they mean for the Vite plugin. `root` names the project directory when Next.js
+runs from another one: `next build app/` does not change into `app/`.
+
+On this lane the adapter:
+
+- analyses the whole project once per `next build` or `next dev`, when Next.js evaluates the
+  config, and fails it with `file:line:col` before a module compiles. Next.js runs loaders in a
+  pool of worker processes, so the loader applies the result cached under
+  `<distDir>/cache/playwright-elements-testids/` instead of building a TypeScript program in each.
+  The other processes of one build reuse that result, and the next build analyses again. A process
+  that builds twice in itself reuses it while the project's source files, the compiler options and
+  the lockfiles are unchanged, so an edit to a `.d.ts` or to a linked package between those two
+  builds is read by the next process that builds;
+- in `next dev`, holds the project in the process that evaluated the config. Loaders reach it over
+  a localhost connection that answers only the holder of a token, kept in a file only the user can
+  read on POSIX (on Windows the file takes its directory's permissions). An edited module is
+  analysed alone with the text the loader hands over; the other modules count as they are on disk,
+  read again when their file changed and dropped when it is gone, and the project-wide rules (a
+  duplicate path) run over all of them. An edit is held to the same rules before it renders, in
+  0.3-0.6 s on a project of 2,000 modules after a first edit of 3-4 s; the first edit after many
+  files changed on disk (a branch switch) reads each of them again, up to a whole-project pass.
+  What is not judged in `next dev` is left to the next build: an edit back to the text the
+  project started with is served from the cache, so a clash only that revert creates is not
+  reported, and a module whose own file did not change is not judged again (changing a key's type
+  in `types.ts` does not re-judge `Row.tsx`). A tsconfig edit takes full effect when `next dev`
+  restarts;
+- swaps the package's lane flag for the lane's constant in the server and the browser bundle, and
+  adds the package to `transpilePackages`: a Pages Router server would otherwise load it from
+  `node_modules` and read the flag at run time;
+- refuses a build that bundles the generated module (`MACRO_REGISTRY_IMPORT`), as on Lane C: at the
+  line that names it, or on the generated module itself when the build reaches it another way; and
+  judges a module no tsconfig includes as `MACRO_OUT_OF_PROJECT`.
+
+Its loader has to be the first to read a module: it applies the result for the text it analysed,
+and refuses a module another loader already rewrote. `withTestIds` puts its Turbopack rule first
+under each glob and appends its webpack rules, since webpack runs the pre-loaders it matched from
+the last rule to the first. The artifact scan and the runtime import
+audit are Vite's alone, as on Lane C: check the build output the way that section shows.
 
 ## Environment variables
 

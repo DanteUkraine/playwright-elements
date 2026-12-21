@@ -1,6 +1,6 @@
 /**
  * The whole-project analysis a build adapter runs before it transforms a module
- * (node-only).
+ * (node-only), shared by the esbuild and Next.js adapters.
  *
  * Every file of every subproject is read once with its subproject's checker:
  * the path grammar, duplicate sites, `stampId` calls and hand-written DOM
@@ -63,7 +63,14 @@ export function analyzeModule(
   return { diagnostics, stamps };
 }
 
-export function analyzeMacroProject(ts: Ts, root: string, registry: string, forward: readonly ForwardEntry[]): ProjectAnalysis {
+/** `skip` leaves out files the build writes itself (Next.js generates `.ts` under its dist directory). */
+export function analyzeMacroProject(
+  ts: Ts,
+  root: string,
+  registry: string,
+  forward: readonly ForwardEntry[],
+  skip: (file: string) => boolean = () => false,
+): ProjectAnalysis {
   const diagnostics: Diagnostic[] = [];
   const modules = new Map<string, ProjectModule>();
   const stamps: StampRecord[] = [];
@@ -76,6 +83,7 @@ export function analyzeMacroProject(ts: Ts, root: string, registry: string, forw
     const forwarding = resolveForwardEntries(ts, program, root, forward);
     resolutions.push(forwarding);
     for (const file of sub.files) {
+      if (skip(file)) continue;
       const sourceFile = program.getSourceFile(file);
       if (!sourceFile) continue;
       modules.set(pathKey(file), { program, sourceFile, checker, forward: forwarding.matches });

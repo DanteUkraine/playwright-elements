@@ -63,6 +63,16 @@ export default defineConfig({ plugins: [testIdsPlugin(), react()] })
 
 Nothing else to configure. `testIdProps` needs no import — it is a reserved macro.
 
+**Next.js** takes no plugin: wrap the config, and `next build` (Turbopack or webpack) and
+`next dev` all run the transform. The `tsconfig` line is the same.
+
+```js
+// next.config.mjs
+import { withTestIds } from '@playwright-elements/testids/next'
+
+export default withTestIds({ /* your config */ }, { forward: ['next/link#default'] })
+```
+
 ### 2. Your first ID
 
 ```tsx
@@ -254,7 +264,7 @@ turns into the static value: it throws. U+0000 throws too (it has no CSS spellin
 | `UNRESOLVED_FORWARD` | a `forward` entry names a module or an export the project cannot resolve |
 | `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS` | the path is not a well-formed literal |
 | `MACRO_KEY_FORM`, `MACRO_KEY_TYPE`, `MACRO_KEY_BINDING` | the key is not a string-typed binding live at the stamp |
-| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT` | app code pulled the package runtime or the registry into the browser graph |
+| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT` | app code pulled the package runtime or the registry into a bundle |
 | `RAW_ATTRIBUTE`, `UNSAFE_SPREAD` | a hand-written attribute (JSX, `setAttribute`, `dataset`, a markup string), or an unwrapped opaque spread |
 | `SIDE_EFFECT`, `TESTID_IN_BUSINESS_CODE` | an argument with side effects, or an ID read as application state |
 | `RETAINED_ATTRIBUTE`, `RETAINED_TEST_ID`, `UNANALYZED_MODULE` | a production artifact still carries the attribute, a value, or a module the scan could not read |
@@ -281,6 +291,7 @@ Macro mode fails the build — it does not warn — when:
 | `/strippable` | `omitTestIdAttribute`, `testIds`, `TEST_IDS_ENABLED` |
 | `/macro` | the ambient `testIdProps` (types only) |
 | `/vite`, `/esbuild` | `testIdsPlugin` |
+| `/next` | `withTestIds` |
 | CLI | `generate-registry generate \| check` |
 | generated | `ids`, `selectors`, `testIdAttribute` |
 

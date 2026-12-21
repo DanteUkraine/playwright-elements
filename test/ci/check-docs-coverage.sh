@@ -47,6 +47,7 @@ const entries = {
   '/strippable': 'packages/testids/lib/strippable.js',
   '/vite': 'packages/testids/lib/vite/index.js',
   '/esbuild': 'packages/testids/lib/esbuild/index.js',
+  '/next': 'packages/testids/lib/next/index.js',
 };
 const names = new Set();
 for (const file of Object.values(entries)) {
@@ -66,8 +67,8 @@ if (!failed) ok(`all ${names.size} runtime exports documented in package README 
 
 // 2. The 2.0 model must be present in every document that teaches it.
 const mustHave = {
-  'packages/testids/README.md': ['testIdProps', 'stampId', 'testIdsPlugin', 'generate-registry', 'PE_TESTIDS', 'omitTestIdAttribute', '/esbuild'],
-  'docs/test_ids.md': ['testIdProps', 'stampId', 'testIdsPlugin', 'generate-registry', 'PE_TESTIDS', 'omitTestIdAttribute', '/esbuild'],
+  'packages/testids/README.md': ['testIdProps', 'stampId', 'testIdsPlugin', 'generate-registry', 'PE_TESTIDS', 'omitTestIdAttribute', '/esbuild', '/next', 'withTestIds'],
+  'docs/test_ids.md': ['testIdProps', 'stampId', 'testIdsPlugin', 'generate-registry', 'PE_TESTIDS', 'omitTestIdAttribute', '/esbuild', '/next', 'withTestIds'],
   'README.md': ['testIdProps', 'stampId', 'generate-registry', 'PE_TESTIDS'],
   'packages/testids/AGENTS.md': ['stampId', 'testIdProps', 'testIdsPlugin', 'generate-registry', 'PE_TESTIDS'],
 };

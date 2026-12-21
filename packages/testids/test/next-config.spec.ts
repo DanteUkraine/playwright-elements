@@ -1,0 +1,587 @@
+/**
+ * `withTestIds` and its loader without Next.js: how the config is extended,
+ * which lane it picks, what the analysis caches, and what the loader does with
+ * a cached, a changed and an unknown module. `adapter-next.spec.ts` builds the
+ * same thing with Next.js itself.
+ */
+
+import { test, expect } from '@playwright/test';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { connect, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import ts from 'typescript';
+import { withTestIds, type NextConfigLike, type WebpackConfigLike } from '../lib/next/index';
+import testIdsLoader = require('../lib/next/loader');
+
+const PKG_ROOT = resolve(__dirname, '..');
+const BUILD = 'phase-production-build';
+const DEV = 'phase-development-server';
+
+const dirs: string[] = [];
+
+test.afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  // Each test is its own build.
+  delete process.env.PE_TESTIDS_NEXT_BUILD;
+});
+
+/** A project with a tsconfig and the given sources, rooted in a real path. */
+const project = (files: Record<string, string>): string => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-next-config-')));
+  dirs.push(dir);
+  writeFileSync(
+    join(dir, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', jsx: 'react-jsx', strict: true, noEmit: true, types: [] },
+      include: ['**/*.ts', '**/*.tsx'],
+    }),
+  );
+  writeFileSync(join(dir, 'globals.d.ts'), 'declare function testIdProps(path: string, key?: string): Record<string, string>;\n');
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+  return dir;
+};
+
+const PAGE = "export const Page = () => <main {...testIdProps('home.main')}>x</main>;\n";
+
+type Rule = { condition?: unknown; loaders: { loader: string; options: Record<string, unknown> }[] };
+
+const ours = (rules: Record<string, unknown>, glob: string): Rule[] => rules[glob] as Rule[];
+
+test.describe('withTestIds extends the config it is given', () => {
+  test('its rules come first under each glob, and every rule the project had survives, in its own form', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    const legacy = ['legacy-loader'];
+    const browserOnly = { condition: 'browser', loaders: ['browser-loader'] };
+    const config = await withTestIds(
+      {
+        turbopack: {
+          root,
+          rules: { '*.svg': { loaders: ['@svgr/webpack'], as: '*.js' }, '*.tsx': { loaders: ['tsx-loader'] }, '*.ts': [browserOnly], '*.js': legacy },
+        },
+      },
+      { root },
+    )(BUILD, {});
+    const rules = config.turbopack!.rules!;
+    expect(Object.keys(rules)).toEqual(['*.tsx', '*.ts', '*.jsx', '*.js', '*.mts', '*.cts', '*.mjs', '*.cjs', '*.svg']);
+    expect(config.turbopack!.root).toBe(root);
+    expect(ours(rules, '*.tsx')[0].condition).toEqual({ not: 'foreign' });
+    expect(ours(rules, '*.tsx')[1]).toEqual({ loaders: ['tsx-loader'] });
+    expect(ours(rules, '*.ts')[1]).toBe(browserOnly);
+    expect(ours(rules, '*.js').map((rule) => rule.loaders[0].options?.kind ?? rule.loaders[0])).toEqual(['module', 'flag', 'legacy-loader']);
+    expect(ours(rules, '*.js')[2]).toEqual({ loaders: legacy });
+    expect(rules['*.svg']).toEqual({ loaders: ['@svgr/webpack'], as: '*.js' });
+  });
+
+  test('the webpack hook runs the project hook first and appends both rules, so its loader runs before the project pre-loaders', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    const seen: unknown[] = [];
+    const config = await withTestIds(
+      {
+        webpack: (webpack: WebpackConfigLike, context: unknown) => {
+          seen.push(context);
+          webpack.module!.rules!.push({ test: /\.svg$/ });
+          return webpack;
+        },
+      },
+      { root },
+    )(BUILD, {});
+    const result = config.webpack!({ module: { rules: [{ test: /\.css$/ }] } }, { isServer: true });
+    expect(seen).toEqual([{ isServer: true }]);
+    const tests = result.module!.rules!.map((rule) => String((rule as { test: RegExp }).test));
+    expect(tests).toEqual([String(/\.css$/), String(/\.svg$/), String(/\.[cm]?[jt]sx?$/), String(/[\\/]lib[\\/]flag\.js$/)]);
+    const bare = await withTestIds({}, { root })(BUILD, {});
+    expect((bare.webpack!({}, {}).module!.rules as { enforce: string }[]).map((rule) => rule.enforce)).toEqual(['pre', 'pre']);
+  });
+
+  test('the package joins transpilePackages once, and a function config is awaited', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    const config = await withTestIds(async () => ({ transpilePackages: ['@playwright-elements/testids', 'other'], reactStrictMode: true }), { root })(BUILD, {});
+    expect(config.transpilePackages).toEqual(['@playwright-elements/testids', 'other']);
+    expect(config.reactStrictMode).toBe(true);
+  });
+
+  test('a phase that compiles nothing gets the config back untouched, and nothing is analysed', async () => {
+    const root = project({ 'page.tsx': "export const Page = () => <main {...testIdProps('Home')}>x</main>;\n" });
+    const base: NextConfigLike = { reactStrictMode: true };
+    expect(await withTestIds(base, { root })('phase-production-server', {})).toBe(base);
+    await expect(withTestIds(base, { root })(BUILD, {})).rejects.toThrow(/page\.tsx:1:\d+ \[MACRO_INVALID_PATH\]/);
+  });
+
+  test('a malformed forward entry throws when the config is wrapped', () => {
+    expect(() => withTestIds({}, { forward: ['next/link'] })).toThrow(/the forward entry "next\/link" must name a module and one of its exports/);
+  });
+});
+
+test('the config it takes is typed by what it reads: a wrong type for one of those keys does not compile', () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-next-types-')));
+  dirs.push(dir);
+  const lib = JSON.stringify(resolve(__dirname, '../lib/next/index'));
+  const sources: Record<string, string> = {
+    'literal.ts': `import { withTestIds } from ${lib};\nexport default withTestIds({ distDir: 'out', reactStrictMode: true }, { forward: ['next/link#default'] });\n`,
+    // An interface, as Next.js types NextConfig: no index signature to match.
+    'interface.ts': `import { withTestIds } from ${lib};\ninterface Config { distDir?: string; turbopack?: { root?: string; rules?: Record<string, unknown> }; reactStrictMode?: boolean }\nconst config: Config = {};\nexport default withTestIds(config);\n`,
+  };
+  // One key the adapter reads per module, each of the wrong type.
+  const wrong: Record<string, string> = { distDir: '42', transpilePackages: "'next'", turbopack: "{ rules: 'x' }", webpack: "'nope'" };
+  for (const [key, value] of Object.entries(wrong)) {
+    sources[`wrong-${key}.ts`] = `import { withTestIds } from ${lib};\nexport default withTestIds({ ${key}: ${value} });\n`;
+  }
+  for (const [name, text] of Object.entries(sources)) writeFileSync(join(dir, name), text);
+  const program = ts.createProgram(
+    Object.keys(sources).map((name) => join(dir, name)),
+    { strict: true, noEmit: true, types: [], module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, skipLibCheck: true },
+  );
+  const errors = (name: string) => ts.getPreEmitDiagnostics(program, program.getSourceFile(join(dir, name)));
+  expect(errors('literal.ts').map((d) => d.messageText)).toEqual([]);
+  expect(errors('interface.ts').map((d) => d.messageText)).toEqual([]);
+  for (const [key, value] of Object.entries(wrong)) {
+    const text = sources[`wrong-${key}.ts`];
+    const span = [text.indexOf(`${key}:`), text.indexOf(`${key}:`) + `${key}: ${value}`.length];
+    // One error, reported on that key's entry.
+    expect(errors(`wrong-${key}.ts`).map((d) => d.start! >= span[0] && d.start! < span[1]), key).toEqual([true]);
+  }
+});
+
+test.describe('the lane', () => {
+  const laneOf = async (phase: string, options: { lane?: 'strip' | 'keep' }, flag: string | undefined): Promise<unknown> => {
+    const root = project({ 'page.tsx': PAGE });
+    const before = process.env.PE_TESTIDS;
+    if (flag === undefined) delete process.env.PE_TESTIDS;
+    else process.env.PE_TESTIDS = flag;
+    try {
+      const config = await withTestIds({}, { root, ...options })(phase, {});
+      return ours(config.turbopack!.rules!, '*.tsx')[0].loaders[0].options.strip;
+    } finally {
+      if (before === undefined) delete process.env.PE_TESTIDS;
+      else process.env.PE_TESTIDS = before;
+    }
+  };
+
+  test('next build strips and next dev keeps, PE_TESTIDS overrides both, lane overrides PE_TESTIDS', async () => {
+    expect(await laneOf(BUILD, {}, undefined)).toBe(true);
+    expect(await laneOf(DEV, {}, undefined)).toBe(false);
+    expect(await laneOf(BUILD, {}, 'on')).toBe(false);
+    expect(await laneOf(DEV, {}, 'off')).toBe(true);
+    expect(await laneOf(BUILD, { lane: 'keep' }, 'off')).toBe(false);
+    expect(await laneOf(DEV, { lane: 'strip' }, 'on')).toBe(true);
+  });
+});
+
+test.describe('the analysis', () => {
+  test('runs once per build and set of files: the same files reuse the cache, a changed file writes it again', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    const cache = join(root, '.next', 'cache', 'playwright-elements-testids', 'strip.json');
+    await withTestIds({}, { root })(BUILD, {});
+    const first = statSync(cache).mtimeMs;
+    const written = readFileSync(cache, 'utf8');
+    await new Promise((wait) => setTimeout(wait, 20));
+    await withTestIds({}, { root })(BUILD, {});
+    expect(statSync(cache).mtimeMs).toBe(first);
+    writeFileSync(join(root, 'page.tsx'), PAGE.replace('home.main', 'home.body'));
+    await withTestIds({}, { root })(BUILD, {});
+    expect(readFileSync(cache, 'utf8')).not.toBe(written);
+  });
+
+  test('a new build analyses again: a key type a dependency changed between builds is caught', async () => {
+    const row = "import type { RowId } from 'row-types';\nexport const Row = ({ rowId }: { rowId: RowId }) => <li {...testIdProps('a.row', rowId)}>x</li>;\n";
+    const types = (key: string) => ({ 'node_modules/row-types/package.json': '{"name":"row-types","types":"index.d.ts"}', 'node_modules/row-types/index.d.ts': `export type RowId = ${key};\n` });
+    const root = project({ 'row.tsx': row, ...types('string') });
+    await withTestIds({}, { root })(BUILD, {});
+    const bumped = types('number')['node_modules/row-types/index.d.ts'];
+    writeFileSync(join(root, 'node_modules/row-types/index.d.ts'), bumped);
+    delete process.env.PE_TESTIDS_NEXT_BUILD;
+    await expect(withTestIds({}, { root })(BUILD, {})).rejects.toThrow(/row\.tsx:2:\d+ \[MACRO_KEY_TYPE\]/);
+  });
+
+  test('a build in a process that already built reuses the analysis only while the workspace lockfile and the compiler options are unchanged', async () => {
+    const row = "import type { RowId } from 'row-types';\nexport const Row = ({ rowId }: { rowId: RowId }) => <li {...testIdProps('a.row', rowId)}>x</li>;\n";
+    // A workspace: the lockfile is one level above the app.
+    const workspace = project({
+      'package-lock.json': '{"lockfileVersion":3,"packages":{"node_modules/row-types":{"version":"1.0.0"}}}\n',
+      'node_modules/row-types/package.json': '{"name":"row-types","types":"index.d.ts"}',
+      'node_modules/row-types/index.d.ts': 'export type RowId = string;\n',
+      'app/row.tsx': row,
+      'app/types/.keep': '',
+      // A stray lockfile nearer the app does not hide the workspace's.
+      'app/package-lock.json': '{"lockfileVersion":3,"packages":{}}\n',
+    });
+    const root = join(workspace, 'app');
+    const tsconfig = { compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', jsx: 'react-jsx', strict: true, noEmit: true, types: [] }, include: ['**/*.ts', '**/*.tsx'] };
+    writeFileSync(join(root, 'tsconfig.json'), JSON.stringify(tsconfig));
+    writeFileSync(join(root, 'globals.d.ts'), readFileSync(join(workspace, 'globals.d.ts'), 'utf8'));
+    await withTestIds({}, { root })(BUILD, {});
+    // An install between two builds of one process: the mark is inherited, the lockfile is not the same.
+    writeFileSync(join(workspace, 'node_modules/row-types/index.d.ts'), 'export type RowId = number;\n');
+    writeFileSync(join(workspace, 'package-lock.json'), '{"lockfileVersion":3,"packages":{"node_modules/row-types":{"version":"2.0.0"}}}\n');
+    await expect(withTestIds({}, { root })(BUILD, {})).rejects.toThrow(/row\.tsx:2:\d+ \[MACRO_KEY_TYPE\]/);
+    writeFileSync(join(workspace, 'node_modules/row-types/index.d.ts'), 'export type RowId = string;\n');
+    await withTestIds({}, { root })(BUILD, {});
+    // Only the compiler options change: `paths` sends the import to a declaration the scan does not list.
+    writeFileSync(join(root, 'types/local.d.ts'), 'export type RowId = number;\n');
+    writeFileSync(join(root, 'tsconfig.json'), JSON.stringify({ ...tsconfig, compilerOptions: { ...tsconfig.compilerOptions, paths: { 'row-types': ['./types/local.d.ts'] } } }));
+    await expect(withTestIds({}, { root })(BUILD, {})).rejects.toThrow(/row\.tsx:2:\d+ \[MACRO_KEY_TYPE\]/);
+  });
+
+  test('leaves out what Next.js writes under its dist directory', async () => {
+    // A generated file that repeats a path would be a DUPLICATE_PATH if it were read.
+    const root = project({ 'page.tsx': PAGE, 'out/types/page.tsx': PAGE });
+    await expect(withTestIds({ distDir: 'out' }, { root })(BUILD, {})).resolves.toBeDefined();
+    await expect(withTestIds({}, { root })(BUILD, {})).rejects.toThrow(/DUPLICATE_PATH/);
+  });
+});
+
+test.describe('the loader', () => {
+  interface Call {
+    error: Error | null;
+    content?: string;
+    map?: unknown;
+  }
+
+  const load = (resourcePath: string, source: string, options: Record<string, unknown>): Promise<Call> =>
+    new Promise((settle) => {
+      testIdsLoader.call(
+        {
+          resourcePath,
+          getOptions: () => options as never,
+          async: () => (error: Error | null, content?: string, map?: unknown) => settle({ error, content, map }),
+        },
+        source,
+        'input-map',
+      );
+    });
+
+  /** A copy of the package's manifest and lib, as an install would place it. */
+  const installed = (): string => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-next-loader-')));
+    dirs.push(dir);
+    const pkg = join(dir, 'node_modules', '@playwright-elements', 'testids');
+    mkdirSync(pkg, { recursive: true });
+    cpSync(join(PKG_ROOT, 'package.json'), join(pkg, 'package.json'));
+    cpSync(join(PKG_ROOT, 'lib'), join(pkg, 'lib'), { recursive: true });
+    return pkg;
+  };
+
+  test("swaps this package's lane flag for the lane's constant and leaves any other flag.js alone", async () => {
+    const pkg = installed();
+    const flag = join(pkg, 'lib', 'flag.js');
+    expect((await load(flag, 'original', { kind: 'flag', strip: true })).content).toBe(readFileSync(join(pkg, 'lib', 'flag.strip.js'), 'utf8'));
+    expect((await load(flag, 'original', { kind: 'flag', strip: false })).content).toBe(readFileSync(join(pkg, 'lib', 'flag.keep.js'), 'utf8'));
+    const other = join(dirname(dirname(pkg)), 'other', 'lib', 'flag.js');
+    mkdirSync(dirname(other), { recursive: true });
+    writeFileSync(join(dirname(dirname(other)), 'package.json'), '{"name":"other"}');
+    expect(await load(other, 'original', { kind: 'flag', strip: true })).toEqual({ error: null, content: 'original', map: 'input-map' });
+  });
+
+  test('applies the cached result to the analysed text, and refuses a module that changed during a build', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    const config = await withTestIds({}, { root })(BUILD, {});
+    const options = ours(config.turbopack!.rules!, '*.tsx')[0].loaders[0].options;
+    const page = join(root, 'page.tsx');
+    const cached = await load(page, PAGE, options);
+    expect(cached.error).toBeNull();
+    expect(cached.content).toBe('export const Page = () => <main>x</main>;\n');
+    const changed = await load(page, PAGE.replace('x</main>', 'y</main>'), options);
+    expect(changed.error?.message).toContain('is not the text withTestIds analysed');
+  });
+
+  test('judges a module the analysis never read as one no tsconfig includes', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    const config = await withTestIds({}, { root })(BUILD, {});
+    const options = ours(config.turbopack!.rules!, '*.tsx')[0].loaders[0].options;
+    const outside = join(dirname(root), 'outside.tsx');
+    const stamped = await load(outside, "export const A = () => <b {...testIdProps('out.side')}>x</b>;\n", options);
+    expect(stamped.error?.message).toMatch(/outside\.tsx:1:\d+ \[MACRO_OUT_OF_PROJECT\]/);
+    const plain = await load(outside, 'export const A = 1;\n', options);
+    expect(plain).toEqual({ error: null, content: 'export const A = 1;\n', map: 'input-map' });
+  });
+
+  test("refuses a bundled module that imports the generated registry, and passes this package's own modules through", async () => {
+    const importer = "import { ids } from './src/testIds/registry.generated';\nexport const id = ids;\n";
+    const root = project({ 'page.tsx': PAGE, 'reads-ids.ts': importer });
+    const config = await withTestIds({}, { root })(BUILD, {});
+    const options = ours(config.turbopack!.rules!, '*.ts')[0].loaders[0].options;
+    const refused = await load(join(root, 'reads-ids.ts'), importer, options);
+    expect(refused.error?.message).toMatch(/reads-ids\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+    const own = join(installed(), 'lib', 'strippable.js');
+    expect(await load(own, 'module.exports = {};', options)).toEqual({ error: null, content: 'module.exports = {};', map: 'input-map' });
+  });
+});
+
+test('each reference the guard reads to the generated registry is refused at its line: an alias, a .js specifier, a re-export, import(), require(), import = require(), an inline type modifier', async () => {
+  const forms: Record<string, string> = {
+    'alias.ts': "import { ids } from '@/src/testIds/registry.generated';\nexport const id = ids;\n",
+    'extension.ts': "import { ids } from './src/testIds/registry.generated.js';\nexport const id = ids;\n",
+    'reexport.ts': "export * from './src/testIds/registry.generated';\n",
+    'dynamic.ts': "export const load = () => import('./src/testIds/registry.generated');\n",
+    'required.ts': "declare const require: (id: string) => unknown;\nexport const ids = require('./src/testIds/registry.generated');\n",
+    'equals.ts': "import registry = require('./src/testIds/registry.generated');\nexport const ids = registry.ids;\n",
+    // `verbatimModuleSyntax` keeps this one as an import for its side effects.
+    'inline-type.ts': "import { type ids } from './src/testIds/registry.generated';\nexport type Ids = typeof ids;\n",
+  };
+  const erased: Record<string, string> = {
+    'type-only.ts': "import type { ids } from './src/testIds/registry.generated';\nexport type Ids = typeof ids;\n",
+    'type-equals.ts': "import type registry = require('./src/testIds/registry.generated');\nexport type Ids = typeof registry.ids;\n",
+    'type-reexport.ts': "export type { ids } from './src/testIds/registry.generated';\n",
+  };
+  const root = project({ 'page.tsx': PAGE, 'src/testIds/registry.generated.ts': 'export const ids = {};\n', ...forms, ...erased });
+  writeFileSync(
+    join(root, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', jsx: 'react-jsx', strict: true, noEmit: true, types: [], paths: { '@/*': ['./*'] } },
+      include: ['**/*.ts', '**/*.tsx'],
+    }),
+  );
+  const config = await withTestIds({}, { root })(BUILD, {});
+  const options = ours(config.turbopack!.rules!, '*.ts')[0].loaders[0].options;
+  for (const [name, source] of Object.entries(forms)) {
+    const loaded = await new Promise<Error | null>((settle) =>
+      testIdsLoader.call({ resourcePath: join(root, name), getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, source),
+    );
+    expect(loaded?.message, name).toMatch(new RegExp(`${name.replace('.', '\\.')}:\\d+:\\d+ \\[MACRO_REGISTRY_IMPORT\\]`));
+  }
+  for (const [name, source] of Object.entries(erased)) {
+    const loaded = await new Promise<Error | null>((settle) =>
+      testIdsLoader.call({ resourcePath: join(root, name), getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, source),
+    );
+    expect(loaded, `${name} is erased`).toBeNull();
+  }
+  // A module the analysis never read has no program: its relative .js specifier is still the registry.
+  const outside = join(dirname(root), `${root.split(/[\\/]/).pop()}-outside.ts`);
+  const fromOutside = `import { ids } from './${root.split(/[\\/]/).pop()}/src/testIds/registry.generated.js';\nexport const id = ids;\n`;
+  const refused = await new Promise<Error | null>((settle) =>
+    testIdsLoader.call({ resourcePath: outside, getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, fromOutside),
+  );
+  expect(refused?.message).toMatch(/-outside\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+});
+
+test('the registry module is refused when the loader is handed it, however a module reached it', async () => {
+  const root = project({ 'page.tsx': PAGE, 'src/testIds/registry.generated.ts': 'export const ids = {};\n' });
+  const options = ours((await withTestIds({}, { root })(BUILD, {})).turbopack!.rules!, '*.ts')[0].loaders[0].options;
+  const registry = join(root, 'src/testIds/registry.generated.ts');
+  const loaded = await new Promise<Error | null>((settle) =>
+    testIdsLoader.call({ resourcePath: registry, getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, 'export const ids = {};\n'),
+  );
+  expect(loaded?.message).toMatch(/registry\.generated\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+});
+
+test('the registry guard compares canonical paths: a project opened through a symlink is still refused', async () => {
+  const alias = "import { ids } from '@/src/testIds/registry.generated';\nexport const id = ids;\n";
+  const real = project({ 'page.tsx': PAGE, 'src/testIds/registry.generated.ts': 'export const ids = {};\n', 'alias.ts': alias });
+  writeFileSync(
+    join(real, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', jsx: 'react-jsx', strict: true, noEmit: true, types: [], paths: { '@/*': ['./*'] } },
+      include: ['**/*.ts', '**/*.tsx'],
+    }),
+  );
+  const link = `${real}-link`;
+  symlinkSync(real, link, 'junction');
+  dirs.push(link);
+  const config = await withTestIds({}, { root: link })(BUILD, {});
+  const options = ours(config.turbopack!.rules!, '*.ts')[0].loaders[0].options;
+  const loaded = await new Promise<Error | null>((settle) =>
+    testIdsLoader.call({ resourcePath: join(link, 'alias.ts'), getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, alias),
+  );
+  expect(loaded?.message).toMatch(/alias\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+});
+
+test.describe('in next dev, an edited module goes to the process that evaluated the config', () => {
+  interface Call {
+    error: Error | null;
+    content?: string;
+  }
+
+  const load = (resourcePath: string, source: string, options: Record<string, unknown>): Promise<Call> =>
+    new Promise((settle) => {
+      testIdsLoader.call(
+        {
+          resourcePath,
+          getOptions: () => options as never,
+          async: () => (error: Error | null, content?: string) => settle({ error, content }),
+        },
+        source,
+      );
+    });
+
+  const ROW = "export const Row = ({ rowId }: { rowId: string }) => <li {...testIdProps('watchlist.row', rowId)}>x</li>;\n";
+
+  const dev = async (files: Record<string, string>) => {
+    const root = project(files);
+    const config = await withTestIds({}, { root })(DEV, {});
+    return { root, options: ours(config.turbopack!.rules!, '*.tsx')[0].loaders[0].options };
+  };
+
+  test('a keyed stamp in an edit is proven with the checker and rewritten for the keeping lane', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE, 'row.tsx': ROW });
+    expect(options.server).toBe(join(root, '.next', 'cache', 'playwright-elements-testids', 'keep.server.json'));
+    const edited = ROW.replace('watchlist.row', 'watchlist.item');
+    writeFileSync(join(root, 'row.tsx'), edited);
+    const result = await load(join(root, 'row.tsx'), edited, options);
+    expect(result.error).toBeNull();
+    expect(result.content).toContain("{...__peStampProps('watchlist.item', rowId)}");
+  });
+
+  test('an edit that breaks a rule of its own module, or of the project, is refused with the coordinates', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE, 'row.tsx': ROW });
+    const numberKey = ROW.replace('rowId: string', 'rowId: number');
+    writeFileSync(join(root, 'row.tsx'), numberKey);
+    expect((await load(join(root, 'row.tsx'), numberKey, options)).error?.message).toMatch(/row\.tsx:1:\d+ \[MACRO_KEY_TYPE\]/);
+    const duplicate = ROW.replace("'watchlist.row', rowId", "'home.main'");
+    writeFileSync(join(root, 'row.tsx'), duplicate);
+    expect((await load(join(root, 'row.tsx'), duplicate, options)).error?.message).toMatch(/\[DUPLICATE_PATH\]/);
+  });
+
+  test('a type a dependency changed on disk is read when its dependent is next edited', async () => {
+    const row = "import type { RowId } from './row-id';\n" + ROW.replace('rowId: string', 'rowId: RowId');
+    const { root, options } = await dev({ 'page.tsx': PAGE, 'row.tsx': row, 'row-id.ts': 'export type RowId = string;\n' });
+    // An earlier edit: the dev process has read row-id.ts as it was.
+    const page = PAGE.replace('x</main>', 'y</main>');
+    writeFileSync(join(root, 'page.tsx'), page);
+    expect((await load(join(root, 'page.tsx'), page, options)).error).toBeNull();
+    writeFileSync(join(root, 'row-id.ts'), 'export type RowId = number;\n');
+    const edited = `${row}// edited\n`;
+    writeFileSync(join(root, 'row.tsx'), edited);
+    expect((await load(join(root, 'row.tsx'), edited, options)).error?.message).toMatch(/row\.tsx:2:\d+ \[MACRO_KEY_TYPE\]/);
+  });
+
+  test('the text the loader hands over is the text judged and rewritten, even when the file on disk is already newer', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE, 'row.tsx': ROW });
+    const edited = ROW.replace('watchlist.row', 'watchlist.item');
+    writeFileSync(join(root, 'row.tsx'), `// saved again\n${edited.replace('watchlist.item', 'watchlist.other')}`);
+    const result = await load(join(root, 'row.tsx'), edited, options);
+    expect(result.error).toBeNull();
+    expect(result.content).not.toContain('saved again');
+    expect(result.content).toContain("export const Row = ({ rowId }: { rowId: string }) => <li {...__peStampProps('watchlist.item', rowId)}>x</li>;");
+    // The next edit reads row.tsx from disk: it declares watchlist.other, not watchlist.item.
+    const badge = "export const Badge = ({ id }: { id: string }) => <b {...testIdProps('watchlist.item', id)}>x</b>;\n";
+    writeFileSync(join(root, 'badge.tsx'), badge);
+    expect((await load(join(root, 'badge.tsx'), badge, options)).error).toBeNull();
+  });
+
+  test('a renamed module keeps its paths: the records of the old file are dropped, not counted as a duplicate', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE, 'row.tsx': ROW });
+    renameSync(join(root, 'row.tsx'), join(root, 'result-row.tsx'));
+    const result = await load(join(root, 'result-row.tsx'), ROW, options);
+    expect(result.error).toBeNull();
+    expect(result.content).toContain("{...__peStampProps('watchlist.row', rowId)}");
+  });
+
+  test('a module the cache served after an undone edit counts as it is on disk, not as it was last sent', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE, 'row.tsx': ROW });
+    const moved = ROW.replace("'watchlist.row'", "'watchlist.line'");
+    writeFileSync(join(root, 'row.tsx'), moved);
+    expect((await load(join(root, 'row.tsx'), moved, options)).error).toBeNull();
+    // Undone: the text the startup analysis cached, which the loader serves without asking.
+    writeFileSync(join(root, 'row.tsx'), ROW);
+    const badge = "export const Badge = ({ id }: { id: string }) => <b {...testIdProps('watchlist.line', id)}>x</b>;\n";
+    writeFileSync(join(root, 'badge.tsx'), badge);
+    expect((await load(join(root, 'badge.tsx'), badge, options)).error).toBeNull();
+    const clash = badge.replace('watchlist.line', 'watchlist.row');
+    writeFileSync(join(root, 'badge.tsx'), clash);
+    expect((await load(join(root, 'badge.tsx'), clash, options)).error?.message).toMatch(/\[DUPLICATE_PATH\]/);
+  });
+
+  test('a deleted module frees its paths', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE, 'row.tsx': ROW });
+    rmSync(join(root, 'row.tsx'));
+    const taken = PAGE.replace("'home.main'", "'watchlist.row'");
+    writeFileSync(join(root, 'page.tsx'), taken);
+    expect((await load(join(root, 'page.tsx'), taken, options)).error).toBeNull();
+  });
+
+  test('a dependency edit that was then undone on disk no longer counts', async () => {
+    const row = "import type { RowId } from './row-id';\n" + ROW.replace('rowId: string', 'rowId: RowId');
+    const { root, options } = await dev({ 'page.tsx': PAGE, 'row.tsx': row, 'row-id.ts': 'export type RowId = string;\n' });
+    const numeric = 'export type RowId = number;\n';
+    writeFileSync(join(root, 'row-id.ts'), numeric);
+    expect((await load(join(root, 'row-id.ts'), numeric, options)).error).toBeNull();
+    // Undone: the loader serves the startup text from the cache and never asks.
+    writeFileSync(join(root, 'row-id.ts'), 'export type RowId = string;\n');
+    const edited = `${row}// edited\n`;
+    writeFileSync(join(root, 'row.tsx'), edited);
+    expect((await load(join(root, 'row.tsx'), edited, options)).error).toBeNull();
+  });
+
+  test('a module created after next dev started joins its subproject', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE });
+    const created = "export const Badge = () => <b {...testIdProps('home.badge')}>x</b>;\n";
+    writeFileSync(join(root, 'badge.tsx'), created);
+    const result = await load(join(root, 'badge.tsx'), created, options);
+    expect(result.error).toBeNull();
+    expect(result.content).toContain("{...__peStampProps('home.badge')}");
+  });
+
+  test('when another process ran the startup analysis, an edit is still judged against every module', async () => {
+    const root = project({ 'page.tsx': PAGE, 'row.tsx': ROW });
+    // The build lane of this process wrote the analysis this dev evaluation reuses.
+    await withTestIds({}, { root, lane: 'keep' })(BUILD, {});
+    const config = await withTestIds({}, { root })(DEV, {});
+    const options = ours(config.turbopack!.rules!, '*.tsx')[0].loaders[0].options;
+    const duplicate = ROW.replace("'watchlist.row', rowId", "'home.main'");
+    writeFileSync(join(root, 'row.tsx'), duplicate);
+    expect((await load(join(root, 'row.tsx'), duplicate, options)).error?.message).toMatch(/\[DUPLICATE_PATH\]/);
+  });
+
+  test('a module the project does not include is judged as such, not rebuilt into the project', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE });
+    const outside = join(dirname(root), `${root.split(/[\\/]/).pop()}-outside.tsx`);
+    const stamped = "export const A = () => <b {...testIdProps('out.side')}>x</b>;\n";
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect((await load(outside, stamped, options)).error?.message).toMatch(/outside\.tsx:1:\d+ \[MACRO_OUT_OF_PROJECT\]/);
+    }
+  });
+
+  test('only the token holder is served: the address is private to the user, a request that does not open with the token is closed unread, and an oversized one is closed', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE });
+    const address = options.server as string;
+    expect(statSync(address).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600);
+    const { port, token } = JSON.parse(readFileSync(address, 'utf8')) as { port: number; token: string };
+    const closedBeforeEnd = (write: (socket: Socket) => Promise<void>): Promise<boolean> =>
+      new Promise((settle) => {
+        const socket = connect(port, '127.0.0.1', () => {
+          void write(socket).then(() => setTimeout(() => settle(socket.destroyed), 2_000));
+        });
+        socket.on('error', () => undefined);
+        socket.on('close', () => settle(true));
+      });
+    expect(await closedBeforeEnd(async (socket) => void socket.write('x'.repeat(token.length + 1)))).toBe(true);
+    expect(await closedBeforeEnd(async (socket) => void socket.write(`${'0'.repeat(token.length)}\n{}`))).toBe(true);
+    const chunk = 'x'.repeat(1024 * 1024);
+    expect(
+      await closedBeforeEnd(async (socket) => {
+        socket.write(`${token}\n`);
+        for (let written = 0; written <= 64 && !socket.destroyed; written += 1) {
+          await new Promise<void>((drained) => (socket.write(chunk) ? drained() : socket.once('drain', drained)));
+        }
+      }),
+    ).toBe(true);
+    // The token holder is still served.
+    const edited = PAGE.replace('x</main>', 'y</main>');
+    writeFileSync(join(root, 'page.tsx'), edited);
+    expect((await load(join(root, 'page.tsx'), edited, options)).error).toBeNull();
+  });
+
+  test('a dev process that cannot start fails the evaluation, and the next evaluation starts it', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    const blocked = join(root, '.next', 'cache', 'playwright-elements-testids', 'keep.server.json');
+    mkdirSync(join(blocked, 'in-the-way'), { recursive: true });
+    await expect(withTestIds({}, { root })(DEV, {})).rejects.toThrow(/keep\.server\.json/);
+    rmSync(blocked, { recursive: true });
+    await expect(withTestIds({}, { root })(DEV, {})).resolves.toBeDefined();
+    expect(JSON.parse(readFileSync(blocked, 'utf8'))).toMatchObject({ port: expect.any(Number) });
+  });
+
+  test('without a reachable dev process the loader says to restart next dev', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE });
+    const edited = PAGE.replace('x</main>', 'y</main>');
+    const address = options.server as string;
+    writeFileSync(address, JSON.stringify({ port: (JSON.parse(readFileSync(address, 'utf8')) as { port: number }).port, token: 'not-the-token' }));
+    expect((await load(join(root, 'page.tsx'), edited, options)).error?.message).toMatch(/restart next dev/);
+    rmSync(address);
+    expect((await load(join(root, 'page.tsx'), edited, options)).error?.message).toMatch(/left no address in .*keep\.server\.json: restart next dev/);
+  });
+});

@@ -21,9 +21,10 @@ One declaration form per lane, one CLI verb pair, one transform, two adapters. 1
 | `/macro` | ambient `testIdProps` (types only; `src/macro.ts` exports nothing at run time) |
 | `/vite` | `testIdsPlugin()` — macro mode; options `registry` and `forward` |
 | `/esbuild` | `testIdsPlugin()` over the same transform, typed structurally |
+| `/next` | `withTestIds(config, options)` — wraps a Next.js config: Turbopack and webpack rules, the lane flag, one analysis per build cached for the loader, the `next dev` project; options `lane`, `registry`, `forward`, `root` |
 | CLI | `generate-registry generate \| check` |
 
-`peerDependencies` is `typescript` only, and it is optional. `vite` and `esbuild` must never
+`peerDependencies` is `typescript` only, and it is optional. `vite`, `esbuild` and `next` must never
 appear there: the adapters are typed against the hook shapes, not the packages.
 
 ## Layout
@@ -40,12 +41,15 @@ src/
                     forward, render-stamps, emit, header, diagnostics, tsload, resolve
   vite/             the Vite adapter (index.ts) and the shared transform (macro.ts), plus
                     the pure helpers it splits into (maps, html, paths, ...)
-  esbuild/          the esbuild adapter over ../vite/macro
+  esbuild/          the esbuild adapter over ../vite/macro and ../vite/project
+  next/             the Next.js adapter: withTestIds (index.ts), its loader, the transform
+                    cache the loader reads, the per-module transform both share, and the
+                    project next dev keeps between edits (dev.ts)
 ```
 
 The analysis (`cli/stamps.ts`), the DOM-write scan (`cli/dom-writes.ts`) and the transform
 (`vite/macro.ts`) know nothing about a bundler or a framework: `test/ci/check-subpath-purity.sh`
-loads each adapter and fails if it pulls a `vite`, `esbuild`, `react` or `@vitejs` module.
+loads each adapter and fails if it pulls a `vite`, `esbuild`, `react`, `@vitejs` or `next` module.
 
 ## Invariants that have already broken once
 
@@ -84,7 +88,10 @@ npm run ci:check-all
 
 `npx playwright test test/adapter-macro.spec.ts` builds a real Vite app (React) and drives a
 browser; `test/adapter-esbuild.spec.ts` drives the esbuild adapter's hooks on a fixture with no
-React. `test/cli-generate.spec.ts` runs the shipped bin (`lib/cli/generate-registry.js`) against
+React. `test/adapter-next.spec.ts` builds a Next.js app with Turbopack and webpack, serves it and
+reads it in a browser; its toolchain is installed outside `node_modules` (`os.tmpdir()`, or
+`PE_TESTIDS_TOOLCHAIN_CACHE`), because a module under a `node_modules` path is a dependency to
+Turbopack and to the analysis. `test/cli-generate.spec.ts` runs the shipped bin (`lib/cli/generate-registry.js`) against
 temp projects.
 
 The four task guides live in `docs/`: `declarations.md` (what a declaration is and the path and
@@ -102,7 +109,7 @@ a new public name, and `check-docs-coverage` fails when one is undocumented.
 | `MACRO_NON_DOM`, `MACRO_NOT_LAST`, `MACRO_ALIAS`, `MACRO_SHADOWED`, `MACRO_MULTIPLE`, `MACRO_CALL_POSITION` | the stamp is in an unsupported position |
 | `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS` | the path is not a well-formed literal |
 | `MACRO_KEY_FORM`, `MACRO_KEY_TYPE`, `MACRO_KEY_BINDING` | the key is not a string-typed binding live at the stamp |
-| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT`, `MACRO_OUT_OF_PROJECT` | app code pulled the runtime or the registry into the browser graph, or the stamp is outside every tsconfig |
+| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT`, `MACRO_OUT_OF_PROJECT` | app code pulled the runtime or the registry into a bundle, or the stamp is outside every tsconfig |
 | `UNRESOLVED_STAMP_IMPORT` | a `stampId` call the generator cannot prove is this package's: the path would be missing from the registry while `check` stayed green |
 | `UNRESOLVED_FORWARD` | a `forward` entry (`--forward` on the CLI) names a module or an export the project cannot resolve |
 | `RAW_ATTRIBUTE`, `UNSAFE_SPREAD` | a hand-written attribute (JSX, `setAttribute`, `dataset`, a markup string), or an unwrapped opaque spread |

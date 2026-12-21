@@ -25,6 +25,12 @@
       "target": 99
     },
     {
+      "name": "next adapter",
+      "prefix": "packages/testids/lib/next/",
+      "min": 95,
+      "target": 96
+    },
+    {
       "name": "cli (generate-registry)",
       "prefix": "packages/testids/lib/cli/",
       "min": 90,

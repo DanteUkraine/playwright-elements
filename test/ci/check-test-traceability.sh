@@ -67,6 +67,7 @@ const entries = {
   '/macro': 'packages/testids/lib/macro.js',
   '/vite': 'packages/testids/lib/vite/index.js',
   '/esbuild': 'packages/testids/lib/esbuild/index.js',
+  '/next': 'packages/testids/lib/next/index.js',
 };
 const exportsList = new Set();
 for (const file of Object.values(entries)) {
