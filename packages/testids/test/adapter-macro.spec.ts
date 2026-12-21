@@ -19,6 +19,13 @@ import { prepareFixture, prepareToolchain } from './toolchain';
 
 const fixtures: ReturnType<typeof prepareFixture>[] = [];
 
+// A cold cache installs the toolchain on first use (a minute on a Windows runner): here, in each
+// worker, not inside the budget of whichever test happens to run first.
+test.beforeAll(() => {
+  test.setTimeout(300_000);
+  prepareToolchain();
+});
+
 const fixture = (): ReturnType<typeof prepareFixture> => {
   const app = prepareFixture('adapter-macro');
   fixtures.push(app);

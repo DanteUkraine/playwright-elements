@@ -16,6 +16,13 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { join } from 'node:path';
 import { prepareNextFixture, prepareNextToolchain, type FixtureApp } from './toolchain';
 
+// A cold cache installs the toolchain on first use (a minute on a Windows runner): here, in each
+// worker, not inside the budget of whichever test happens to run first.
+test.beforeAll(() => {
+  test.setTimeout(300_000);
+  prepareNextToolchain();
+});
+
 // Every test runs at least one real `next build`: 30-40 s on a CI runner under V8 coverage.
 test.describe.configure({ timeout: 120_000 });
 
