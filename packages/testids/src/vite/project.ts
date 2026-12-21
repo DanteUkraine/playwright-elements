@@ -1,0 +1,124 @@
+/**
+ * The whole-project analysis a build adapter runs before it transforms a module
+ * (node-only).
+ *
+ * Every file of every subproject is read once with its subproject's checker:
+ * the path grammar, duplicate sites, `stampId` calls and hand-written DOM
+ * writes are judged here, so a build fails with `file:line:col` before any
+ * module is rewritten. What it returns per file - the program, the checker and
+ * the forwarding matcher of the subproject that read it - is what the per-module
+ * transform needs to prove a keyed stamp.
+ */
+
+import { dirname, resolve as resolvePath } from 'node:path';
+import type { Diagnostic } from '../cli/diagnostics';
+import { analyzeDomWrites } from '../cli/dom-writes';
+import { resolveForwardEntries, unresolvedForwardDiagnostics, type ForwardEntry, type ForwardMatcher, type ForwardResolution } from '../cli/forward';
+import { GENERATOR_HEADER } from '../cli/header';
+import { resolveProject } from '../cli/scan';
+import { analyzeStampCalls } from '../cli/stamp-calls';
+import { analyzeStamps, dedupeStamps, validateStamps, type StampRecord } from '../cli/stamps';
+import type { Ts } from '../cli/tsload';
+import { isMacroModuleId, MACRO_DEFAULT_ATTRIBUTE } from './macro';
+import { pathKey } from './paths';
+
+/** One analysed file, with the subproject state that read it. */
+export interface ProjectModule {
+  readonly program: import('typescript').Program;
+  readonly sourceFile: import('typescript').SourceFile;
+  readonly checker: import('typescript').TypeChecker;
+  readonly forward: ForwardMatcher;
+}
+
+export interface ProjectAnalysis {
+  readonly diagnostics: Diagnostic[];
+  /** Keyed by `pathKey`. */
+  readonly modules: Map<string, ProjectModule>;
+  readonly stamps: StampRecord[];
+}
+
+/** The rules one module is held to on its own, and the paths it declares. */
+export function analyzeModule(
+  ts: Ts,
+  sourceFile: import('typescript').SourceFile,
+  checker: import('typescript').TypeChecker,
+  file: string,
+  forward: ForwardMatcher,
+): { diagnostics: Diagnostic[]; stamps: StampRecord[] } {
+  const diagnostics = analyzeDomWrites(ts, sourceFile, file, MACRO_DEFAULT_ATTRIBUTE);
+  const stamps: StampRecord[] = [];
+  if (isMacroModuleId(file)) {
+    const result = analyzeStamps(ts, sourceFile, checker, file, MACRO_DEFAULT_ATTRIBUTE, forward);
+    diagnostics.push(...result.diagnostics);
+    stamps.push(...result.stamps);
+  }
+  // The generated registry mirrors these declarations; it is not one of them.
+  if (sourceFile.text.startsWith(GENERATOR_HEADER)) return { diagnostics, stamps };
+  // A `stampId` call in a plain module declares a path exactly like a JSX
+  // stamp does; the registry is built from both. The CLI always ran this
+  // pass, the adapter did not, so a duplicate across the two forms built.
+  const calls = analyzeStampCalls(ts, sourceFile, checker, file);
+  diagnostics.push(...calls.diagnostics);
+  stamps.push(...calls.stamps);
+  return { diagnostics, stamps };
+}
+
+export function analyzeMacroProject(ts: Ts, root: string, registry: string, forward: readonly ForwardEntry[]): ProjectAnalysis {
+  const diagnostics: Diagnostic[] = [];
+  const modules = new Map<string, ProjectModule>();
+  const stamps: StampRecord[] = [];
+  const resolutions: ForwardResolution[] = [];
+  const spec = resolveProject(ts, root, undefined, registry || undefined);
+  for (const sub of spec.projects) {
+    if (!sub.files.length) continue;
+    const program = ts.createProgram({ rootNames: [...sub.files], options: sub.options as never });
+    const checker = program.getTypeChecker();
+    const forwarding = resolveForwardEntries(ts, program, root, forward);
+    resolutions.push(forwarding);
+    for (const file of sub.files) {
+      const sourceFile = program.getSourceFile(file);
+      if (!sourceFile) continue;
+      modules.set(pathKey(file), { program, sourceFile, checker, forward: forwarding.matches });
+      const result = analyzeModule(ts, sourceFile, checker, file, forwarding.matches);
+      diagnostics.push(...result.diagnostics);
+      stamps.push(...result.stamps);
+    }
+  }
+  const deduped = dedupeStamps(stamps);
+  diagnostics.push(...validateStamps(deduped));
+  diagnostics.push(...unresolvedForwardDiagnostics(forward, resolutions, root));
+  return { diagnostics, modules, stamps: deduped };
+}
+
+/** The diagnostic when a module imports the generated registry into the browser graph. */
+export function importsRegistry(
+  ts: Ts,
+  sourceFile: import('typescript').SourceFile,
+  file: string,
+  registryFile: string,
+): Diagnostic | undefined {
+  for (const statement of sourceFile.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const specifier = statement.moduleSpecifier.text;
+    if (!specifier.startsWith('.')) continue;
+    const target = pathKey(resolvePath(dirname(file), specifier));
+    // The specifier may or may not carry the extension (bundlers resolve both).
+    if (target !== registryFile && `${target}.ts` !== registryFile && `${target}.tsx` !== registryFile) continue;
+    const pos = sourceFile.getLineAndCharacterOfPosition(statement.getStart(sourceFile));
+    return {
+      code: 'MACRO_REGISTRY_IMPORT',
+      location: `${file}:${pos.line + 1}:${pos.character + 1}`,
+      message: 'the generated registry is a test artifact: app code must not import it, or the module that reads test IDs ships to production. Import it from your tests instead',
+    };
+  }
+  return undefined;
+}
+
+/** Diagnostics as one indented block, each with its other coordinate when it has one. */
+export const formatDiagnostics = (diagnostics: readonly Diagnostic[]): string =>
+  diagnostics
+    // `related` is the other declaration site of a duplicate, or the second
+    // half of a conflict: without it the reader sees one of the two coordinates
+    // the diagnostic exists to give them.
+    .map((d) => `  ${d.location ?? 'build'} [${d.code}] ${d.message}${d.related ? ` (see ${d.related})` : ''}`)
+    .join('\n');

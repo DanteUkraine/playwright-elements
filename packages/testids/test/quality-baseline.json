@@ -7,7 +7,16 @@
       "name": "vite adapter",
       "prefix": "packages/testids/src/vite/",
       "min": 65,
-      "target": 68
+      "target": 68,
+      "exclude": [
+        "packages/testids/src/vite/project.ts"
+      ]
+    },
+    {
+      "name": "project analysis (esbuild, next)",
+      "prefix": "packages/testids/lib/vite/project.js",
+      "min": 99,
+      "target": 100
     },
     {
       "name": "esbuild adapter",
