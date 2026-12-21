@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## @playwright-elements/testids [2.1.1] - 2026-12-21
+
+### ✨ Added
+
+- `@playwright-elements/testids/next`: `withTestIds(config, options)` wraps a Next.js config.
+  `next build` (Turbopack or webpack) and `next dev` run the shared transform, the lane flag is
+  pinned in the server and the browser bundle, and the package joins `transpilePackages`. The
+  project is analysed once per build, when Next.js evaluates the config, and the loader its worker
+  processes run applies the cached result; in `next dev` the process that evaluated the config
+  analyses an edited module against the project it holds. Options: `lane`, `registry`, `forward`,
+  `root`; a config typed as Next.js's `NextConfig` keeps its type. Built in CI with Next.js 16.4.6,
+  both bundlers and both lanes, an App Router and a Pages Router page, and `next dev`.
+- Forwarding components: `forward` on the Vite, esbuild and Next.js adapters and `--forward` on
+  `generate-registry` name, as `<module>#<export>`, the components that pass a stamp on to the
+  one element they render. A stamp on such a component is accepted; the component is matched by
+  symbol, so another component with the same name is still `MACRO_NON_DOM`. A relative entry is
+  resolved from the tsconfig's directory everywhere, so the plugins and the generator take the
+  same entries. An entry the project cannot resolve is the new `UNRESOLVED_FORWARD`.
+
+### 🔧 Changed
+
+- A tag the type checker types as tag names only (`headingTag: 'h1' | 'h2'`, or a type parameter
+  constrained to them) is a DOM element: it takes a stamp, and an opaque spread on it is now `UNSAFE_SPREAD`, as on any DOM element. A build
+  that spread unknown props onto such a tag fails until the spread is wrapped in
+  `omitTestIdAttribute`.
+
+### 🐛 Fixed
+
+- The E2E lane imported the stamp runtime at the top of a module, ahead of a `'use client'`
+  directive, which turned a client component into a server one. The import now follows the
+  module's directives.
+- The esbuild adapter refused only a relative `import` of the generated registry. It now refuses a
+  re-export, `import()` and `require()` too, resolved as the module's tsconfig resolves them (a
+  `paths` alias, a `.js` specifier), and refuses the generated module itself when a build loads it
+  however it was reached (a computed `import()`, a glob). `import type` of it is erased and
+  allowed.
+- `docs/build.md` said an opaque spread fails only on an element with a stamp; it fails on every DOM
+  element, as the README says.
+
+---
+
 ## @playwright-elements/testids [2.0.1] - 2026-12-15
 
 ### 🐛 Fixed
