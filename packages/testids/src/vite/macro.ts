@@ -211,14 +211,28 @@ export function transformMacroModule(
     for (const node of analysis.nodes) {
       edits.push({ start: node.callee.getStart(sourceFile), end: node.callee.getEnd(), replacement: alias });
     }
-    edits.push({
-      start: 0,
-      end: 0,
-      replacement: `import { stampProps as ${alias} } from '${STAMP_RUNTIME_MODULE}';\n`,
-    });
+    // A directive (`'use client'`) is only one while it opens the module: an
+    // import in front of it turns a client component into a server one.
+    const prologue = directivePrologueEnd(ts, sourceFile);
+    const runtimeImport = `import { stampProps as ${alias} } from '${STAMP_RUNTIME_MODULE}';`;
+    edits.push(
+      prologue === undefined
+        ? { start: 0, end: 0, replacement: `${runtimeImport}\n` }
+        : { start: prologue, end: prologue, replacement: `\n${runtimeImport}` },
+    );
   }
   return { code: applyEdits(code, edits), stamps: analysis.stamps, errors: [], edits };
 }
+
+/** The end of the module's last leading directive, or undefined when it has none. */
+const directivePrologueEnd = (ts: Ts, sourceFile: import('typescript').SourceFile): number | undefined => {
+  let end: number | undefined;
+  for (const statement of sourceFile.statements) {
+    if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression)) break;
+    end = statement.getEnd();
+  }
+  return end;
+};
 
 /** Parses a module for macro analysis; returns undefined when it is not JSX. */
 export function parseJsxModule(ts: Ts, file: string, code: string): import('typescript').SourceFile {

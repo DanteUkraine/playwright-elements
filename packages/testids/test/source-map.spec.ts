@@ -93,6 +93,38 @@ test('an edit that stays on one line keeps map: null, which is the truth', async
   expect(lineShiftMap(code, result.code!, result.edits ?? [], 'view.tsx')).toBeNull();
 });
 
+test('the injected helper import goes after the directive prologue, which stays first', async () => {
+  const ts: Ts = await loadTypescript();
+  const firstStatements = (text: string): string[] =>
+    ts
+      .createSourceFile('out.tsx', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+      .statements.slice(0, 3)
+      .map((statement) => statement.getText().replace(/\s+/g, ' '));
+  for (const [label, prologue] of [
+    ['one directive', "'use client';\n"],
+    ['two directives', "'use strict';\n'use client';\n"],
+    ['no semicolon', '"use client"\n'],
+  ] as const) {
+    const code = `${prologue}export const View = () => <main {...testIdProps('board.header')}>x</main>;\n`;
+    const result = await transform(code, false);
+    const statements = firstStatements(result.code!);
+    const directives = prologue.trim().split('\n').map((line) => line.replace(/;$/, ''));
+    expect(statements.slice(0, directives.length).map((s) => s.replace(/;$/, '')), label).toEqual(directives);
+    expect(statements[directives.length], label).toMatch(/^import \{ stampProps as __peStampProps \} from '@playwright-elements\/testids\/stamp';$/);
+    const map = lineShiftMap(code, result.code!, result.edits ?? [], 'view.tsx');
+    const mapped = decodeLines(map!.mappings);
+    const outputLines = result.code!.split('\n');
+    const viewAt = outputLines.findIndex((line) => line.startsWith('export const View'));
+    expect(mapped[viewAt], label).toBe(directives.length);
+  }
+});
+
+test('a string that is not the first statement is no prologue: the import still opens the module', async () => {
+  const code = "const ready = 1;\n'use client';\nexport const View = () => <main {...testIdProps('board.header')}>x</main>;\n";
+  const result = await transform(code, false);
+  expect(result.code!.startsWith("import { stampProps as __peStampProps } from '@playwright-elements/testids/stamp';\n")).toBe(true);
+});
+
 test('the injected helper import shifts every line by one and says so', async () => {
   const code = "export const View = () => <main {...testIdProps('board.header')}>x</main>;\n";
   const result = await transform(code, false);
