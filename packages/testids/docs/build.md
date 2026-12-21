@@ -150,7 +150,7 @@ to `stampProps(...)` before it reaches the browser and no variable is involved.
 
 Macro mode fails the build - it does not warn - when a declaration is malformed, when one path has
 two declaration sites, when a raw or hand-written attribute can reach a DOM element, when an opaque
-spread on an element with a stamp is not wrapped in `omitTestIdAttribute`, or when an emitted
+spread on a DOM element is not wrapped in `omitTestIdAttribute`, or when an emitted
 chunk, the HTML entry, `public/` markup or a source map still carries the attribute name or a
 test-ID value.
 
