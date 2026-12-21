@@ -95,7 +95,11 @@ the package never imports `esbuild` and never depends on it. On this lane the pl
   rewritten;
 - rewrites each stamp: removed in a stripping build, `stampProps(...)` in a keeping build;
 - pins `omitTestIdAttribute` to the lane's decision;
-- refuses a module that imports the generated module into the browser graph.
+- refuses a build that bundles the generated module. A module that names it - an import, a
+  re-export, `import()` or `require()` of a string, resolved as the module's tsconfig resolves it
+  (a `paths` alias, a `.js` specifier) - is refused at that line; however else the build reaches
+  it (a computed `import()`, a glob), the generated module itself is refused when it is loaded.
+  `import type` and `export type … from` are erased and reach nothing.
 
 Two checks stop at this boundary. The first is the artifact scan, which inspects Rollup's emitted
 chunks and HTML - esbuild does not hand them over in the same shape. If you need the same verdict,

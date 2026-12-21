@@ -90,28 +90,71 @@ export function analyzeMacroProject(ts: Ts, root: string, registry: string, forw
   return { diagnostics, modules, stamps: deduped };
 }
 
-/** The diagnostic when a module imports the generated registry into the browser graph. */
+/** Resolves a module specifier written in `file` to the file it names, or undefined. */
+export type SpecifierResolver = (specifier: string, file: string) => string | undefined;
+
+/** A resolver that follows the program's own module resolution: `paths` aliases and `.js` specifiers included. */
+export const programResolver =
+  (ts: Ts, program: import('typescript').Program): SpecifierResolver =>
+  (specifier, file) =>
+    ts.resolveModuleName(specifier, file, program.getCompilerOptions(), ts.sys).resolvedModule?.resolvedFileName;
+
+const SCRIPT_EXTENSION = /\.([cm]?)jsx?$/;
+
+/** The files a relative specifier can name: as written, with a TS extension, or a `.js` one swapped for it. */
+const relativeTargets = (specifier: string, file: string): string[] => {
+  const target = resolvePath(dirname(file), specifier);
+  const swapped = SCRIPT_EXTENSION.test(target) ? [target.replace(SCRIPT_EXTENSION, '.$1ts'), target.replace(SCRIPT_EXTENSION, '.$1tsx')] : [];
+  return [target, `${target}.ts`, `${target}.tsx`, ...swapped];
+};
+
+/**
+ * The diagnostic when a module reaches the generated registry: an import, a
+ * re-export, an `import x = require()`, or a dynamic `import()` / `require()`
+ * of a string literal. Each specifier is resolved through `resolve` when the
+ * module's program is known, and as a relative path otherwise.
+ */
 export function importsRegistry(
   ts: Ts,
   sourceFile: import('typescript').SourceFile,
   file: string,
   registryFile: string,
+  resolve?: SpecifierResolver,
 ): Diagnostic | undefined {
-  for (const statement of sourceFile.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
-    const specifier = statement.moduleSpecifier.text;
-    if (!specifier.startsWith('.')) continue;
-    const target = pathKey(resolvePath(dirname(file), specifier));
-    // The specifier may or may not carry the extension (bundlers resolve both).
-    if (target !== registryFile && `${target}.ts` !== registryFile && `${target}.tsx` !== registryFile) continue;
-    const pos = sourceFile.getLineAndCharacterOfPosition(statement.getStart(sourceFile));
-    return {
-      code: 'MACRO_REGISTRY_IMPORT',
-      location: `${file}:${pos.line + 1}:${pos.character + 1}`,
-      message: 'the generated registry is a test artifact: app code must not import it, or the module that reads test IDs ships to production. Import it from your tests instead',
-    };
-  }
-  return undefined;
+  const reaches = (specifier: string): boolean => {
+    const resolved = resolve?.(specifier, file);
+    if (resolved !== undefined && pathKey(resolved) === registryFile) return true;
+    return specifier.startsWith('.') && relativeTargets(specifier, file).some((target) => pathKey(target) === registryFile);
+  };
+  let found: import('typescript').Node | undefined;
+  const visit = (node: import('typescript').Node): void => {
+    if (found) return;
+    let specifier: import('typescript').Expression | undefined;
+    // `import type`, `export type … from` and `import type x = require()` are erased: they reach nothing at run time.
+    if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) specifier = node.moduleSpecifier;
+    else if (ts.isExportDeclaration(node) && !node.isTypeOnly) specifier = node.moduleSpecifier;
+    else if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) specifier = node.moduleReference.expression;
+    else if (
+      ts.isCallExpression(node) &&
+      node.arguments.length >= 1 &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
+    ) {
+      specifier = node.arguments[0];
+    }
+    if (specifier && ts.isStringLiteralLike(specifier) && reaches(specifier.text)) {
+      found = node;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  if (!found) return undefined;
+  const pos = sourceFile.getLineAndCharacterOfPosition(found.getStart(sourceFile));
+  return {
+    code: 'MACRO_REGISTRY_IMPORT',
+    location: `${file}:${pos.line + 1}:${pos.character + 1}`,
+    message: 'the generated registry is a test artifact: app code must not import it, or the module that reads test IDs ships to production. Import it from your tests instead',
+  };
 }
 
 /** Diagnostics as one indented block, each with its other coordinate when it has one. */

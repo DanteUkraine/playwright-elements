@@ -35,9 +35,9 @@ import { readFileSync } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import { parseForwardEntries } from '../cli/forward';
 import { loadTypescript, type Ts } from '../cli/tsload';
-import type { Diagnostic } from '../cli/diagnostics';
+import { registryBundled, type Diagnostic } from '../cli/diagnostics';
 import { flagVariant, isOwnStrippable, pathKey } from '../vite/paths';
-import { analyzeMacroProject, formatDiagnostics, importsRegistry as importsRegistryOf, type ProjectModule } from '../vite/project';
+import { analyzeMacroProject, formatDiagnostics, importsRegistry as importsRegistryOf, programResolver, type ProjectModule } from '../vite/project';
 import {
   forceHelperModule,
   isMacroModuleId,
@@ -140,8 +140,8 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
   };
 
   /** True when the module imports the generated registry into the browser graph. */
-  const importsRegistry = (sourceFile: import('typescript').SourceFile, file: string): Diagnostic | undefined =>
-    ts ? importsRegistryOf(ts, sourceFile, file, registry) : undefined;
+  const importsRegistry = (sourceFile: import('typescript').SourceFile, file: string, known?: ProjectModule): Diagnostic | undefined =>
+    ts ? importsRegistryOf(ts, sourceFile, file, registry, known && programResolver(ts, known.program)) : undefined;
 
   return {
     name: 'playwright-elements-testids',
@@ -171,12 +171,13 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
         if (!ts) return null;
         const file = pathKey(args.path);
         if (file.includes('node_modules') || /\.d\.[cm]?ts$/.test(file)) return null;
+        if (file === registry) throw new Error(`[playwright-elements/testids] macro build failed:\n${format([registryBundled(file)])}`);
         const code = readFileSync(file, 'utf8');
         const known = program.get(file);
         const current = known && known.sourceFile.text === code ? known : undefined;
         if (isMacroModuleId(file)) {
           const sourceFile = current ? current.sourceFile : parseJsxModule(ts, file, code);
-          const registryImport = importsRegistry(sourceFile, file);
+          const registryImport = importsRegistry(sourceFile, file, current);
           if (registryImport) throw new Error(`[playwright-elements/testids] macro build failed:\n${format([registryImport])}`);
           const result = transformMacroModule(
             ts,
@@ -196,7 +197,7 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
           return { contents: result.code, loader: /\.jsx$/.test(file) ? 'jsx' : 'tsx' };
         }
         if (!isMacroScriptId(file)) return null;
-        const scriptImport = importsRegistry(current ? current.sourceFile : parseModule(ts, file, code), file);
+        const scriptImport = importsRegistry(current ? current.sourceFile : parseModule(ts, file, code), file, current);
         if (scriptImport) throw new Error(`[playwright-elements/testids] macro build failed:\n${format([scriptImport])}`);
         const rewritten = forceHelperModule(ts, code, MACRO_DEFAULT_ATTRIBUTE, strip, current);
         if (rewritten === null) return null;

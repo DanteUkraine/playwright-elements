@@ -9,9 +9,9 @@
 
 import { test, expect } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   testIdsPlugin,
@@ -345,4 +345,25 @@ test.describe('forward: a stamp on a component that passes it on', () => {
     withNav(app);
     await expect(app.start()).rejects.toThrow(/forward \[UNRESOLVED_FORWARD\]/);
   });
+});
+
+test('a re-export or a dynamic import of the generated registry is refused like an import', async () => {
+  for (const [name, source] of [
+    ['reexport.ts', "export * from './testIds/registry.generated';\n"],
+    ['dynamic.ts', "export const load = () => import('./testIds/registry.generated');\n"],
+  ] as const) {
+    const app = harness();
+    writeFileSync(join(app.dir, 'src', name), source);
+    await app.start();
+    await expect(app.load(join(app.dir, 'src', name)), name).rejects.toThrow(new RegExp(`${name.replace('.', '\\.')}:1:\\d+ \\[MACRO_REGISTRY_IMPORT\\]`));
+  }
+});
+
+test('the registry module is refused when esbuild loads it, however a module reached it', async () => {
+  const app = harness();
+  const registry = join(app.dir, 'src', 'testIds', 'registry.generated.ts');
+  mkdirSync(dirname(registry), { recursive: true });
+  writeFileSync(registry, 'export const ids = {};\n');
+  await app.start();
+  await expect(app.load(registry)).rejects.toThrow(/registry\.generated\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
 });
