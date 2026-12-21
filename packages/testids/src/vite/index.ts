@@ -791,7 +791,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         /* a subproject the declaration analysis cannot read is not a stamp problem */
       }
       const checker = program.getTypeChecker();
-      const forwarding = resolveForwardEntries(tsModule, program, root, forwardEntries.entries);
+      const forwarding = resolveForwardEntries(tsModule, program, project.root, forwardEntries.entries);
       forwardResolutions.push(forwarding);
       for (const file of sub.files) {
         const sourceFile = program.getSourceFile(file) ?? program.getSourceFile(file.replace(/\//g, '\\'));
@@ -826,7 +826,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     }
     macroProjectStamps = dedupeStamps(records);
     macroStampIndex = createStampIndex(macroProjectStamps);
-    diagnostics.push(...unresolvedForwardDiagnostics(forwardEntries.entries, forwardResolutions, root));
+    diagnostics.push(...unresolvedForwardDiagnostics(forwardEntries.entries, forwardResolutions, project.root));
     if (legacy.length) {
       diagnostics.push({
         code: 'LEGACY_DECLARATION',

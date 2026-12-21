@@ -80,7 +80,7 @@ export function analyzeMacroProject(
     if (!sub.files.length) continue;
     const program = ts.createProgram({ rootNames: [...sub.files], options: sub.options as never });
     const checker = program.getTypeChecker();
-    const forwarding = resolveForwardEntries(ts, program, root, forward);
+    const forwarding = resolveForwardEntries(ts, program, spec.root, forward);
     resolutions.push(forwarding);
     for (const file of sub.files) {
       if (skip(file)) continue;
@@ -94,7 +94,7 @@ export function analyzeMacroProject(
   }
   const deduped = dedupeStamps(stamps);
   diagnostics.push(...validateStamps(deduped));
-  diagnostics.push(...unresolvedForwardDiagnostics(forward, resolutions, root));
+  diagnostics.push(...unresolvedForwardDiagnostics(forward, resolutions, spec.root));
   return { diagnostics, modules, stamps: deduped };
 }
 

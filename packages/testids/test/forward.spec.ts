@@ -5,7 +5,8 @@
  */
 
 import { test, expect } from '@playwright/test';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import ts from 'typescript';
@@ -191,4 +192,46 @@ test.describe('UNRESOLVED_FORWARD', () => {
       'UNRESOLVED_FORWARD',
     ]);
   });
+});
+
+test('a relative entry is resolved from the tsconfig directory by the CLI and by every adapter, whatever directory the bundler runs from', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-forward-')));
+  dirs.push(dir);
+  write(dir, {
+    'tsconfig.json': JSON.stringify({ compilerOptions: { jsx: 'preserve', strict: true, types: [] }, include: ['src'] }),
+    'src/globals.d.ts': 'declare function testIdProps(path: string, key?: string): Record<string, string>;\n',
+    'src/ui/NavLink.tsx': 'export const NavLink = (props: { href?: string }) => <a href={props.href} />;\n',
+    'src/App.tsx': "import { NavLink } from './ui/NavLink';\nexport const App = () => <NavLink {...testIdProps('nav.home')} />;\n",
+  });
+  const entry = './src/ui/NavLink#NavLink';
+  const bundlerRoot = join(dir, 'src');
+  const lib = (path: string) => require(join(__dirname, '..', 'lib', path));
+
+  const cli = spawnSync(process.execPath, [join(__dirname, '..', 'lib', 'cli', 'generate-registry.js'), 'generate', '--forward', entry, '--out', join(dir, 'registry.ts')], {
+    cwd: bundlerRoot,
+    encoding: 'utf8',
+  });
+  expect(cli.status, cli.stdout + cli.stderr).toBe(0);
+  expect(readFileSync(join(dir, 'registry.ts'), 'utf8')).toContain('home: stampId("nav.home"),');
+
+  const { testIdsPlugin: esbuildPlugin } = lib('esbuild/index.js') as typeof import('../lib/esbuild/index');
+  let start: (() => Promise<void> | void) | undefined;
+  esbuildPlugin({ forward: [entry] }).setup({
+    initialOptions: { absWorkingDir: bundlerRoot },
+    onStart: (callback: () => Promise<void> | void) => (start = callback),
+    onLoad: () => undefined,
+    onResolve: () => undefined,
+  } as never);
+  await expect(Promise.resolve(start!())).resolves.toBeUndefined();
+
+  const { testIdsPlugin: vitePlugin } = lib('vite/index.js') as typeof import('../lib/vite/index');
+  const vite = vitePlugin({ forward: [entry] });
+  const context = { error: (message: unknown): never => { throw new Error(String(message)); } } as unknown as ThisParameterType<typeof vite.buildStart>;
+  vite.apply({}, { command: 'build' });
+  vite.configResolved({ root: bundlerRoot } as Parameters<typeof vite.configResolved>[0]);
+  await expect(Promise.resolve(vite.buildStart.call(context))).resolves.toBeUndefined();
+
+  const { withTestIds } = lib('next/index.js') as typeof import('../lib/next/index');
+  await expect(withTestIds({}, { forward: [entry], root: bundlerRoot })('phase-production-build', {})).resolves.toBeDefined();
+  delete process.env.PE_TESTIDS_NEXT_BUILD;
 });

@@ -49,8 +49,9 @@ icon button. Name it in `forward` as `<module>#<export>`, in the build plugin an
 <Link href="/" {...testIdProps('nav.home')} />
 ```
 
-The entry is resolved the way an import written at the project root is (a `paths` alias works),
-and the component is matched by symbol: a local `Link` is still a component. An entry the project
+The entry is resolved the way an import written beside the project's `tsconfig.json` is (a
+`paths` alias works), wherever the bundler runs from, so the plugin and the generator read the
+same entries. The component is matched by symbol: a local `Link` is still a component. An entry the project
 cannot resolve is `UNRESOLVED_FORWARD`. The declaration is trusted: a component that drops its
 props loses the ID in the E2E lane, and the test that looks for it fails.
 
