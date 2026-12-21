@@ -28,7 +28,8 @@ test.afterEach(() => {
 
 /** A project with a tsconfig and the given sources, rooted in a real path. */
 const project = (files: Record<string, string>): string => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-next-config-')));
+  // The native call, as the adapter's: it expands a Windows 8.3 name (RUNNER~1) the JS one keeps.
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'pe-next-config-')));
   dirs.push(dir);
   writeFileSync(
     join(dir, 'tsconfig.json'),
@@ -117,7 +118,7 @@ test.describe('withTestIds extends the config it is given', () => {
 });
 
 test('the config it takes is typed by what it reads: a wrong type for one of those keys does not compile', () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-next-types-')));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'pe-next-types-')));
   dirs.push(dir);
   const lib = JSON.stringify(resolve(__dirname, '../lib/next/index'));
   const sources: Record<string, string> = {
@@ -256,7 +257,7 @@ test.describe('the loader', () => {
 
   /** A copy of the package's manifest and lib, as an install would place it. */
   const installed = (): string => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-next-loader-')));
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'pe-next-loader-')));
     dirs.push(dir);
     const pkg = join(dir, 'node_modules', '@playwright-elements', 'testids');
     mkdirSync(pkg, { recursive: true });
