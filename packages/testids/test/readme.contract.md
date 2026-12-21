@@ -252,7 +252,7 @@ produces.
 | `RAW_ATTRIBUTE` | you wrote `data-testid="…"` (any case) or `setAttribute` | use the stamp / `testIds.value` |
 | `MACRO_NOT_LAST` | another spread follows the stamp | move the stamp to the last spread |
 | `MACRO_KEY_TYPE` / `MACRO_KEY_FORM` | the second argument is not a `string` local | `const rowId = String(x)` first |
-| `MACRO_NON_DOM` | the stamp is on `<MyComponent>` | move it to the element the component renders |
+| `MACRO_NON_DOM` | the stamp is on `<MyComponent>` | move it to the element the component renders; a tag typed as tag names (`'h1' \| 'h2'`) is an element |
 | `MACRO_ALIAS` | `const s = testIdProps` | call the macro inline |
 | `LEGACY_DECLARATION` | a `defineTestId` from 1.x is still there | replace with a stamp / `stampId` |
 | Test can't find the element | the registry is stale, or the value is E2E-only | `npx generate-registry check`; build with `PE_TESTIDS=on` |

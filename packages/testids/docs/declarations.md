@@ -25,6 +25,21 @@ A declaration is the ID inside the call, never the attribute: `data-testid="boar
 build error (`RAW_ATTRIBUTE`), because an attribute written by hand cannot be proven unique or
 removed.
 
+## Put it on an element
+
+The stamp goes on the element that reaches the DOM: a lowercase tag, or a tag the type checker
+types as tag names only (a type parameter counts by its constraint, `T extends 'h1' | 'h2'`).
+
+```tsx
+export function ResultsRow({ headingTag: Heading }: { headingTag: 'h1' | 'h2' }) {
+  return <Heading {...testIdProps('results.heading')}>Results</Heading>
+}
+```
+
+On a component (`<Card>`, `<ui.Card>`), on a tag whose type also admits a component, or on one
+typed as a plain `string`, the stamp is refused (`MACRO_NON_DOM`): move it to the element the
+component renders.
+
 ## Declare one ID per repeat
 
 A keyed declaration takes a second argument: a value that is different per instance.

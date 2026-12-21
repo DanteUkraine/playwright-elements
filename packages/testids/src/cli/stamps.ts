@@ -225,8 +225,20 @@ const stampSpreadOf = (ts: TsApi, call: import('typescript').CallExpression): im
   return undefined;
 };
 
-const isDomTag = (ts: TsApi, tagName: import('typescript').JsxTagNameExpression): boolean =>
-  ts.isIdentifier(tagName) && /^[a-z]/.test(tagName.text);
+/**
+ * True when the tag renders a host element: a lowercase name, or a binding the
+ * checker types as tag names only (`headingTag: 'h1' | 'h2'`). A union with a
+ * component in it, a plain `string` or an unchecked module is not proven.
+ */
+const isDomTag = (ts: TsApi, tagName: import('typescript').JsxTagNameExpression, checker: TypeChecker | undefined): boolean => {
+  if (ts.isIdentifier(tagName) && /^[a-z]/.test(tagName.text)) return true;
+  if (!checker || !(ts.isIdentifier(tagName) || ts.isPropertyAccessExpression(tagName))) return false;
+  const located = checker.getTypeAtLocation(tagName);
+  // A type parameter is the tag names its constraint allows; with none, it proves nothing.
+  const type = located.flags & ts.TypeFlags.TypeParameter ? (checker.getBaseConstraintOfType(located) ?? located) : located;
+  const parts = type.isUnion() ? type.types : [type];
+  return parts.every((part) => (part.flags & ts.TypeFlags.StringLiteral) !== 0);
+};
 
 const isFunctionLike = (ts: TsApi, node: Node): boolean =>
   ts.isFunctionDeclaration(node) ||
@@ -1486,7 +1498,7 @@ export function analyzeStamps(
     spread: import('typescript').JsxSpreadAttribute,
     opening: import('typescript').JsxOpeningElement | import('typescript').JsxSelfClosingElement,
   ): void => {
-    if (!isDomTag(ts, opening.tagName)) {
+    if (!isDomTag(ts, opening.tagName, checker)) {
       error(
         'MACRO_NON_DOM',
         spread,
@@ -1923,7 +1935,7 @@ export function analyzeStamps(
     // classifySpread); on a component only a key the analysis CAN read is
     // refused, because opaque forwarding there lands on the component's own DOM
     // element, which this rule covers when that element is reached.
-    const dom = isDomTag(ts, opening.tagName);
+    const dom = isDomTag(ts, opening.tagName, checker);
     for (const property of opening.attributes.properties) {
       if (!ts.isJsxSpreadAttribute(property) || stampSpreads.includes(property)) continue;
       reportSpread(classifySpread(property.expression, dom));

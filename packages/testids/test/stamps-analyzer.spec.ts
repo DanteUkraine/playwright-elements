@@ -242,6 +242,43 @@ export const A = (rest: object) => <article {...strip(rest)}>x</article>;`)).toE
 export const A = (rest: object) => <article {...omitTestIdAttribute(rest)}>x</article>;`)).toEqual(['UNSAFE_SPREAD']);
   });
 
+test.describe('a tag typed as intrinsic element names is a DOM element', () => {
+  test('a prop typed as a union of tag names takes the stamp, and the registry gets its path', () => {
+    const code = `export const A = ({ headingTag: Heading }: { headingTag: 'h1' | 'h2' }) => <Heading {...testIdProps('search.heading')}>x</Heading>;`;
+    const result = analyze(code);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.stamps.map((s) => s.path)).toEqual(['search.heading']);
+  });
+
+  test('a single literal and a template literal over literals are tag names too', () => {
+    expect(codes(`const Tag = 'section' as const;\nexport const A = () => <Tag {...testIdProps('a.root')}>x</Tag>;`)).toEqual([]);
+    expect(codes(`export const A = ({ level }: { level: 1 | 2 | 3 }) => { const Tag = \`h\${level}\` as const; return <Tag {...testIdProps('a.title')}>x</Tag>; };`)).toEqual([]);
+  });
+
+  test('an opaque spread on it is refused, as on every DOM element', () => {
+    expect(codes(`export const A = ({ headingTag: Heading, ...rest }: { headingTag: 'h1' | 'h2' } & Record<string, unknown>) => <Heading {...rest}>x</Heading>;`)).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('a type parameter constrained to tag names is a tag name: it takes the stamp and refuses an opaque spread', () => {
+    const generic = (body: string) => `export function A<T extends 'h1' | 'h2'>({ as: Tag, ...rest }: { as: T } & Record<string, unknown>) { return ${body}; }`;
+    expect(codes(generic(`<Tag {...testIdProps('a.title')}>x</Tag>`))).toEqual([]);
+    expect(codes(generic(`<Tag {...rest}>x</Tag>`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(`export function A<T>({ as: Tag }: { as: T }) { return <Tag {...testIdProps('a.title')}>x</Tag>; }`)).toEqual(['MACRO_NON_DOM']);
+    expect(codes(`export function A<T extends string>({ as: Tag }: { as: T }) { return <Tag {...testIdProps('a.title')}>x</Tag>; }`)).toEqual(['MACRO_NON_DOM']);
+  });
+
+  test('a union with a component in it, or a plain string, is not a tag name', () => {
+    expect(codes(`const Card = (p: object) => null;\nexport const A = ({ plain }: { plain: boolean }) => { const Tag = plain ? 'div' : Card; return <Tag {...testIdProps('a.root')} />; };`)).toEqual(['MACRO_NON_DOM']);
+    expect(codes(`export const A = ({ tag: Tag }: { tag: string }) => <Tag {...testIdProps('a.root')} />;`)).toEqual(['MACRO_NON_DOM']);
+  });
+
+  test('without a checker the type is unknown, so the stamp is refused', () => {
+    const code = `export const A = ({ headingTag: Heading }: { headingTag: 'h1' | 'h2' }) => <Heading {...testIdProps('search.heading')}>x</Heading>;`;
+    const sourceFile = ts.createSourceFile('/virtual/App.tsx', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    expect(analyzeStamps(ts, sourceFile, undefined, '/virtual/App.tsx', 'data-testid').diagnostics.map((d) => d.code)).toEqual(['MACRO_NON_DOM']);
+  });
+});
+
 test.describe('dedupeStamps: one declaration site, however often it is analyzed', () => {
   test('collapses identical path+location records and keeps real duplicates', () => {
     const once = stamp('watchlist.root', 'src/A.tsx:3:7');
