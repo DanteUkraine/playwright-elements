@@ -86,7 +86,7 @@ for (const file of walk(path.join(pkg, 'src'), (f) => f.endsWith('.ts'))) {
 
 // 3. CLI contract: commands, flags, exit codes.
 const cli = ['generate', 'check'];
-const flags = ['--project', '--out', '--format', '--version'];
+const flags = ['--project', '--out', '--format', '--forward', '--version'];
 const exitCodes = [0, 1, 2, 3];
 
 // 4. Adapter modes (the flag matrix gates every strict-build decision).

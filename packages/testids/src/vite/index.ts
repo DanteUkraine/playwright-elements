@@ -53,6 +53,7 @@ import { loadTypescript, type Ts } from '../cli/tsload';
 import { encodeStampValue, STAMP_VALUE_PREFIX, TEST_ID_MACRO_NAME } from '../stamp';
 import { analyzeProject } from '../analyze/declarations';
 import { analyzeDomWrites } from '../cli/dom-writes';
+import { parseForwardEntries, resolveForwardEntries, unresolvedForwardDiagnostics, type ForwardMatcher, type ForwardResolution } from '../cli/forward';
 import { analyzeStamps, createStampIndex, dedupeStamps, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
 import { GENERATOR_HEADER } from '../cli/header';
 import { analyzeStampCalls } from '../cli/stamp-calls';
@@ -77,6 +78,14 @@ export interface TestIdsPluginOptions {
    * into the artifact and renders an ID that production is supposed to strip.
    */
   readonly registry?: string;
+  /**
+   * Components that pass a stamp on to the one DOM element they render, as
+   * `<module>#<export>` (`next/link#default`, `./src/ui/IconButton#IconButton`).
+   * A stamp on any other component is `MACRO_NON_DOM`. Give
+   * `generate-registry` the same entries (`--forward`), or the registry
+   * refuses the stamps this build accepts.
+   */
+  readonly forward?: readonly string[];
 }
 
 interface ViteConfigLike {
@@ -160,6 +169,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
   // strict-lane code they used to enable is unreachable and is removed with
   // the rest of the 1.x surface.
   const attribute = 'data-testid';
+  const forwardEntries = parseForwardEntries(options.forward ?? []);
+  if (forwardEntries.errors.length) throw new Error(`[playwright-elements/testids] ${forwardEntries.errors.join('; ')}`);
   /** Macro-mode state: build lane, the owning subproject program per file, analyzed files, known stamp values. */
   let macroCommand: 'build' | 'serve' = 'build';
   /**
@@ -174,6 +185,7 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       readonly program: import('typescript').Program;
       readonly checker: import('typescript').TypeChecker;
       readonly sourceFile: import('typescript').SourceFile;
+      readonly forward: ForwardMatcher;
     }
   >();
   /** Every stamp declared in the project, deduplicated by declaration site. */
@@ -752,6 +764,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     }
     const diagnostics: Diagnostic[] = [];
     const records: StampRecord[] = [];
+    const forwardResolutions: ForwardResolution[] = [];
     /** A legacy declaration anywhere in the program: the CLI refuses it, the graph must too. */
     const legacy: string[] = [];
     for (const sub of project.projects) {
@@ -778,6 +791,8 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         /* a subproject the declaration analysis cannot read is not a stamp problem */
       }
       const checker = program.getTypeChecker();
+      const forwarding = resolveForwardEntries(tsModule, program, root, forwardEntries.entries);
+      forwardResolutions.push(forwarding);
       for (const file of sub.files) {
         const sourceFile = program.getSourceFile(file) ?? program.getSourceFile(file.replace(/\//g, '\\'));
         if (!sourceFile) continue;
@@ -787,13 +802,13 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         // Plain modules are kept too: the forwarding helper there is recognized
         // by SYMBOL, exactly like in TSX, so a local parameter that spells an
         // import alias is never rewritten.
-        if (!macroFiles.has(key)) macroFiles.set(key, { program, checker, sourceFile });
+        if (!macroFiles.has(key)) macroFiles.set(key, { program, checker, sourceFile, forward: forwarding.matches });
         // A hand-written attribute is refused in every module, JSX or not:
         // setAttribute, dataset.testid and a markup string all write the name
         // the artifact scan must not find.
         diagnostics.push(...analyzeDomWrites(tsModule, sourceFile, file, attribute));
         if (/\.[jt]sx$/.test(file)) {
-          const result = analyzeStamps(tsModule, sourceFile, checker, file, attribute);
+          const result = analyzeStamps(tsModule, sourceFile, checker, file, attribute, forwarding.matches);
           diagnostics.push(...result.diagnostics);
           records.push(...result.stamps);
         }
@@ -811,6 +826,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     }
     macroProjectStamps = dedupeStamps(records);
     macroStampIndex = createStampIndex(macroProjectStamps);
+    diagnostics.push(...unresolvedForwardDiagnostics(forwardEntries.entries, forwardResolutions, root));
     if (legacy.length) {
       diagnostics.push({
         code: 'LEGACY_DECLARATION',
@@ -1290,7 +1306,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     // — an unverified key is never accepted silently — and a stamp in a file no
     // tsconfig includes cannot be in the registry at all.
     const checker = current?.checker;
-    const result = transformMacroModule(tsModule, code, file, attribute, strip, sourceFile, checker, current !== undefined);
+    const result = transformMacroModule(tsModule, code, file, attribute, strip, sourceFile, checker, current !== undefined, current?.forward);
     macroAnalyzed.add(file);
     if (result.errors.length) {
       ctx.error('[playwright-elements/testids] macro build failed:\n' + formatMacroDiagnostics(result.errors));

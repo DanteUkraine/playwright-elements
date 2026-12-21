@@ -17,6 +17,7 @@ import { DEFAULT_TEST_ID_ATTRIBUTE } from '../attribute';
 import { Failure, printDiagnostics, type Diagnostic } from './diagnostics';
 import { analyzeDomWrites } from './dom-writes';
 import { emit } from './emit';
+import { parseForwardEntries, resolveForwardEntries, unresolvedForwardDiagnostics, type ForwardResolution } from './forward';
 import { GENERATOR_HEADER } from './header';
 import { renderStamps } from './render-stamps';
 import { resolveProject } from './scan';
@@ -29,6 +30,8 @@ export interface RunOptions {
   format: 'text' | 'json';
   project?: string;
   out?: string;
+  /** Forwarding components, as `<module>#<export>`; the CLI has already parsed them. */
+  forward?: readonly string[];
 }
 
 export async function run(options: RunOptions): Promise<void> {
@@ -51,9 +54,13 @@ export async function run(options: RunOptions): Promise<void> {
     const syntaxDiagnostics: Diagnostic[] = [];
     const stampDiagnostics: Diagnostic[] = [];
     const seen = new Set<string>();
+    const { entries: forward } = parseForwardEntries(options.forward ?? []);
+    const forwardResolutions: ForwardResolution[] = [];
     for (const sub of project.projects) {
       if (!sub.files.length) continue;
       const program = ts.createProgram({ rootNames: [...sub.files], options: sub.options as never });
+      const forwarding = resolveForwardEntries(ts, program, project.root, forward);
+      forwardResolutions.push(forwarding);
       for (const error of program.getSyntacticDiagnostics()) {
         const file = error.file;
         const pos = file && error.start !== undefined ? file.getLineAndCharacterOfPosition(error.start) : undefined;
@@ -81,7 +88,7 @@ export async function run(options: RunOptions): Promise<void> {
         if (sourceFile.text.startsWith(GENERATOR_HEADER)) continue;
         // The stamp is a JSX spread; only a TSX/JSX module can carry one.
         if (/\.[cm]?[jt]sx$/.test(file)) {
-          const result = analyzeStamps(ts, sourceFile, checker, file, attribute);
+          const result = analyzeStamps(ts, sourceFile, checker, file, attribute, forwarding.matches);
           stamps.push(...result.stamps);
           stampDiagnostics.push(...result.diagnostics);
         }
@@ -95,6 +102,7 @@ export async function run(options: RunOptions): Promise<void> {
       }
     }
     if (syntaxDiagnostics.length) throw new Failure(syntaxDiagnostics, 2);
+    stampDiagnostics.push(...unresolvedForwardDiagnostics(forward, forwardResolutions, project.root));
     const diagnostics = [
       ...new Map(
         [...stampDiagnostics, ...validateStamps(dedupeStamps(stamps))].map((d) => [`${d.code}|${d.location}|${d.message}`, d]),

@@ -117,6 +117,18 @@ attribute in production, compared case-insensitively. It must be an import: the 
 `./utils` is not mistaken for it. The stamp goes **last**, so a caller's spread cannot overwrite
 it in the E2E lane (`MACRO_NOT_LAST` otherwise).
 
+A component that passes its props on to the one element it renders - a link, an icon button - can
+take the stamp at the call site once the project names it in `forward`, with the same entries in
+the plugin and in `generate-registry --forward`:
+
+```tsx
+// testIdsPlugin({ forward: ['./src/ui/NavLink#NavLink'] })
+<NavLink href="/" {...testIdProps('nav.home')} />
+```
+
+An entry is `<module>#<export>`, resolved as an import at the project root, and the component is
+matched by symbol. An entry the project cannot resolve is `UNRESOLVED_FORWARD`.
+
 ### 5. Generate the test module
 
 ```bash
@@ -239,6 +251,7 @@ turns into the static value: it throws. U+0000 throws too (it has no CSS spellin
 | Code | Meaning |
 |---|---|
 | `MACRO_NON_DOM`, `MACRO_NOT_LAST`, `MACRO_ALIAS`, `MACRO_SHADOWED`, `MACRO_MULTIPLE`, `MACRO_CALL_POSITION` | the stamp is in an unsupported position |
+| `UNRESOLVED_FORWARD` | a `forward` entry names a module or an export the project cannot resolve |
 | `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS` | the path is not a well-formed literal |
 | `MACRO_KEY_FORM`, `MACRO_KEY_TYPE`, `MACRO_KEY_BINDING` | the key is not a string-typed binding live at the stamp |
 | `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT` | app code pulled the package runtime or the registry into the browser graph |

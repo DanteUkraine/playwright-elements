@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { printDiagnostics } from './diagnostics';
+import { parseForwardEntries } from './forward';
 
 const COMMANDS = ['generate', 'check'] as const;
 type Command = (typeof COMMANDS)[number];
@@ -41,6 +42,8 @@ Options:
   --project <tsconfig>   TS project to scan (default: nearest tsconfig.json, else src/ scan).
   --out <file>           Output module (default: src/testIds/registry.generated.ts).
   --format <text|json>   Diagnostic format (default: text).
+  --forward <entry>      A component that passes a stamp on to its element, as
+                         "<module>#<export>" (repeatable), e.g. next/link#default.
   --version, -v          Print the version and exit.
   --help, -h             Print this help.
 
@@ -57,6 +60,7 @@ interface CliOptions {
   format: 'text' | 'json';
   project?: string;
   out?: string;
+  forward: string[];
 }
 
 function parseCli(argv: string[]): CliOptions {
@@ -93,6 +97,7 @@ function parseCli(argv: string[]): CliOptions {
         project: { type: 'string' },
         out: { type: 'string' },
         format: { type: 'string' },
+        forward: { type: 'string', multiple: true },
         version: { type: 'boolean', short: 'v' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -127,11 +132,23 @@ function parseCli(argv: string[]): CliOptions {
     process.stderr.write(`\n${help}`);
     process.exit(2);
   }
+  const forward = values.forward ?? [];
+  const malformed = parseForwardEntries(forward).errors;
+  if (malformed.length) {
+    printDiagnostics(
+      malformed.map((message) => ({ code: 'ARGUMENTS', location: 'cli', message })),
+      'text',
+      process.cwd(),
+    );
+    process.stderr.write(`\n${help}`);
+    process.exit(2);
+  }
   return {
     command,
     format: format as 'text' | 'json',
     project: values.project,
     out: values.out,
+    forward,
   };
 }
 

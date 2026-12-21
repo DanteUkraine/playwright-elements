@@ -1,0 +1,194 @@
+/**
+ * Forwarding components: a stamp on a component the project declares as
+ * passing it on is accepted, and only that component - matched by the symbol
+ * the checker resolves, never by its spelling.
+ */
+
+import { test, expect } from '@playwright/test';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import ts from 'typescript';
+import { parseForwardEntries, resolveForwardEntries, unresolvedForwardDiagnostics, type ForwardResolution } from '../lib/cli/forward';
+import { analyzeStamps } from '../lib/cli/stamps';
+
+const LINK = `export const Link = (props: Record<string, unknown>) => <a {...omitTestIdAttribute(props)} />;
+import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';
+`;
+
+const dirs: string[] = [];
+
+test.afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+const write = (dir: string, files: Record<string, string>): void => {
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+};
+
+const programOf = (dir: string, files: Record<string, string>, options: ts.CompilerOptions = {}): ts.Program =>
+  ts.createProgram(
+    Object.keys(files).map((name) => join(dir, name)),
+    {
+      jsx: ts.JsxEmit.ReactJSX,
+      strict: true,
+      skipLibCheck: true,
+      noEmit: true,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      ...options,
+    },
+  );
+
+/** Analyzes `App.tsx` of a throwaway project with the given forward entries. */
+const project = (files: Record<string, string>, forward: string[], options: ts.CompilerOptions = {}) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-forward-')));
+  dirs.push(dir);
+  write(dir, files);
+  const program = programOf(dir, files, options);
+  const { entries } = parseForwardEntries(forward);
+  const resolution = resolveForwardEntries(ts, program, dir, entries);
+  const app = join(dir, 'App.tsx');
+  const result = analyzeStamps(ts, program.getSourceFile(app)!, program.getTypeChecker(), app, 'data-testid', resolution.matches);
+  return {
+    codes: result.diagnostics.map((diagnostic) => diagnostic.code),
+    paths: result.stamps.map((stamp) => stamp.path),
+    unresolved: unresolvedForwardDiagnostics(entries, [resolution], dir),
+    outcomes: resolution.outcomes,
+  };
+};
+
+test.describe('a forward entry is "<module>#<export>"', () => {
+  test('the module is everything before the last "#", the export after it', () => {
+    expect(parseForwardEntries(['next/link#default', '#internal/ui#Link', './src/ui/IconButton#IconButton'])).toEqual({
+      entries: [
+        { spelled: 'next/link#default', module: 'next/link', name: 'default' },
+        { spelled: '#internal/ui#Link', module: '#internal/ui', name: 'Link' },
+        { spelled: './src/ui/IconButton#IconButton', module: './src/ui/IconButton', name: 'IconButton' },
+      ],
+      errors: [],
+    });
+  });
+
+  test('an entry with no module, no export or an export that is no identifier is refused by name', () => {
+    const { entries, errors } = parseForwardEntries(['next/link', '#Link', 'next/link#', 'next/link#icon-button']);
+    expect(entries).toEqual([]);
+    expect(errors).toHaveLength(4);
+    for (const [index, spelled] of ['next/link', '#Link', 'next/link#', 'next/link#icon-button'].entries()) {
+      expect(errors[index]).toContain(JSON.stringify(spelled));
+    }
+  });
+});
+
+test.describe('a stamp on a declared forwarding component', () => {
+  const app = `import { Link } from './Link';\nexport const A = () => <Link {...testIdProps('nav.home')} />;`;
+
+  test('is accepted and declares its path; undeclared, the same stamp is MACRO_NON_DOM', () => {
+    const declared = project({ 'Link.tsx': LINK, 'App.tsx': app }, ['./Link#Link']);
+    expect(declared.codes).toEqual([]);
+    expect(declared.paths).toEqual(['nav.home']);
+    expect(project({ 'Link.tsx': LINK, 'App.tsx': app }, []).codes).toEqual(['MACRO_NON_DOM']);
+  });
+
+  test('matches a default import, an alias, a namespace member and a barrel re-export', () => {
+    const defaultLink = `export default function Link(props: Record<string, unknown>) { return <a {...props} />; }`;
+    expect(
+      project({ 'Link.tsx': defaultLink, 'App.tsx': `import Anchor from './Link';\nexport const A = () => <Anchor {...testIdProps('nav.home')} />;` }, ['./Link#default']).codes,
+    ).toEqual([]);
+    expect(
+      project({ 'Link.tsx': LINK, 'App.tsx': `import { Link as Anchor } from './Link';\nexport const A = () => <Anchor {...testIdProps('nav.home')} />;` }, ['./Link#Link']).codes,
+    ).toEqual([]);
+    const barrel = { 'Link.tsx': LINK, 'ui.ts': `export { Link } from './Link';\n` };
+    for (const entry of ['./Link#Link', './ui#Link']) {
+      expect(project({ ...barrel, 'App.tsx': `import * as ui from './ui';\nexport const A = () => <ui.Link {...testIdProps('nav.home')} />;` }, [entry]).codes, entry).toEqual([]);
+      expect(project({ ...barrel, 'App.tsx': `import { Link } from './ui';\nexport const A = () => <Link {...testIdProps('nav.home')} />;` }, [entry]).codes, entry).toEqual([]);
+    }
+  });
+
+  test('matches the default import of an `export =` module', () => {
+    const files = {
+      'legacy.d.ts': `declare const Legacy: (props: Record<string, unknown>) => null;\nexport = Legacy;\n`,
+      'App.tsx': `import Legacy from './legacy';\nexport const A = () => <Legacy {...testIdProps('nav.legacy')} />;`,
+    };
+    expect(project(files, ['./legacy#default'], { esModuleInterop: true }).codes).toEqual([]);
+  });
+
+  test('does not match another component that is merely spelled the same', () => {
+    const app = `const Link = (props: Record<string, unknown>) => null;\nexport const A = () => <Link {...testIdProps('nav.home')} />;`;
+    expect(project({ 'Link.tsx': LINK, 'App.tsx': `import './Link';\n${app}` }, ['./Link#Link']).codes).toEqual(['MACRO_NON_DOM']);
+  });
+
+  test('is judged like any component spread: an opaque spread is legal, the stamp still goes last', () => {
+    const files = (body: string) => ({ 'Link.tsx': LINK, 'App.tsx': `import { Link } from './Link';\n${body}` });
+    expect(project(files(`export const A = (rest: object) => <Link {...rest} {...testIdProps('nav.home')} />;`), ['./Link#Link']).codes).toEqual([]);
+    expect(project(files(`export const A = (rest: object) => <Link {...testIdProps('nav.home')} {...rest} />;`), ['./Link#Link']).codes).toEqual(['MACRO_NOT_LAST']);
+  });
+
+  test('keeps the key rules: a key must be a string', () => {
+    const files = (key: string) => ({
+      'Link.tsx': LINK,
+      'App.tsx': `import { Link } from './Link';\nexport const A = ({ id }: { id: ${key} }) => <Link {...testIdProps('nav.item', id)} />;`,
+    });
+    const keyed = project(files('string'), ['./Link#Link']);
+    expect(keyed.codes).toEqual([]);
+    expect(keyed.paths).toEqual(['nav.item']);
+    expect(project(files('number'), ['./Link#Link']).codes).toEqual(['MACRO_KEY_TYPE']);
+  });
+
+  test('resolves through a root spelled behind a symlink', () => {
+    const real = realpathSync(mkdtempSync(join(tmpdir(), 'pe-forward-real-')));
+    const link = `${real}-link`;
+    dirs.push(real, link);
+    symlinkSync(real, link, 'junction');
+    const files = { 'Link.tsx': LINK, 'App.tsx': app };
+    write(real, files);
+    // The program spells every file through the link; the entry resolves from the real root.
+    const program = programOf(link, files);
+    const resolution = resolveForwardEntries(ts, program, real, parseForwardEntries(['./Link#Link']).entries);
+    expect(resolution.outcomes.get('./Link#Link')).toBe('resolved');
+    const file = join(link, 'App.tsx');
+    expect(analyzeStamps(ts, program.getSourceFile(file)!, program.getTypeChecker(), file, 'data-testid', resolution.matches).diagnostics).toEqual([]);
+  });
+});
+
+test.describe('UNRESOLVED_FORWARD', () => {
+  const app = `import { Link } from './Link';\nexport const A = () => <Link {...testIdProps('nav.home')} />;`;
+
+  test('names an entry whose module cannot be resolved, and one whose export is missing', () => {
+    const { unresolved } = project({ 'Link.tsx': LINK, 'App.tsx': app }, ['./Lnik#Link', './Link#Lnik']);
+    expect(unresolved.map((diagnostic) => [diagnostic.code, diagnostic.location])).toEqual([
+      ['UNRESOLVED_FORWARD', 'forward'],
+      ['UNRESOLVED_FORWARD', 'forward'],
+    ]);
+    expect(unresolved[0].message).toContain('"./Lnik#Link" names the module "./Lnik", which cannot be resolved');
+    expect(unresolved[1].message).toContain('"./Link#Lnik" names "Lnik", which the module "./Link" does not export');
+  });
+
+  test('is silent for a module the program never imports, which admits nothing', () => {
+    const files = { 'Link.tsx': LINK, 'Other.tsx': LINK.replace('Link', 'Other'), 'App.tsx': app };
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-forward-')));
+    dirs.push(dir);
+    write(dir, files);
+    // Other.tsx exists on disk but is not a root name and nothing imports it.
+    const program = programOf(dir, { 'Link.tsx': LINK, 'App.tsx': app });
+    const { entries } = parseForwardEntries(['./Other#Other']);
+    const resolution = resolveForwardEntries(ts, program, dir, entries);
+    expect(resolution.outcomes.get('./Other#Other')).toBe('not-in-program');
+    expect(unresolvedForwardDiagnostics(entries, [resolution], dir)).toEqual([]);
+  });
+
+  test('is judged over every program: unresolved in one subproject and resolved in another is fine', () => {
+    const { entries } = parseForwardEntries(['./Link#Link']);
+    const outcome = (value: string): ForwardResolution => ({ matches: () => false, outcomes: new Map([['./Link#Link', value as never]]) });
+    expect(unresolvedForwardDiagnostics(entries, [outcome('unresolved'), outcome('resolved')], '/root')).toEqual([]);
+    expect(unresolvedForwardDiagnostics(entries, [outcome('unresolved'), outcome('unresolved')], '/root').map((d) => d.code)).toEqual([
+      'UNRESOLVED_FORWARD',
+    ]);
+    expect(unresolvedForwardDiagnostics(entries, [outcome('resolved'), outcome('no-export')], '/root').map((d) => d.code)).toEqual([
+      'UNRESOLVED_FORWARD',
+    ]);
+  });
+});

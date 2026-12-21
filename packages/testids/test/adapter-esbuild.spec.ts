@@ -316,3 +316,33 @@ test('the bundled tree carries the stamp props in the E2E lane and drops them in
     delete process.env.PE_TESTIDS;
   }
 });
+
+test.describe('forward: a stamp on a component that passes it on', () => {
+  const LINK = "import { h } from './h';\nexport const Link = (props: { href: string }) => <a href={props.href}>home</a>;\n";
+  const NAV = "import { h } from './h';\nimport { Link } from './link';\nexport const nav = () => <Link href=\"/\" {...testIdProps('nav.home')} />;\n";
+  const withNav = (app: Harness): void => {
+    writeFileSync(join(app.dir, 'src', 'link.tsx'), LINK);
+    writeFileSync(join(app.dir, 'src', 'nav.tsx'), NAV);
+  };
+
+  test('is refused undeclared, and declared it is removed or rewritten by the lane', async () => {
+    const undeclared = harness();
+    withNav(undeclared);
+    await expect(undeclared.start()).rejects.toThrow(/nav\.tsx:3:\d+ \[MACRO_NON_DOM\]/);
+    const strip = harness({ forward: ['./src/link#Link'] });
+    withNav(strip);
+    await strip.start();
+    expect((await strip.load(join(strip.dir, 'src', 'nav.tsx')))?.contents).toContain('<Link href="/" />');
+    const keep = harness({ forward: ['./src/link#Link'], lane: 'keep' });
+    withNav(keep);
+    await keep.start();
+    expect((await keep.load(join(keep.dir, 'src', 'nav.tsx')))?.contents).toContain(`<Link href="/" {...__peStampProps('nav.home')} />`);
+  });
+
+  test('a malformed entry throws when the plugin is made; an unresolvable one fails onStart', async () => {
+    expect(() => testIdsPlugin({ forward: ['./src/link'] })).toThrow(/the forward entry "\.\/src\/link" must name a module and one of its exports/);
+    const app = harness({ forward: ['./src/lnik#Link'] });
+    withNav(app);
+    await expect(app.start()).rejects.toThrow(/forward \[UNRESOLVED_FORWARD\]/);
+  });
+});

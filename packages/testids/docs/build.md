@@ -42,7 +42,8 @@ is what puts the name in the type system of the modules that use it.
 { "compilerOptions": { "types": ["@playwright-elements/testids/macro"] } }
 ```
 
-`testIdsPlugin()` takes no required option. `registry` is the only one, for a generated module
+`testIdsPlugin()` takes no required option. `forward` names the components that pass a stamp on
+(see [declarations](./declarations.md#put-it-on-an-element)); `registry` is for a generated module
 outside the default `src/testIds/registry.generated.ts`:
 
 ```ts

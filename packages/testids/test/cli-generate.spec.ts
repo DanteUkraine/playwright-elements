@@ -477,3 +477,52 @@ test('a compiler without the API is named, with its version, instead of a TypeEr
   expect(result.stderr).toContain('npm i -D typescript@6');
   expect(result.stderr).not.toContain("reading 'TSX'");
 });
+
+test.describe('--forward admits a stamp on a component that passes it on', () => {
+  const LINK = `export const Link = (props: { href: string }) => <a href={props.href}>home</a>;\n`;
+  const BUTTON = `export default function IconButton(props: { label: string }) { return <button>{props.label}</button>; }\n`;
+  const APP = `import { Link } from './Link';\nimport IconButton from './IconButton';\nexport const App = () => (\n  <nav>\n    <Link href="/" {...testIdProps('nav.home')} />\n    <IconButton label="x" {...testIdProps('nav.close')} />\n  </nav>\n);\n`;
+
+  test('each entry is admitted, repeatable, and the registry declares the paths', () => {
+    const dir = project({ 'Link.tsx': LINK, 'IconButton.tsx': BUTTON, 'App.tsx': APP });
+    const refused = run(dir, ['generate']);
+    expect(refused.status).toBe(2);
+    expect(refused.stderr.match(/\[MACRO_NON_DOM\]/g)).toHaveLength(2);
+    const generated = run(dir, ['generate', '--forward', './src/Link#Link', '--forward', './src/IconButton#default']);
+    expect(generated.stderr).toBe('');
+    expect(generated.status).toBe(0);
+    const text = readFileSync(join(dir, 'src', 'testIds', 'registry.generated.ts'), 'utf8');
+    expect(text).toContain('home: stampId("nav.home"),');
+    expect(text).toContain('close: stampId("nav.close"),');
+    expect(run(dir, ['check', '--forward', './src/Link#Link', '--forward', './src/IconButton#default']).status).toBe(0);
+  });
+
+  test('an entry resolves through the tsconfig paths, as an import in the project would', () => {
+    const dir = project({ 'Link.tsx': LINK, 'App.tsx': `import { Link } from '@/Link';\nexport const App = () => <Link href="/" {...testIdProps('nav.home')} />;\n` });
+    writeFileSync(
+      join(dir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', jsx: 'react-jsx', strict: true, noEmit: true, types: [], paths: { '@/*': ['./src/*'] } },
+        include: ['src'],
+      }),
+    );
+    const result = run(dir, ['generate', '--forward', '@/Link#Link']);
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+  });
+
+  test('a malformed entry is ARGUMENTS and an unresolvable one is UNRESOLVED_FORWARD, both exit 2', () => {
+    const dir = project({ 'Link.tsx': LINK, 'App.tsx': `import { Link } from './Link';\nexport const App = () => <Link href="/" {...testIdProps('nav.home')} />;\n` });
+    const malformed = run(dir, ['generate', '--forward', './src/Link']);
+    expect(malformed.status).toBe(2);
+    expect(malformed.stderr).toContain('cli [ARGUMENTS] the forward entry "./src/Link" must name a module and one of its exports');
+    const unresolved = run(dir, ['generate', '--forward', './src/Lnik#Link', '--format', 'json']);
+    expect(unresolved.status).toBe(2);
+    const diagnostics = JSON.parse(unresolved.stderr) as { code: string; location: string }[];
+    expect(diagnostics.map((d) => [d.code, d.location])).toEqual([
+      ['MACRO_NON_DOM', 'src/App.tsx:2:41'],
+      ['UNRESOLVED_FORWARD', 'forward'],
+    ]);
+    expect(existsSync(join(dir, 'src', 'testIds', 'registry.generated.ts'))).toBe(false);
+  });
+});

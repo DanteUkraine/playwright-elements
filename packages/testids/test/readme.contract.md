@@ -139,6 +139,26 @@ lane:
 You only need this in components that forward props. A component that renders its own element
 with known props never imports it — four files in the reference app have stamps and no helper.
 
+**A stamp on the component itself.** A link or a button that passes its props on to the one element
+it renders can take the stamp at the call site, once the project names it in `forward` — in the
+plugin and in the generator, with the same entries:
+
+```ts
+testIdsPlugin({ forward: ['./src/ui/NavLink#NavLink'] })
+```
+
+```bash
+npx generate-registry generate --forward ./src/ui/NavLink#NavLink
+```
+
+```tsx
+<NavLink href="/" {...testIdProps('nav.home')} />   ✅ the ID lands on the <a> NavLink renders
+```
+
+An entry is `<module>#<export>` (`next/link#default` for a default export), resolved the way an
+import at the project root is. The build matches the component by symbol, so another `NavLink`
+is still a component; the component has to pass the attribute on, as `Panel` does above.
+
 ### Step 5. Generate the test module
 
 ```bash
@@ -252,7 +272,7 @@ produces.
 | `RAW_ATTRIBUTE` | you wrote `data-testid="…"` (any case) or `setAttribute` | use the stamp / `testIds.value` |
 | `MACRO_NOT_LAST` | another spread follows the stamp | move the stamp to the last spread |
 | `MACRO_KEY_TYPE` / `MACRO_KEY_FORM` | the second argument is not a `string` local | `const rowId = String(x)` first |
-| `MACRO_NON_DOM` | the stamp is on `<MyComponent>` | move it to the element the component renders; a tag typed as tag names (`'h1' \| 'h2'`) is an element |
+| `MACRO_NON_DOM` | the stamp is on `<MyComponent>` | move it to the element the component renders, or name the component in `forward`; a tag typed as tag names (`'h1' \| 'h2'`) is an element |
 | `MACRO_ALIAS` | `const s = testIdProps` | call the macro inline |
 | `LEGACY_DECLARATION` | a `defineTestId` from 1.x is still there | replace with a stamp / `stampId` |
 | Test can't find the element | the registry is stale, or the value is E2E-only | `npx generate-registry check`; build with `PE_TESTIDS=on` |
@@ -351,6 +371,7 @@ turns into the static value: it throws. U+0000 throws too (it has no CSS spellin
 | `RETAINED_ATTRIBUTE`, `RETAINED_TEST_ID`, `UNANALYZED_MODULE` | a production artifact still carries the attribute, a value, or a module the scan could not read |
 | `DUPLICATE_PATH`, `DUPLICATE_VALUE`, `DUPLICATE_KIND` | the registry cannot be generated unambiguously |
 | `LEGACY_DECLARATION` | a 1.x declaration is still in the tree |
+| `UNRESOLVED_FORWARD` | a `forward` entry names a module or an export the project cannot resolve |
 
 ## Guarantees
 

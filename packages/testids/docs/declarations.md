@@ -40,6 +40,20 @@ On a component (`<Card>`, `<ui.Card>`), on a tag whose type also admits a compon
 typed as a plain `string`, the stamp is refused (`MACRO_NON_DOM`): move it to the element the
 component renders.
 
+The exception is a component that passes its props on to the one element it renders - a link, an
+icon button. Name it in `forward` as `<module>#<export>`, in the build plugin and in
+`generate-registry --forward`, and the stamp goes on the call site:
+
+```tsx
+// forward: ['next/link#default']
+<Link href="/" {...testIdProps('nav.home')} />
+```
+
+The entry is resolved the way an import written at the project root is (a `paths` alias works),
+and the component is matched by symbol: a local `Link` is still a component. An entry the project
+cannot resolve is `UNRESOLVED_FORWARD`. The declaration is trusted: a component that drops its
+props loses the ID in the E2E lane, and the test that looks for it fails.
+
 ## Declare one ID per repeat
 
 A keyed declaration takes a second argument: a value that is different per instance.

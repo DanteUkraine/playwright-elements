@@ -18,6 +18,7 @@ npx generate-registry check      # CI gate: exit 1 when the file is missing or s
 | `--project <tsconfig>` | the TS project to scan (default: the nearest `tsconfig.json`, else a `src/` scan) |
 | `--out <file>` | the module to write (default: `src/testIds/registry.generated.ts`) |
 | `--format <text\|json>` | diagnostic format (default: `text`) |
+| `--forward <module#export>` | a component that passes a stamp on to its element (repeatable); give the build plugin the same entries |
 | `--version`, `-v` | print the version and exit 0 |
 | `--help`, `-h` | print the usage and exit 0 |
 
@@ -49,7 +50,8 @@ coordinates. Data - the version, the help text - goes to stdout.
 
 | Code | When |
 |---|---|
-| `ARGUMENTS` | `--format` is neither `text` nor `json` |
+| `ARGUMENTS` | `--format` is neither `text` nor `json`, or a `--forward` entry is not `<module>#<export>` |
+| `UNRESOLVED_FORWARD` | a `--forward` entry names a module or an export the project cannot resolve |
 | `NO_SOURCES` | the project has no TypeScript sources to scan |
 | `SYNTAX` | a scanned file does not parse |
 | `TSCONFIG` | the tsconfig could not be read |

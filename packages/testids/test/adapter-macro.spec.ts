@@ -327,3 +327,49 @@ test('a project that ran generate still builds in both lanes, wherever the regis
     }
   }
 });
+
+test.describe('forward: a stamp on a component that passes it on', () => {
+  const withNavLink = (dir: string, forward: string[] | undefined): void => {
+    writeFileSync(
+      join(dir, 'src', 'NavLink.tsx'),
+      "import type { ComponentProps } from 'react';\nimport { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\n\nexport function NavLink(props: ComponentProps<'a'>) {\n  return <a {...omitTestIdAttribute(props)}>home</a>;\n}\n",
+    );
+    const file = join(dir, 'src', 'App.tsx');
+    const app = readFileSync(file, 'utf8')
+      .replace("import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';", "import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nimport { NavLink } from './NavLink';")
+      .replace('      <Panel title="Panel" />', '      <Panel title="Panel" />\n      <NavLink href="/" {...testIdProps(\'nav.home\')} />');
+    writeFileSync(file, app);
+    const options = forward ? `{ forward: ${JSON.stringify(forward)} }` : '';
+    writeFileSync(
+      join(dir, 'vite.config.ts'),
+      `import { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\nimport { testIdsPlugin } from '@playwright-elements/testids/vite';\n\nexport default defineConfig({ plugins: [testIdsPlugin(${options}), react()] });\n`,
+    );
+  };
+
+  test('the forwarded ID reaches the element the component renders in E2E, and nothing ships in production', async () => {
+    const undeclared = fixture();
+    withNavLink(undeclared.dir, undefined);
+    const refused = build(undeclared.dir);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('MACRO_NON_DOM');
+
+    const app = fixture();
+    withNavLink(app.dir, ['./src/NavLink#NavLink']);
+    const kept = build(app.dir, { PE_TESTIDS: 'on' });
+    expect(kept.status, kept.stderr).toBe(0);
+    expect(await domOf(app.dir)).toContain('a|pe1.nav.home');
+    const stripped = build(app.dir);
+    expect(stripped.status, stripped.stderr).toBe(0);
+    expect(chunks(app.dir)).not.toContain('pe1.');
+    expect(await domOf(app.dir)).toEqual([]);
+  });
+
+  test('a malformed entry throws when the plugin is made; an unresolvable one fails the build', () => {
+    expect(() => testIdsPlugin({ forward: ['NavLink'] })).toThrow(/the forward entry "NavLink" must name a module and one of its exports/);
+    const app = fixture();
+    withNavLink(app.dir, ['./src/NavLnik#NavLink']);
+    const refused = build(app.dir);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('forward [UNRESOLVED_FORWARD] the forward entry "./src/NavLnik#NavLink" names the module');
+  });
+});

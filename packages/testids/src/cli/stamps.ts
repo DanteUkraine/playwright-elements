@@ -36,6 +36,7 @@
 import { DEFAULT_TEST_ID_ATTRIBUTE } from '../attribute';
 import { TEST_ID_MACRO_NAME, validateStampPath } from '../stamp';
 import type { Diagnostic } from './diagnostics';
+import type { ForwardMatcher } from './forward';
 import type { Ts } from './tsload';
 
 /** One valid stamp found in a TSX module. */
@@ -1396,6 +1397,7 @@ export function analyzeStamps(
   checker: TypeChecker | undefined,
   fileName: string,
   attribute: string = DEFAULT_TEST_ID_ATTRIBUTE,
+  forward?: ForwardMatcher,
 ): StampFileResult {
   const stamps: StampRecord[] = [];
   const diagnostics: Diagnostic[] = [];
@@ -1498,11 +1500,11 @@ export function analyzeStamps(
     spread: import('typescript').JsxSpreadAttribute,
     opening: import('typescript').JsxOpeningElement | import('typescript').JsxSelfClosingElement,
   ): void => {
-    if (!isDomTag(ts, opening.tagName, checker)) {
+    if (!isDomTag(ts, opening.tagName, checker) && !forward?.(opening.tagName)) {
       error(
         'MACRO_NON_DOM',
         spread,
-        `the stamp may only spread onto a DOM element; ${opening.tagName.getText(sourceFile)} is a component/member — move the stamp onto the DOM element inside it`,
+        `the stamp may only spread onto a DOM element; ${opening.tagName.getText(sourceFile)} is a component/member — move the stamp onto the DOM element inside it, or name the component in \`forward\` ("<module>#<export>") when it passes its props on to the one element it renders`,
       );
     }
     const spreads = opening.attributes.properties.filter((p) => ts.isJsxSpreadAttribute(p));

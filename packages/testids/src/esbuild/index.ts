@@ -34,6 +34,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve as resolvePath, dirname } from 'node:path';
 import { analyzeDomWrites } from '../cli/dom-writes';
+import { parseForwardEntries, resolveForwardEntries, unresolvedForwardDiagnostics, type ForwardMatcher, type ForwardResolution } from '../cli/forward';
 import { resolveProject } from '../cli/scan';
 import { analyzeStamps, dedupeStamps, validateStamps, type StampRecord } from '../cli/stamps';
 import { GENERATOR_HEADER } from '../cli/header';
@@ -98,6 +99,12 @@ export interface EsbuildPluginOptions {
    * default in both directions (the same order the Vite adapter uses).
    */
   readonly lane?: 'strip' | 'keep';
+  /**
+   * Components that pass a stamp on to the one DOM element they render, as
+   * `<module>#<export>`. Give `generate-registry` the same entries
+   * (`--forward`), or the registry refuses the stamps this build accepts.
+   */
+  readonly forward?: readonly string[];
 }
 
 /** The stamp lane: the explicit option, then `PE_TESTIDS`, then "a build strips". */
@@ -127,8 +134,13 @@ const format = (diagnostics: readonly Diagnostic[]): string =>
     .join('\n');
 
 export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin {
+  const forwardEntries = parseForwardEntries(options.forward ?? []);
+  if (forwardEntries.errors.length) throw new Error(`[playwright-elements/testids] ${forwardEntries.errors.join('; ')}`);
   /** Per-file program data: the checker is what makes a keyed stamp provable. */
-  const program = new Map<string, { sourceFile: import('typescript').SourceFile; checker: import('typescript').TypeChecker }>();
+  const program = new Map<
+    string,
+    { sourceFile: import('typescript').SourceFile; checker: import('typescript').TypeChecker; forward: ForwardMatcher }
+  >();
   let ts: Ts | undefined;
   let root = process.cwd();
   let registry = '';
@@ -139,17 +151,20 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
     if (!ts) return diagnostics;
     const spec = resolveProject(ts, root, undefined, registry || undefined);
     const stamps: StampRecord[] = [];
+    const forwardResolutions: ForwardResolution[] = [];
     for (const sub of spec.projects) {
       if (!sub.files.length) continue;
       const created = ts.createProgram({ rootNames: [...sub.files], options: sub.options as never });
       const checker = created.getTypeChecker();
+      const forwarding = resolveForwardEntries(ts, created, root, forwardEntries.entries);
+      forwardResolutions.push(forwarding);
       for (const file of sub.files) {
         const sourceFile = created.getSourceFile(file);
         if (!sourceFile) continue;
-        program.set(pathKey(file), { sourceFile, checker });
+        program.set(pathKey(file), { sourceFile, checker, forward: forwarding.matches });
         diagnostics.push(...analyzeDomWrites(ts, sourceFile, file, MACRO_DEFAULT_ATTRIBUTE));
         if (isMacroModuleId(file)) {
-          const result = analyzeStamps(ts, sourceFile, checker, file, MACRO_DEFAULT_ATTRIBUTE);
+          const result = analyzeStamps(ts, sourceFile, checker, file, MACRO_DEFAULT_ATTRIBUTE, forwarding.matches);
           diagnostics.push(...result.diagnostics);
           stamps.push(...result.stamps);
         }
@@ -165,6 +180,7 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
     }
     projectStamps = dedupeStamps(stamps);
     diagnostics.push(...validateStamps(projectStamps));
+    diagnostics.push(...unresolvedForwardDiagnostics(forwardEntries.entries, forwardResolutions, root));
     return diagnostics;
   };
 
@@ -225,7 +241,17 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
           const sourceFile = current ? current.sourceFile : parseJsxModule(ts, file, code);
           const registryImport = importsRegistry(sourceFile, file);
           if (registryImport) throw new Error(`[playwright-elements/testids] macro build failed:\n${format([registryImport])}`);
-          const result = transformMacroModule(ts, code, file, MACRO_DEFAULT_ATTRIBUTE, strip, sourceFile, current?.checker, current !== undefined);
+          const result = transformMacroModule(
+            ts,
+            code,
+            file,
+            MACRO_DEFAULT_ATTRIBUTE,
+            strip,
+            sourceFile,
+            current?.checker,
+            current !== undefined,
+            current?.forward,
+          );
           if (result.errors.length) {
             throw new Error(`[playwright-elements/testids] macro build failed:\n${format(result.errors)}`);
           }
