@@ -16,6 +16,9 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { join } from 'node:path';
 import { prepareNextFixture, prepareNextToolchain, type FixtureApp } from './toolchain';
 
+// Every test runs at least one real `next build`: 30-40 s on a CI runner under V8 coverage.
+test.describe.configure({ timeout: 120_000 });
+
 const apps: FixtureApp[] = [];
 
 const fixture = (): FixtureApp => {
@@ -188,7 +191,7 @@ for (const bundler of ['turbopack', 'webpack'] as const) {
     });
 
     test('one directory built in turn keeps, strips and keeps again: no lane survives into the next build', async () => {
-      test.setTimeout(120_000);
+      test.setTimeout(300_000);
       const app = fixture();
       const lanes = async (extra: Record<string, string>): Promise<{ ids: string[]; lane: string }[]> => {
         const built = build(app.dir, bundler, extra);
@@ -237,7 +240,7 @@ test('a module that imports the generated registry fails the build', () => {
 });
 
 test('a computed import that reaches the generated registry fails the build on the registry itself', () => {
-  test.setTimeout(120_000);
+  test.setTimeout(240_000);
   const app = fixture();
   const cli = spawnSync(process.execPath, [join(__dirname, '..', 'lib', 'cli', 'generate-registry.js'), 'generate', '--forward', 'next/link#default'], {
     cwd: app.dir,
@@ -271,6 +274,7 @@ test('a stamp in a module no tsconfig includes fails the build', () => {
 });
 
 test('next dev keeps the IDs, and an edit is held to the same rules before it renders', async () => {
+  test.setTimeout(240_000);
   const app = fixture();
   const server = await serve(app.dir, 'dev');
   try {
