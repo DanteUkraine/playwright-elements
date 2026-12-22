@@ -23,7 +23,7 @@ code, the environment matrix, the generated module — is
 ## Before you start
 
 - Node ≥ 22, TypeScript ≥ 5.4.
-- A frontend app that already builds (Vite/Rollup or esbuild).
+- A frontend app that already builds (Vite/Rollup, esbuild or Next.js).
 - `npm install -D @playwright-elements/testids`.
 
 You do not need to change how you write tests, and you do not need a registry file by hand.

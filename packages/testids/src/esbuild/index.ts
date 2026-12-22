@@ -1,12 +1,12 @@
 /**
  * The esbuild adapter (node-only).
  *
- * Vite and esbuild are the two build tools the README names, and both are
- * *build tools*, not frameworks: this file contains no JSX runtime, no
- * component model and no framework import. The macro analysis and the rewrite
- * live in `../vite/macro` and `../cli/*`, which know nothing about either
- * bundler; this adapter only translates esbuild's hook protocol into calls on
- * that shared transform, exactly as `../vite/index.ts` does for Rollup.
+ * esbuild is a build tool, not a framework, and this file treats it as one: it
+ * contains no JSX runtime, no component model and no framework import. The
+ * macro analysis and the rewrite live in `../vite/macro` and `../cli/*`, which
+ * know nothing about any bundler; this adapter only translates esbuild's hook
+ * protocol into calls on that shared transform, exactly as `../vite/index.ts`
+ * does for Rollup and `../next/index.ts` for Turbopack and webpack.
  *
  * The protocol is typed structurally on purpose: importing `esbuild` would make
  * it a peer dependency of the package, and the package declares none beyond
