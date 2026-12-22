@@ -18,6 +18,7 @@ import {
   testIdsPlugin,
   type EsbuildBuild,
   type EsbuildLoadResult,
+  type EsbuildPlugin,
   type EsbuildPluginOptions,
   type EsbuildResolveResult,
 } from '../lib/esbuild/index';
@@ -35,10 +36,13 @@ interface Harness {
 
 const dirs: string[] = [];
 
-const harness = (options: EsbuildPluginOptions = {}): Harness => {
-  const dir = mkdtempSync(join(tmpdir(), 'pe-esbuild-'));
-  dirs.push(dir);
-  cpSync(FIXTURE, dir, { recursive: true });
+/** A fake esbuild build; `shared` runs a second build of one directory through one plugin instance. */
+const harness = (options: EsbuildPluginOptions = {}, shared?: { readonly dir: string; readonly plugin: EsbuildPlugin; readonly bundle: boolean }): Harness => {
+  const dir = shared?.dir ?? mkdtempSync(join(tmpdir(), 'pe-esbuild-'));
+  if (!shared) {
+    dirs.push(dir);
+    cpSync(FIXTURE, dir, { recursive: true });
+  }
   const loaded: string[] = [];
   let startHook: (() => Promise<void> | void) | undefined;
   let loadHook: ((args: { path: string }) => Promise<EsbuildLoadResult | null> | EsbuildLoadResult | null) | undefined;
@@ -46,10 +50,10 @@ const harness = (options: EsbuildPluginOptions = {}): Harness => {
   // plugin registered them; the harness has to do the same or the filters stop
   // being part of the contract under test.
   const resolveHooks: { filter: RegExp; callback: (args: { path: string; importer: string }) => EsbuildResolveResult | null }[] = [];
-  const plugin = testIdsPlugin(options);
-  // A bundling build with this plugin first: the one where esbuild hands it the paths to resolve.
+  const plugin = shared?.plugin ?? testIdsPlugin(options);
+  // By default a bundling build with this plugin first: the one where esbuild hands it the paths to resolve.
   const build: EsbuildBuild = {
-    initialOptions: { absWorkingDir: dir, bundle: true, plugins: [plugin] },
+    initialOptions: { absWorkingDir: dir, bundle: shared?.bundle ?? true, plugins: [plugin] },
     onStart: (callback) => {
       startHook = callback;
     },
@@ -438,6 +442,20 @@ const refusedAt = (bundle: Promise<unknown>): Promise<string[]> =>
       return refusals.map((error) => `${error.location?.file.replace(/\\/g, '/')}:${error.location?.line}`);
     },
   );
+
+test('one plugin instance in two builds judges each by its own options: the build that does not bundle refuses at load, whatever the other started with', async () => {
+  const plugin = testIdsPlugin();
+  const bundled = harness({}, { dir: harness().dir, plugin, bundle: true });
+  const unbundled = harness({}, { dir: bundled.dir, plugin, bundle: false });
+  writeRegistry(bundled);
+  const reads = join(bundled.dir, 'src', 'reads.ts');
+  writeFileSync(reads, "import { ids } from './testIds/registry.generated';\nexport const read = ids;\n");
+  await unbundled.start();
+  await bundled.start();
+  await expect(unbundled.load(reads)).rejects.toThrow(/reads\.ts:1:1 \[MACRO_REGISTRY_IMPORT\] the generated registry is a test artifact/);
+  await expect(bundled.load(reads)).resolves.toBeNull();
+  expect(() => bundled.resolve('./testIds/registry.generated', reads)).toThrow('[MACRO_REGISTRY_IMPORT] esbuild bundles the generated registry through this import');
+});
 
 test('a real esbuild build refuses each module that imports the registry, whichever module brought the registry in first', async () => {
   for (const order of [['./b', './c'], ['./c', './b']]) {

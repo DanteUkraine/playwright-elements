@@ -161,54 +161,46 @@ const REGISTRY_REFUSAL =
 export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin {
   const forwardEntries = parseForwardEntries(options.forward ?? []);
   if (forwardEntries.errors.length) throw new Error(`[playwright-elements/testids] ${forwardEntries.errors.join('; ')}`);
-  /** Per-file program data: the checker is what makes a keyed stamp provable. */
-  let program = new Map<string, ProjectModule>();
-  let ts: Ts | undefined;
-  let root = process.cwd();
-  let registry = '';
-
-  const analyzeProject = (): Diagnostic[] => {
-    if (!ts) return [];
-    const analysis = analyzeMacroProject(ts, root, registry, forwardEntries.entries);
-    program = analysis.modules;
-    return analysis.diagnostics;
-  };
-
-  /**
-   * The modules loaded in this build that import the registry by a relative
-   * path. esbuild resolves a module's imports after it loads the module, and
-   * only the imports it keeps.
-   */
-  let importers = new Set<string>();
-  /**
-   * esbuild hands this plugin a path only while it bundles and no plugin before
-   * this one answers it first. Otherwise a module that imports the registry is
-   * refused when it loads, as 2.0.1 refused it.
-   */
-  let resolving = false;
-  const judgeRegistryImport = (sourceFile: import('typescript').SourceFile, file: string): void => {
-    const found = ts && registryImportOf(ts, sourceFile, file, registry);
-    if (!found) return;
-    if (!resolving) throw new Error(`[playwright-elements/testids] macro build failed:\n${format([found])}`);
-    importers.add(file);
-  };
-
   const plugin: EsbuildPlugin = {
     name: 'playwright-elements-testids',
+    // esbuild calls setup once per build or context, so a plugin shared by two builds keeps their state apart.
     setup(build) {
       // Read once per build: the environment cannot change mid-build, and both
       // hooks must answer with the same lane.
       const strip = stripLane(options);
+      /** Per-file program data: the checker is what makes a keyed stamp provable. */
+      let program = new Map<string, ProjectModule>();
+      let ts: Ts | undefined;
+      let root = process.cwd();
+      let registry = '';
+      /**
+       * The modules loaded in this build that import the registry by a relative
+       * path. esbuild resolves a module's imports after it loads the module, and
+       * only the imports it keeps.
+       */
+      let importers = new Set<string>();
+      /**
+       * esbuild hands this plugin a path only while it bundles and no plugin before
+       * this one answers it first. Otherwise a module that imports the registry is
+       * refused when it loads, as 2.0.1 refused it.
+       */
+      let resolving = false;
+      const judgeRegistryImport = (sourceFile: import('typescript').SourceFile, file: string): void => {
+        const found = ts && registryImportOf(ts, sourceFile, file, registry);
+        if (!found) return;
+        if (!resolving) throw new Error(`[playwright-elements/testids] macro build failed:\n${format([found])}`);
+        importers.add(file);
+      };
       build.onStart(async () => {
         root = pathKey(build.initialOptions.absWorkingDir ?? process.cwd());
         registry = pathKey(resolvePath(root, options.registry ?? 'src/testIds/registry.generated.ts'));
         ts = await loadTypescript();
-        program = new Map();
         importers = new Set();
         resolving = build.initialOptions.bundle === true && build.initialOptions.plugins?.[0] === plugin;
-        const diagnostics = analyzeProject();
-        if (diagnostics.length) {
-          throw new Error(`[playwright-elements/testids] macro build failed:\n${format(diagnostics)}`);
+        const analysis = analyzeMacroProject(ts, root, registry, forwardEntries.entries);
+        program = analysis.modules;
+        if (analysis.diagnostics.length) {
+          throw new Error(`[playwright-elements/testids] macro build failed:\n${format(analysis.diagnostics)}`);
         }
       });
       // Go regexps have no non-capturing groups, so this filter is what
