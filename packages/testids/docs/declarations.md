@@ -55,6 +55,16 @@ same entries. The component is matched by symbol: a local `Link` is still a comp
 cannot resolve is `UNRESOLVED_FORWARD`. The declaration is trusted: a component that drops its
 props loses the ID in the E2E lane, and the test that looks for it fails.
 
+The declaration also says where the component's props land, so every other spread on it is judged
+as a spread on that DOM element, with or without a stamp. The element may be one the analysis never
+reads (`next/link` renders its `<a>` from `node_modules`), and in a production build the stamp is
+gone, so an opaque spread is the one thing left that could write the attribute:
+
+```tsx
+<Link href="/" {...rest} {...testIdProps('nav.home')} />                      // UNSAFE_SPREAD
+<Link href="/" {...omitTestIdAttribute(rest)} {...testIdProps('nav.home')} />  // accepted
+```
+
 ## Declare one ID per repeat
 
 A keyed declaration takes a second argument: a value that is different per instance.

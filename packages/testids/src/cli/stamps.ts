@@ -1936,8 +1936,10 @@ export function analyzeStamps(
     // must be readable key by key or be the verified helper (see
     // classifySpread); on a component only a key the analysis CAN read is
     // refused, because opaque forwarding there lands on the component's own DOM
-    // element, which this rule covers when that element is reached.
-    const dom = isDomTag(ts, opening.tagName, checker);
+    // element, which this rule covers when that element is reached. A declared
+    // forwarder puts its props on an element the analysis may never reach (a
+    // package's component), so its spreads are judged here, as that element's.
+    const dom = isDomTag(ts, opening.tagName, checker) || forward?.(opening.tagName) === true;
     for (const property of opening.attributes.properties) {
       if (!ts.isJsxSpreadAttribute(property) || stampSpreads.includes(property)) continue;
       reportSpread(classifySpread(property.expression, dom));

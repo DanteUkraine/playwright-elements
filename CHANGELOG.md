@@ -39,7 +39,10 @@ Both reject code that 2.0.1 built.
   one element they render. A stamp on such a component is accepted; the component is matched by
   symbol, so another component with the same name is still `MACRO_NON_DOM`. A relative entry is
   resolved from the tsconfig's directory everywhere, so the plugins and the generator take the
-  same entries. An entry the project cannot resolve is the new `UNRESOLVED_FORWARD`.
+  same entries. An entry the project cannot resolve is the new `UNRESOLVED_FORWARD`. Every other
+  spread on a forwarder is judged as one on a DOM element, with or without a stamp: an opaque one
+  is `UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`, because the component puts it on
+  an element the analysis may never read.
 
 ### 🐛 Fixed
 

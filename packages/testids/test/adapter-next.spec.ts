@@ -191,6 +191,8 @@ for (const bundler of ['turbopack', 'webpack'] as const) {
       expect(written).not.toContain('pe1.');
       const server = await serve(app.dir, 'start', { PE_TESTIDS: 'on' });
       try {
+        // The caller's spread did reach next/link's <a>: only the attribute it carried is gone.
+        expect(await (await fetch(server.url)).text()).toContain('aria-label="Other page"');
         for (const path of ['', '/legacy']) {
           const page = await read(`${server.url}${path}`);
           expect(page.ids, path).toEqual([]);
@@ -238,7 +240,23 @@ test('a stamp that breaks a rule fails next build before a module compiles, with
   writeFileSync(page, readFileSync(page, 'utf8').replace("<main {...testIdProps('home.main')}>", "<main {...testIdProps('home.main')} {...{ role: 'main' }}>"));
   const built = build(app.dir, 'turbopack');
   expect(built.status).not.toBe(0);
-  expect(built.stderr + built.stdout).toMatch(/app\/page\.tsx:12:\d+ \[MACRO_NOT_LAST\]/);
+  expect(built.stderr + built.stdout).toMatch(/app\/page\.tsx:13:\d+ \[MACRO_NOT_LAST\]/);
+});
+
+test('an opaque spread on next/link, a declared forwarder, fails the build with either bundler', () => {
+  test.setTimeout(240_000);
+  const app = fixture();
+  const page = join(app.dir, 'app', 'page.tsx');
+  const original = readFileSync(page, 'utf8');
+  const opaque = original.replace('{...omitTestIdAttribute(rest)}', '{...rest}');
+  expect(opaque).not.toBe(original);
+  writeFileSync(page, opaque);
+  const line = opaque.split('\n').findIndex((text) => text.includes('{...rest}')) + 1;
+  for (const bundler of ['turbopack', 'webpack'] as const) {
+    const built = build(app.dir, bundler);
+    expect(built.status, bundler).not.toBe(0);
+    expect(built.stderr + built.stdout, bundler).toMatch(new RegExp(`app/page\\.tsx:${line}:\\d+ \\[UNSAFE_SPREAD\\]`));
+  }
 });
 
 test('a module that imports the generated registry fails the build', () => {

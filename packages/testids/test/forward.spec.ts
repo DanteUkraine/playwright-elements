@@ -122,10 +122,21 @@ test.describe('a stamp on a declared forwarding component', () => {
     expect(project({ 'Link.tsx': LINK, 'App.tsx': `import './Link';\n${app}` }, ['./Link#Link']).codes).toEqual(['MACRO_NON_DOM']);
   });
 
-  test('is judged like any component spread: an opaque spread is legal, the stamp still goes last', () => {
-    const files = (body: string) => ({ 'Link.tsx': LINK, 'App.tsx': `import { Link } from './Link';\n${body}` });
-    expect(project(files(`export const A = (rest: object) => <Link {...rest} {...testIdProps('nav.home')} />;`), ['./Link#Link']).codes).toEqual([]);
-    expect(project(files(`export const A = (rest: object) => <Link {...testIdProps('nav.home')} {...rest} />;`), ['./Link#Link']).codes).toEqual(['MACRO_NOT_LAST']);
+  test('is judged like a DOM element for its other spreads, stamped or not: an opaque one must go through omitTestIdAttribute', () => {
+    const files = (body: string) => ({
+      'Link.tsx': LINK,
+      'App.tsx': `import { Link } from './Link';\nimport { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\n${body}`,
+    });
+    const codes = (body: string, forward = ['./Link#Link']) => project(files(`export const A = (rest: { href: string }) => ${body};`), forward).codes;
+    expect(codes(`<Link {...rest} {...testIdProps('nav.home')} />`)).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(`<Link {...rest} />`)).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(`<Link {...omitTestIdAttribute?.(rest)} {...testIdProps('nav.home')} />`)).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(`<Link {...omitTestIdAttribute(rest, undefined, false)} {...testIdProps('nav.home')} />`)).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(`<Link {...omitTestIdAttribute(rest)} {...testIdProps('nav.home')} />`)).toEqual([]);
+    expect(codes(`<Link {...{ href: rest.href }} {...testIdProps('nav.home')} />`)).toEqual([]);
+    expect(codes(`<Link {...testIdProps('nav.home')} {...omitTestIdAttribute(rest)} />`)).toEqual(['MACRO_NOT_LAST']);
+    // A component no entry names keeps ordinary prop forwarding: its own JSX is where the spread is judged.
+    expect(codes(`<Link {...rest} />`, [])).toEqual([]);
   });
 
   test('keeps the key rules: a key must be a string', () => {

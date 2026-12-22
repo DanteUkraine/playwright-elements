@@ -13,8 +13,10 @@
  *
  * The declaration is trusted, not proven: a component that drops the props it
  * receives loses the ID in the E2E lane, which the test that looks for it
- * reports. The production lane is unaffected, because the stamp at the call
- * site is removed like any other.
+ * reports. It also says where the props land, so the analysis judges every
+ * other spread on a forwarder as one on a DOM element: in a production build
+ * the stamp is gone, and an opaque spread through a component the analysis
+ * never reads (`next/link`) would put a caller's attribute on the `<a>`.
  */
 
 import { join } from 'node:path';

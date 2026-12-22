@@ -168,6 +168,9 @@ npx generate-registry generate --forward ./src/ui/NavLink#NavLink
 An entry is `<module>#<export>` (`next/link#default` for a default export), resolved the way an
 import at the project root is. The build matches the component by symbol, so another `NavLink`
 is still a component; the component has to pass the attribute on, as `Panel` does above.
+Because its props land on that element, every other spread on it is judged as a spread on a DOM
+element, stamp or no stamp: `<NavLink {...rest} />` is `UNSAFE_SPREAD` until `rest` goes through
+`omitTestIdAttribute`.
 
 ### Step 5. Generate the test module
 
@@ -389,7 +392,8 @@ Macro mode fails the build — it does not warn — when:
 
 1. a declaration is malformed, or one path has two declaration sites;
 2. a raw, computed or hand-written attribute can reach a DOM element;
-3. an opaque spread on a DOM element is not wrapped in `omitTestIdAttribute`;
+3. an opaque spread on a DOM element, or on a component named in `forward`, is not wrapped in
+   `omitTestIdAttribute`;
 4. an emitted chunk, the HTML entry, `public/` markup or a source map still carries the attribute
    name or a test-ID value.
 
