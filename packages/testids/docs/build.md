@@ -152,9 +152,12 @@ const config: NextConfig = { reactStrictMode: true }
 export default withTestIds(config, { forward: ['next/link#default'] })
 ```
 
-`withTestIds` returns the async config function Next.js accepts, typed as the config it is given,
-and awaits a function config first. It adds the transform to `turbopack.rules` and to `webpack`, so `next build`,
-`next build --webpack` and `next dev` all run it.
+`withTestIds` returns the async config function Next.js accepts, resolving to the config it is
+given, and awaits a function config first. It adds the transform to `turbopack.rules` and to
+`webpack`, so `next build`, `next build --webpack` and `next dev` all run it. Keep it the outermost
+wrapper, `withTestIds(withBundleAnalyzer(config))`: a wrapper that spreads the config it is given
+keeps nothing of a function, so `withBundleAnalyzer(withTestIds(config))` drops the transform
+(TypeScript refuses that order in a typed `next.config.ts`).
 
 | Command | The lane |
 |---|---|

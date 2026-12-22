@@ -62,7 +62,8 @@ export default defineConfig({ plugins: [testIdsPlugin(), react()] })
 Nothing else to configure. `testIdProps` needs no import — it is a reserved macro.
 
 **Next.js** takes no plugin: wrap the config, and `next build` (Turbopack or webpack) and
-`next dev` all run the transform. The `tsconfig` line is the same.
+`next dev` all run the transform. Keep `withTestIds` the outermost wrapper: it returns a config
+function. The `tsconfig` line is the same.
 
 ```js
 // next.config.mjs
