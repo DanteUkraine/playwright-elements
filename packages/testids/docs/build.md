@@ -98,11 +98,12 @@ the package never imports `esbuild` and never depends on it. On this lane the pl
   rewritten;
 - rewrites each stamp: removed in a stripping build, `stampProps(...)` in a keeping build;
 - pins `omitTestIdAttribute` to the lane's decision;
-- refuses a build that bundles the generated module. A module that names it - an import, a
-  re-export, `import()` or `require()` of a string, resolved as the module's tsconfig resolves it
-  (a `paths` alias, a `.js` specifier) - is refused at that line; however else the build reaches
-  it (a computed `import()`, a glob), the generated module itself is refused when it is loaded.
-  `import type` and `export type … from` are erased and reach nothing.
+- refuses a build that bundles the generated module (`MACRO_REGISTRY_IMPORT`) when esbuild loads
+  it, however the build reached it (an import, a re-export, `import()` or `require()`, a computed
+  `import()`, a glob), and names each module of the build that imports it, at that line, resolved
+  as the module's tsconfig resolves it (a `paths` alias, a `.js` specifier). An import the compiler
+  erases brings nothing in and fails nothing: `import type`, `export type … from`, and an import
+  whose every name is a `type` unless `verbatimModuleSyntax` keeps it.
 
 Two checks stop at this boundary. The first is the artifact scan, which inspects Rollup's emitted
 chunks and HTML - esbuild does not hand them over in the same shape. If you need the same verdict,
@@ -174,9 +175,11 @@ On this lane the adapter:
 - swaps the package's lane flag for the lane's constant in the server and the browser bundle, and
   adds the package to `transpilePackages`: a Pages Router server would otherwise load it from
   `node_modules` and read the flag at run time;
-- refuses a build that bundles the generated module (`MACRO_REGISTRY_IMPORT`), as on Lane C: at the
-  line that names it, or on the generated module itself when the build reaches it another way; and
-  judges a module no tsconfig includes as `MACRO_OUT_OF_PROJECT`.
+- refuses a build that bundles the generated module (`MACRO_REGISTRY_IMPORT`) when the bundler hands
+  it to the loader, however the build reached it, and Next.js's import trace names the module that
+  brought it in. Whether an import brings it in is the bundler's call, not a rule the adapter
+  guesses: under `verbatimModuleSyntax` Turbopack keeps `import { type x }` and webpack drops it;
+- judges a module no tsconfig includes as `MACRO_OUT_OF_PROJECT`.
 
 Its loader has to be the first to read a module: it applies the result for the text it analysed,
 and refuses a module another loader already rewrote. `withTestIds` puts its Turbopack rule first

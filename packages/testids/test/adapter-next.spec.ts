@@ -259,28 +259,75 @@ test('an opaque spread on next/link, a declared forwarder, fails the build with 
   }
 });
 
-test('a module that imports the generated registry fails the build', () => {
-  const app = fixture();
+/** Generates the registry the fixture's stamps declare, as a project's own `generate-registry` run would. */
+const generateRegistry = (app: FixtureApp): string => {
   const cli = spawnSync(process.execPath, [join(__dirname, '..', 'lib', 'cli', 'generate-registry.js'), 'generate', '--forward', 'next/link#default'], {
     cwd: app.dir,
     encoding: 'utf8',
   });
   expect(cli.status, cli.stderr).toBe(0);
+  return join(app.dir, 'src', 'testIds', 'registry.generated.ts');
+};
+
+test('a module that imports the generated registry fails the build on the registry, and Next.js names the module', () => {
+  test.setTimeout(240_000);
+  const app = fixture();
+  generateRegistry(app);
   const page = join(app.dir, 'app', 'page.tsx');
   writeFileSync(page, `import { ids } from '../src/testIds/registry.generated';\nconsole.log(ids);\n${readFileSync(page, 'utf8')}`);
-  const built = build(app.dir, 'turbopack');
-  expect(built.status).not.toBe(0);
-  expect(built.stderr + built.stdout).toMatch(/app\/page\.tsx:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+  for (const bundler of ['turbopack', 'webpack'] as const) {
+    const built = build(app.dir, bundler);
+    const output = built.stderr + built.stdout;
+    expect(built.status, bundler).not.toBe(0);
+    expect(output, bundler).toMatch(/src\/testIds\/registry\.generated\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+    expect(output, bundler).toMatch(/Import trace[^\n]*\n(?:[^\n]*\n){0,4}[^\n]*app\/page\.tsx/);
+  }
+});
+
+test('an import the compiler erases never fails the build, and the registry stays out of what it wrote, under either verbatimModuleSyntax', () => {
+  test.setTimeout(360_000);
+  const app = fixture();
+  const registry = generateRegistry(app);
+  // A side effect of its own, so a registry that ships is found in the output whatever it exports.
+  writeFileSync(registry, `${readFileSync(registry, 'utf8')}\nconsole.log('REGISTRY_SHIPPED');\n`);
+  const page = join(app.dir, 'app', 'page.tsx');
+  writeFileSync(
+    page,
+    "import { type ids } from '../src/testIds/registry.generated';\nimport { selectors } from '../src/testIds/registry.generated';\n" +
+      `export type Ids = [typeof ids, typeof selectors];\n${readFileSync(page, 'utf8')}`,
+  );
+  const tsconfig = join(app.dir, 'tsconfig.json');
+  const project = JSON.parse(readFileSync(tsconfig, 'utf8')) as { compilerOptions: Record<string, unknown> };
+  const withVerbatim = (verbatim: boolean): void =>
+    writeFileSync(tsconfig, JSON.stringify({ ...project, compilerOptions: { ...project.compilerOptions, verbatimModuleSyntax: verbatim } }));
+  // Next.js 16.4.6: webpack's SWC never reads verbatimModuleSyntax, and Turbopack keeps both imports under it.
+  const builds = [[false, 'turbopack'], [false, 'webpack'], [true, 'webpack']] as const;
+  const refusals = [[true, 'turbopack']] as const;
+  for (const [verbatim, bundler] of builds) {
+    withVerbatim(verbatim);
+    const built = build(app.dir, bundler);
+    const key = `verbatimModuleSyntax: ${verbatim}, ${bundler}`;
+    expect(built.status, `${key}\n${built.stderr}${built.stdout}`).toBe(0);
+    const written = artifacts(app.dir);
+    expect(written, key).toContain('AAPL');
+    expect(written, key).not.toContain('REGISTRY_SHIPPED');
+  }
+  for (const [verbatim, bundler] of refusals) {
+    withVerbatim(verbatim);
+    const built = build(app.dir, bundler);
+    const key = `verbatimModuleSyntax: ${verbatim}, ${bundler}`;
+    const output = built.stderr + built.stdout;
+    expect(built.status, key).not.toBe(0);
+    // The refusal is the registry's own load, never the line that names it.
+    expect(output, key).toMatch(/src\/testIds\/registry\.generated\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+    expect(output, key).not.toMatch(/app\/page\.tsx:\d+:\d+ \[MACRO_REGISTRY_IMPORT\]/);
+  }
 });
 
 test('a computed import that reaches the generated registry fails the build on the registry itself', () => {
   test.setTimeout(240_000);
   const app = fixture();
-  const cli = spawnSync(process.execPath, [join(__dirname, '..', 'lib', 'cli', 'generate-registry.js'), 'generate', '--forward', 'next/link#default'], {
-    cwd: app.dir,
-    encoding: 'utf8',
-  });
-  expect(cli.status, cli.stderr).toBe(0);
+  generateRegistry(app);
   const page = join(app.dir, 'app', 'page.tsx');
   const original = readFileSync(page, 'utf8');
   // The bundler includes every module the template can name; no specifier the guard reads names the registry.

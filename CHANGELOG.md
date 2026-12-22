@@ -17,12 +17,14 @@ Both reject code that 2.0.1 built.
   constrained to them) is a DOM element: it takes a stamp, and an opaque spread on it is now
   `UNSAFE_SPREAD`, as on any DOM element. 2.0.1 read such a tag as a component and let the spread
   through, a `data-testid` in it included. Wrap the spread: `<Tag {...omitTestIdAttribute(rest)} />`.
-- The esbuild adapter refused only a relative `import` of the generated registry. It now refuses a
-  re-export, `import()` and `require()` too, resolved as the module's tsconfig resolves them (a
-  `paths` alias, a `.js` specifier), and refuses the generated module itself when a build loads it
-  however it was reached (a computed `import()`, a glob), as `MACRO_REGISTRY_IMPORT`. `import type`
-  of it is erased and allowed. Import the registry in tests only, as `MACRO_REGISTRY_IMPORT` on the
-  Vite adapter already says.
+- The esbuild adapter refused a relative `import` of the generated registry at its line, whether or
+  not the compiler kept it, and nothing else. It now refuses the build when esbuild loads the
+  generated module, however it was reached (an import, a re-export, `import()`, `require()`, a
+  `paths` alias, a computed `import()`, a glob), as `MACRO_REGISTRY_IMPORT`, and names each module
+  of the build that imports it. A build that brought it in any way but a relative `import` was
+  built by 2.0.1 and now fails; an import the compiler erases (`import type`, an import whose every
+  name is a `type`) no longer does. Import the registry in tests only, as `MACRO_REGISTRY_IMPORT`
+  on the Vite adapter already says.
 
 ### ✨ Added
 

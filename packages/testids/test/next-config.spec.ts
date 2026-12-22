@@ -301,19 +301,20 @@ test.describe('the loader', () => {
     expect(plain).toEqual({ error: null, content: 'export const A = 1;\n', map: 'input-map' });
   });
 
-  test("refuses a bundled module that imports the generated registry, and passes this package's own modules through", async () => {
+  test("passes a module that imports the generated registry, whose own load is the refusal, and this package's own modules", async () => {
     const importer = "import { ids } from './src/testIds/registry.generated';\nexport const id = ids;\n";
     const root = project({ 'page.tsx': PAGE, 'reads-ids.ts': importer });
     const config = await withTestIds({}, { root })(BUILD, {});
     const options = ours(config.turbopack!.rules!, '*.ts')[0].loaders[0].options;
-    const refused = await load(join(root, 'reads-ids.ts'), importer, options);
-    expect(refused.error?.message).toMatch(/reads-ids\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+    expect(await load(join(root, 'reads-ids.ts'), importer, options)).toEqual({ error: null, content: importer, map: 'input-map' });
     const own = join(installed(), 'lib', 'strippable.js');
     expect(await load(own, 'module.exports = {};', options)).toEqual({ error: null, content: 'module.exports = {};', map: 'input-map' });
   });
 });
 
-test('each reference the guard reads to the generated registry is refused at its line: an alias, a .js specifier, a re-export, import(), require(), import = require(), an inline type modifier', async () => {
+test('a module that names the generated registry is never refused itself, however it names it: whether the registry ships is the bundler\'s call', async () => {
+  // Whether each of these brings the registry in depends on the bundler and on verbatimModuleSyntax
+  // (Turbopack keeps an inline type import under it, webpack drops it); the registry's load decides.
   const forms: Record<string, string> = {
     'alias.ts': "import { ids } from '@/src/testIds/registry.generated';\nexport const id = ids;\n",
     'extension.ts': "import { ids } from './src/testIds/registry.generated.js';\nexport const id = ids;\n",
@@ -321,15 +322,11 @@ test('each reference the guard reads to the generated registry is refused at its
     'dynamic.ts': "export const load = () => import('./src/testIds/registry.generated');\n",
     'required.ts': "declare const require: (id: string) => unknown;\nexport const ids = require('./src/testIds/registry.generated');\n",
     'equals.ts': "import registry = require('./src/testIds/registry.generated');\nexport const ids = registry.ids;\n",
-    // `verbatimModuleSyntax` keeps this one as an import for its side effects.
     'inline-type.ts': "import { type ids } from './src/testIds/registry.generated';\nexport type Ids = typeof ids;\n",
-  };
-  const erased: Record<string, string> = {
+    'value-as-type.ts': "import { ids } from './src/testIds/registry.generated';\nexport type Ids = typeof ids;\n",
     'type-only.ts': "import type { ids } from './src/testIds/registry.generated';\nexport type Ids = typeof ids;\n",
-    'type-equals.ts': "import type registry = require('./src/testIds/registry.generated');\nexport type Ids = typeof registry.ids;\n",
-    'type-reexport.ts': "export type { ids } from './src/testIds/registry.generated';\n",
   };
-  const root = project({ 'page.tsx': PAGE, 'src/testIds/registry.generated.ts': 'export const ids = {};\n', ...forms, ...erased });
+  const root = project({ 'page.tsx': PAGE, 'src/testIds/registry.generated.ts': 'export const ids = {};\n', ...forms });
   writeFileSync(
     join(root, 'tsconfig.json'),
     JSON.stringify({
@@ -339,25 +336,18 @@ test('each reference the guard reads to the generated registry is refused at its
   );
   const config = await withTestIds({}, { root })(BUILD, {});
   const options = ours(config.turbopack!.rules!, '*.ts')[0].loaders[0].options;
-  for (const [name, source] of Object.entries(forms)) {
-    const loaded = await new Promise<Error | null>((settle) =>
-      testIdsLoader.call({ resourcePath: join(root, name), getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, source),
-    );
-    expect(loaded?.message, name).toMatch(new RegExp(`${name.replace('.', '\\.')}:\\d+:\\d+ \\[MACRO_REGISTRY_IMPORT\\]`));
-  }
-  for (const [name, source] of Object.entries(erased)) {
-    const loaded = await new Promise<Error | null>((settle) =>
-      testIdsLoader.call({ resourcePath: join(root, name), getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, source),
-    );
-    expect(loaded, `${name} is erased`).toBeNull();
-  }
-  // A module the analysis never read has no program: its relative .js specifier is still the registry.
+  // A module the analysis never read is passed the same way.
   const outside = join(dirname(root), `${root.split(/[\\/]/).pop()}-outside.ts`);
-  const fromOutside = `import { ids } from './${root.split(/[\\/]/).pop()}/src/testIds/registry.generated.js';\nexport const id = ids;\n`;
-  const refused = await new Promise<Error | null>((settle) =>
-    testIdsLoader.call({ resourcePath: outside, getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, fromOutside),
-  );
-  expect(refused?.message).toMatch(/-outside\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+  const modules: [string, string][] = [
+    ...Object.entries(forms).map(([name, source]): [string, string] => [join(root, name), source]),
+    [outside, `import { ids } from './${root.split(/[\\/]/).pop()}/src/testIds/registry.generated.js';\nexport const id = ids;\n`],
+  ];
+  for (const [file, source] of modules) {
+    const loaded = await new Promise<Error | null>((settle) =>
+      testIdsLoader.call({ resourcePath: file, getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, source),
+    );
+    expect(loaded, file).toBeNull();
+  }
 });
 
 test('the registry module is refused when the loader is handed it, however a module reached it', async () => {
@@ -370,25 +360,22 @@ test('the registry module is refused when the loader is handed it, however a mod
   expect(loaded?.message).toMatch(/registry\.generated\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
 });
 
-test('the registry guard compares canonical paths: a project opened through a symlink is still refused', async () => {
-  const alias = "import { ids } from '@/src/testIds/registry.generated';\nexport const id = ids;\n";
-  const real = project({ 'page.tsx': PAGE, 'src/testIds/registry.generated.ts': 'export const ids = {};\n', 'alias.ts': alias });
-  writeFileSync(
-    join(real, 'tsconfig.json'),
-    JSON.stringify({
-      compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', jsx: 'react-jsx', strict: true, noEmit: true, types: [], paths: { '@/*': ['./*'] } },
-      include: ['**/*.ts', '**/*.tsx'],
-    }),
-  );
+test('the registry guard compares canonical paths: the registry of a project opened through a symlink is refused by either path', async () => {
+  const real = project({ 'page.tsx': PAGE, 'src/testIds/registry.generated.ts': 'export const ids = {};\n' });
   const link = `${real}-link`;
   symlinkSync(real, link, 'junction');
   dirs.push(link);
   const config = await withTestIds({}, { root: link })(BUILD, {});
   const options = ours(config.turbopack!.rules!, '*.ts')[0].loaders[0].options;
-  const loaded = await new Promise<Error | null>((settle) =>
-    testIdsLoader.call({ resourcePath: join(link, 'alias.ts'), getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, alias),
-  );
-  expect(loaded?.message).toMatch(/alias\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+  for (const dir of [link, real]) {
+    const loaded = await new Promise<Error | null>((settle) =>
+      testIdsLoader.call(
+        { resourcePath: join(dir, 'src', 'testIds', 'registry.generated.ts'), getOptions: () => options as never, async: () => (error: Error | null) => settle(error) },
+        'export const ids = {};\n',
+      ),
+    );
+    expect(loaded?.message, dir).toMatch(/registry\.generated\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+  }
 });
 
 test.describe('in next dev, an edited module goes to the process that evaluated the config', () => {

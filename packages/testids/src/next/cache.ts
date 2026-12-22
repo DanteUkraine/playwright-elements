@@ -11,7 +11,6 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { Diagnostic } from '../cli/diagnostics';
 
 /** One analysed module: its text's hash and what the lane makes of it. */
 export interface CachedModule {
@@ -19,8 +18,6 @@ export interface CachedModule {
   /** The rewritten module, or absent when the lane leaves it unchanged. */
   readonly code?: string;
   readonly map?: unknown;
-  /** Set when the module imports the generated registry: refused if it is bundled. */
-  readonly refused?: Diagnostic;
 }
 
 export interface TransformCache {

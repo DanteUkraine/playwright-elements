@@ -10,7 +10,6 @@
  * transform needs to prove a keyed stamp.
  */
 
-import { dirname, resolve as resolvePath } from 'node:path';
 import type { Diagnostic } from '../cli/diagnostics';
 import { analyzeDomWrites } from '../cli/dom-writes';
 import { resolveForwardEntries, unresolvedForwardDiagnostics, type ForwardEntry, type ForwardMatcher, type ForwardResolution } from '../cli/forward';
@@ -98,60 +97,81 @@ export function analyzeMacroProject(
   return { diagnostics, modules, stamps: deduped };
 }
 
-/** Resolves a module specifier written in `file` to the file it names, or undefined. */
-export type SpecifierResolver = (specifier: string, file: string) => string | undefined;
-
-/** A resolver that follows the program's own module resolution: `paths` aliases and `.js` specifiers included. */
-export const programResolver =
-  (ts: Ts, program: import('typescript').Program): SpecifierResolver =>
-  (specifier, file) =>
-    ts.resolveModuleName(specifier, file, program.getCompilerOptions(), ts.sys).resolvedModule?.resolvedFileName;
-
-const SCRIPT_EXTENSION = /\.([cm]?)jsx?$/;
-
-/** The files a relative specifier can name: as written, with a TS extension, or a `.js` one swapped for it. */
-const relativeTargets = (specifier: string, file: string): string[] => {
-  const target = resolvePath(dirname(file), specifier);
-  const swapped = SCRIPT_EXTENSION.test(target) ? [target.replace(SCRIPT_EXTENSION, '.$1ts'), target.replace(SCRIPT_EXTENSION, '.$1tsx')] : [];
-  return [target, `${target}.ts`, `${target}.tsx`, ...swapped];
+/**
+ * A module specifier written in `file`, resolved the way the compiler resolves
+ * it: through the program's own options when the module has one (`paths`
+ * aliases, a `.js` specifier naming its `.ts` source), and through the bundler
+ * rules otherwise. The answer is final - no spelling is guessed beside it.
+ */
+const resolveSpecifier = (ts: Ts, specifier: string, file: string, program: import('typescript').Program | undefined): string | undefined => {
+  const options = program?.getCompilerOptions() ?? {
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    allowJs: true,
+    jsx: ts.JsxEmit.Preserve,
+  };
+  return ts.resolveModuleName(specifier, file, options, ts.sys).resolvedModule?.resolvedFileName;
 };
 
 /**
- * The diagnostic when a module reaches the generated registry: an import, a
- * re-export, an `import x = require()`, or a dynamic `import()` / `require()`
- * of a string literal. Each specifier is resolved through `resolve` when the
- * module's program is known, and as a relative path otherwise.
+ * True when the compiler drops the statement from the emitted module: `import
+ * type`, `export type`, `import type x = require()`, and a named import or
+ * re-export whose every specifier is `type` - unless `verbatimModuleSyntax`
+ * keeps that last one as an import for its side effects.
  */
-export function importsRegistry(
+const erasedByCompiler = (ts: Ts, node: import('typescript').Node, verbatim: boolean): boolean => {
+  if (ts.isImportDeclaration(node)) {
+    const clause = node.importClause;
+    if (!clause) return false;
+    if (clause.isTypeOnly) return true;
+    const bindings = clause.namedBindings;
+    return !verbatim && !clause.name && bindings !== undefined && ts.isNamedImports(bindings) && bindings.elements.length > 0 && bindings.elements.every((element) => element.isTypeOnly);
+  }
+  if (ts.isExportDeclaration(node)) {
+    if (node.isTypeOnly) return true;
+    const clause = node.exportClause;
+    return !verbatim && clause !== undefined && ts.isNamedExports(clause) && clause.elements.length > 0 && clause.elements.every((element) => element.isTypeOnly);
+  }
+  return ts.isImportEqualsDeclaration(node) && node.isTypeOnly;
+};
+
+/**
+ * Where a module imports the generated registry, for the refusal a build
+ * raises when the bundler loads the registry itself: the first import,
+ * re-export, `import x = require()`, or `import()` / `require()` of a string
+ * literal that resolves to it and that the compiler keeps. It is a pointer,
+ * not the verdict: whether the registry ships is the bundler's call, so only
+ * the registry's own load fails a build.
+ */
+export function registryImportOf(
   ts: Ts,
   sourceFile: import('typescript').SourceFile,
   file: string,
   registryFile: string,
-  resolve?: SpecifierResolver,
+  program?: import('typescript').Program,
 ): Diagnostic | undefined {
-  const reaches = (specifier: string): boolean => {
-    const resolved = resolve?.(specifier, file);
-    if (resolved !== undefined && pathKey(resolved) === registryFile) return true;
-    return specifier.startsWith('.') && relativeTargets(specifier, file).some((target) => pathKey(target) === registryFile);
-  };
+  const verbatim = program?.getCompilerOptions().verbatimModuleSyntax === true;
   let found: import('typescript').Node | undefined;
   const visit = (node: import('typescript').Node): void => {
     if (found) return;
     let specifier: import('typescript').Expression | undefined;
-    // `import type`, `export type … from` and `import type x = require()` are erased: they reach nothing at run time.
-    if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) specifier = node.moduleSpecifier;
-    else if (ts.isExportDeclaration(node) && !node.isTypeOnly) specifier = node.moduleSpecifier;
-    else if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) specifier = node.moduleReference.expression;
-    else if (
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      if (!erasedByCompiler(ts, node, verbatim)) specifier = node.moduleSpecifier;
+    } else if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) {
+      specifier = node.moduleReference.expression;
+    } else if (
       ts.isCallExpression(node) &&
       node.arguments.length >= 1 &&
       (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
     ) {
       specifier = node.arguments[0];
     }
-    if (specifier && ts.isStringLiteralLike(specifier) && reaches(specifier.text)) {
-      found = node;
-      return;
+    if (specifier && ts.isStringLiteralLike(specifier)) {
+      const resolved = resolveSpecifier(ts, specifier.text, file, program);
+      if (resolved !== undefined && pathKey(resolved) === registryFile) {
+        found = node;
+        return;
+      }
     }
     ts.forEachChild(node, visit);
   };
@@ -161,7 +181,7 @@ export function importsRegistry(
   return {
     code: 'MACRO_REGISTRY_IMPORT',
     location: `${file}:${pos.line + 1}:${pos.character + 1}`,
-    message: 'the generated registry is a test artifact: app code must not import it, or the module that reads test IDs ships to production. Import it from your tests instead',
+    message: 'this import keeps the generated registry in the bundle: it is a test artifact, and app code that imports it ships the module that reads test IDs to production. Import it from your tests instead',
   };
 }
 

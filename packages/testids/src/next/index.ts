@@ -20,7 +20,9 @@
  *   and the browser bundle alike, so `omitTestIdAttribute` decides as the build
  *   did (the package is added to `transpilePackages`, or a server bundle would
  *   load it from `node_modules` and read the flag from the runtime environment);
- * - a module that imports the generated registry into a bundle is refused.
+ * - a build that bundles the generated registry is refused when the bundler
+ *   hands it to the loader, so an import the compiler erases never fails one;
+ *   Next.js's import trace names the module that brought it in.
  *
  * The analysis runs once: Next.js runs loaders in a pool of worker processes,
  * and a TypeScript program in each would multiply its memory by the pool. The
@@ -52,7 +54,7 @@ export interface NextTestIdsOptions {
    * `next build` strips) - the order the Vite and esbuild adapters use.
    */
   readonly lane?: 'strip' | 'keep';
-  /** Path of the generated module, relative to the project root, so an app import of it is refused. */
+  /** Path of the generated module, relative to the project root, so a build that bundles it is refused. */
   readonly registry?: string;
   /** Components that pass a stamp on to the one element they render, as `<module>#<export>`. */
   readonly forward?: readonly string[];
@@ -154,9 +156,9 @@ const serveEdits = (
   const project = createDevProject(ts, root, registry, forward, skip, seed);
   const handle = (file: string, code: string): { code: string | null; map: unknown; errors: Diagnostic[] } => {
     const judged = project.judge(file, code);
-    const result = transformModule(ts, file, code, strip, judged.entry, registry);
+    const result = transformModule(ts, file, code, strip, judged.entry);
     const errors = new Map<string, Diagnostic>();
-    for (const diagnostic of [...judged.diagnostics, ...result.errors, ...(result.refused ? [result.refused] : [])]) {
+    for (const diagnostic of [...judged.diagnostics, ...result.errors]) {
       errors.set(`${diagnostic.code}|${diagnostic.location}|${diagnostic.message}`, diagnostic);
     }
     return { code: result.code, map: result.map, errors: [...errors.values()] };
@@ -255,12 +257,11 @@ const prepare = async (
     if (analysis.diagnostics.length) throw failed(analysis.diagnostics);
     const files: Record<string, CachedModule> = {};
     for (const [file, entry] of analysis.modules) {
-      const result = transformModule(ts, file, entry.sourceFile.text, strip, entry, registry);
+      const result = transformModule(ts, file, entry.sourceFile.text, strip, entry);
       if (result.errors.length) throw failed(result.errors);
       files[file] = {
         hash: hashText(entry.sourceFile.text),
         ...(result.code === null ? {} : { code: result.code, map: result.map ?? undefined }),
-        ...(result.refused ? { refused: result.refused } : {}),
       };
     }
     writeJsonAtomic(cacheFile, { version: 1, build, key, files } satisfies TransformCache);

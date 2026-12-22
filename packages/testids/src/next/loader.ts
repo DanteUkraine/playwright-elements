@@ -72,7 +72,6 @@ function testIdsLoader(this: LoaderContext, source: string, inputMap?: unknown):
   if (file === options.registry) return done(failure([registryBundled(file)]));
   const cached = readTransformCache(options.cache)?.files[file];
   if (cached && cached.hash === hashText(source)) {
-    if (cached.refused) return done(failure([cached.refused]));
     if (cached.code === undefined) return done(null, source, inputMap);
     return done(null, cached.code, cached.map ?? undefined);
   }
@@ -93,9 +92,8 @@ function testIdsLoader(this: LoaderContext, source: string, inputMap?: unknown):
   void (async () => {
     const { loadTypescript } = await import('../cli/tsload');
     const { transformModule } = await import('./transform');
-    const result = transformModule(await loadTypescript(), file, source, options.strip, undefined, options.registry);
-    const errors = [...result.errors, ...(result.refused ? [result.refused] : [])];
-    if (errors.length) return done(failure(errors));
+    const result = transformModule(await loadTypescript(), file, source, options.strip, undefined);
+    if (result.errors.length) return done(failure(result.errors));
     return result.code === null ? done(null, source, inputMap) : done(null, result.code, result.map ?? undefined);
   })().catch((error: Error) => done(error));
 }
