@@ -267,9 +267,12 @@ test.describe('a tag typed as intrinsic element names is a DOM element', () => {
     expect(codes(`export function A<T extends string>({ as: Tag }: { as: T }) { return <Tag {...testIdProps('a.title')}>x</Tag>; }`)).toEqual(['MACRO_NON_DOM']);
   });
 
-  test('a union with a component in it, or a plain string, is not a tag name', () => {
+  test('a union with a component in it, a plain string or never is not a tag name', () => {
     expect(codes(`const Card = (p: object) => null;\nexport const A = ({ plain }: { plain: boolean }) => { const Tag = plain ? 'div' : Card; return <Tag {...testIdProps('a.root')} />; };`)).toEqual(['MACRO_NON_DOM']);
     expect(codes(`export const A = ({ tag: Tag }: { tag: string }) => <Tag {...testIdProps('a.root')} />;`)).toEqual(['MACRO_NON_DOM']);
+    // The checker types `never` as its own intrinsic, not as a union with no members.
+    expect(codes(`export const A = ({ tag: Tag }: { tag: never }) => <Tag {...testIdProps('a.root')} />;`)).toEqual(['MACRO_NON_DOM']);
+    expect(codes(`export function A<T extends never>({ as: Tag }: { as: T }) { return <Tag {...testIdProps('a.root')} />; }`)).toEqual(['MACRO_NON_DOM']);
   });
 
   test('without a checker the type is unknown, so the stamp is refused', () => {
