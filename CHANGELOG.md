@@ -44,19 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 🐛 Fixed
 
-- The esbuild adapter refused a module with a relative `import` of the generated registry even
-  when the compiler erased that import (`import type`, an import whose every name is a `type`, a
-  value import used only as a type) and the build never bundled the registry. It now refuses such
-  a module only in a build that bundles the registry: at the import, re-export or other path
-  esbuild followed from it, when esbuild resolves one, and otherwise when the build ends, at its
-  `import`, as 2.0.1 refused it. Every build 2.0.1 accepted still builds, and every build 2.0.1
-  refused for this rule that bundles the registry still fails. esbuild asks a plugin to resolve a
-  path only while it bundles and no plugin before it answered, so in a build with `bundle` off, or
-  with another plugin first, the module is refused when it loads, as 2.0.1 refused it.
 - One esbuild plugin instance in two builds at once (or two contexts) kept one build's state for
-  both: a build could rewrite a module by the other's analysis, and a build with `bundle` off
-  could take the other's decision to judge the registry by the paths esbuild follows, which a
-  build that does not bundle never reaches. Each build now keeps its own.
+  both: a build could rewrite a module by the other's analysis, and judge a registry import
+  against the other build's registry path, so a module that imports its own build's registry
+  loaded. Each build now keeps its own.
 - The esbuild adapter handed esbuild a rewritten module whose lines had moved (the runtime import
   added in the keeping lane, a multi-line stamp removed in the stripping one), and esbuild has no
   source map for it, so a location it reported there was off by a line or more. Every line now

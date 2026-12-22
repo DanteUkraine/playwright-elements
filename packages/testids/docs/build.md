@@ -99,27 +99,17 @@ the package never imports `esbuild` and never depends on it. On this lane the pl
 - rewrites each stamp: removed in a stripping build, `stampProps(...)` in a keeping build;
 - pins `omitTestIdAttribute` to the lane's decision;
 - hands esbuild each module it rewrites with every line where it was, so a line esbuild reports
-  in it (a path it cannot resolve, the refusal below) is the module's line; a column on a line the
-  adapter changed (the first, in a keeping build, which takes the runtime import) is not;
+  in it (a path it cannot resolve, for one) is the module's line; a column on a line the adapter
+  changed (the first, in a keeping build, which takes the runtime import) is not;
 - refuses a module that imports the generated module by a relative `import` (`import type`
-  included; the path as written, or with `.ts` or `.tsx`), as 2.0.1 refused it, in a build that
-  bundles the generated module (`MACRO_REGISTRY_IMPORT`). When esbuild resolves such a path from
-  that module, it places the error at the path it followed; when the generated module came in by
-  another path (a `.js` specifier, a `paths` alias, a glob, another module), the module is refused
-  when the build ends, at its `import`. esbuild resolves only the imports it keeps, so an import
-  the compiler erases brings nothing in (`import type`, and an import whose every name is a `type`
-  or is used only as a type, unless `verbatimModuleSyntax` keeps it): a module whose only path to
-  the generated module is such an import builds while nothing else bundles it. A module with no such
-  `import`, which reaches it only by a re-export, `import()`, `require()`, a `paths` alias, a glob
-  or a `.js` specifier, is not refused on this lane, as 2.0.1 did not refuse it; the Next.js
-  adapter refuses the module whatever brought it in. esbuild resolves paths only while it
-  bundles, and asks a plugin only when no plugin before it answered: in a build with `bundle`
-  off, or with another plugin before `testIdsPlugin()`, the module is refused when it loads, at
-  its `import`, as 2.0.1 refused it, whether esbuild keeps that import or not.
+  included) whose path, as written or with `.ts` or `.tsx`, is the generated module's, when it
+  loads and at that `import` (`MACRO_REGISTRY_IMPORT`): the modules 2.0.1 refused, whether esbuild
+  keeps the import or not. Any other route to the generated module builds on this lane, as in
+  2.0.1: a re-export, `import()`, `require()`, a `paths` alias, a glob, a `.js` specifier or a
+  directory index, for example. The Next.js adapter refuses the module whatever brought it in.
 
 The plugin judges what esbuild hands it, and esbuild hands a module to load to the first plugin
-that answers for it: put `testIdsPlugin()` before a plugin that loads the project's modules, and
-first of all to have the registry judged by the paths esbuild follows.
+that answers for it: put `testIdsPlugin()` before a plugin that loads the project's modules.
 
 Two checks stop at this boundary. The first is the artifact scan, which inspects Rollup's emitted
 chunks and HTML - esbuild does not hand them over in the same shape. If you need the same verdict,

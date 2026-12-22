@@ -17,7 +17,6 @@ import ts from 'typescript';
 import {
   testIdsPlugin,
   type EsbuildBuild,
-  type EsbuildEndResult,
   type EsbuildLoadResult,
   type EsbuildPlugin,
   type EsbuildPluginOptions,
@@ -32,47 +31,28 @@ interface Harness {
   readonly start: () => Promise<void>;
   readonly load: (file: string) => Promise<EsbuildLoadResult | null>;
   readonly resolve: (specifier: string, importer: string) => EsbuildResolveResult | null;
-  readonly end: () => EsbuildEndResult | null;
   readonly loaded: string[];
 }
 
 const dirs: string[] = [];
 
-/**
- * A fake esbuild build; `shared` runs a second build of one directory through one plugin instance,
- * and `withoutEnd` drops the end hook, as a build object typed for 2.0.1 has none.
- */
-const harness = (
-  options: EsbuildPluginOptions = {},
-  shared?: { readonly dir: string; readonly plugin: EsbuildPlugin; readonly bundle: boolean; readonly withoutEnd?: boolean },
-): Harness => {
-  const dir = shared?.dir ?? mkdtempSync(join(tmpdir(), 'pe-esbuild-'));
-  if (!shared) {
-    dirs.push(dir);
-    cpSync(FIXTURE, dir, { recursive: true });
-  }
+/** A fake esbuild build of a fresh copy of the fixture; `plugin` runs it through a plugin instance another build shares. */
+const harness = (options: EsbuildPluginOptions = {}, plugin: EsbuildPlugin = testIdsPlugin(options)): Harness => {
+  const dir = mkdtempSync(join(tmpdir(), 'pe-esbuild-'));
+  dirs.push(dir);
+  cpSync(FIXTURE, dir, { recursive: true });
   const loaded: string[] = [];
   let startHook: (() => Promise<void> | void) | undefined;
-  let endHook: (() => EsbuildEndResult | null) | undefined;
   let loadHook: ((args: { path: string }) => Promise<EsbuildLoadResult | null> | EsbuildLoadResult | null) | undefined;
   // esbuild consults a callback only when its filter matches, in the order the
   // plugin registered them; the harness has to do the same or the filters stop
   // being part of the contract under test.
   const resolveHooks: { filter: RegExp; callback: (args: { path: string; importer: string }) => EsbuildResolveResult | null }[] = [];
-  const plugin = shared?.plugin ?? testIdsPlugin(options);
-  // By default a bundling build with this plugin first: the one where esbuild hands it the paths to resolve.
   const build: EsbuildBuild = {
-    initialOptions: { absWorkingDir: dir, bundle: shared?.bundle ?? true, plugins: [plugin] },
+    initialOptions: { absWorkingDir: dir },
     onStart: (callback) => {
       startHook = callback;
     },
-    ...(shared?.withoutEnd
-      ? {}
-      : {
-          onEnd: (callback: () => EsbuildEndResult | null) => {
-            endHook = callback;
-          },
-        }),
     onLoad: (_options, callback) => {
       loadHook = callback;
     },
@@ -99,7 +79,6 @@ const harness = (
       }
       return null;
     },
-    end: () => endHook?.() ?? null,
   };
 };
 
@@ -211,36 +190,27 @@ const writeRegistry = (app: Harness, text = 'export const ids = {};\n'): string 
   return registry;
 };
 
-test('a module that imports the registry is refused when esbuild follows a path to it from that module, with no location of its own: esbuild places it at the import', async () => {
+test('a module that imports the registry is refused when it loads, at that import, `import type` included, as 2.0.1 refused it', async () => {
   const app = harness();
-  const registry = writeRegistry(app);
-  const reads = join(app.dir, 'src', 'reads.ts');
-  writeFileSync(reads, "export const before = 1;\nimport { ids } from './testIds/registry.generated';\n\nexport const header = ids.board.header;\n");
-  const typeOnly = join(app.dir, 'src', 'types.ts');
-  writeFileSync(typeOnly, "import type { ids } from './testIds/registry.generated';\nexport * from './testIds/registry.generated';\nexport type Ids = typeof ids;\n");
-  const reexport = join(app.dir, 'src', 'reexport.ts');
-  writeFileSync(reexport, "export * from './testIds/registry.generated';\n");
+  writeRegistry(app);
+  const sources: Record<string, string> = {
+    'reads.ts': "export const before = 1;\nimport { ids } from './testIds/registry.generated';\n\nexport const header = ids.board.header;\n",
+    'types.ts': "import type { ids } from './testIds/registry.generated';\nexport type Ids = typeof ids;\n",
+    'extension.ts': "import { ids } from './testIds/registry.generated.ts';\nexport const read = ids;\n",
+    'View.tsx': "import { ids } from './testIds/registry.generated';\nexport const View = () => <i title={ids.board.header} />;\n",
+  };
+  for (const [name, text] of Object.entries(sources)) writeFileSync(join(app.dir, 'src', name), text);
   await app.start();
-  await expect(app.load(reads)).resolves.toBeDefined();
-  await expect(app.load(typeOnly)).resolves.toBeDefined();
-  await expect(app.load(reexport)).resolves.toBeDefined();
-  const refusal =
-    '[playwright-elements/testids] macro build failed: [MACRO_REGISTRY_IMPORT] esbuild bundles the generated registry through this import, from a module that imports it: it is a test artifact, and app code that imports it ships the module that reads test IDs to production. Import it from your tests instead';
-  expect(() => app.resolve('./testIds/registry.generated', reads)).toThrow(refusal);
-  expect(() => app.resolve('./testIds/registry.generated.ts', reads)).toThrow(refusal);
-  // Named by where it resolves, not by how its text ends.
-  expect(() => app.resolve('./testIds/registry.generated.ts/.', reads)).toThrow(refusal);
-  // An `import type` counts, as in 2.0.1: the re-export beside it is what esbuild follows.
-  expect(() => app.resolve('./testIds/registry.generated', typeOnly)).toThrow(refusal);
-  // Not compared at resolution: another spelling, an alias, a bare path, and a module 2.0.1 did not refuse.
-  // One of the first three bringing the registry in is the end-of-build refusal's case.
-  expect(app.resolve('./testIds/registry.generated.js', reads)).toBeNull();
-  expect(app.resolve('@/testIds/registry.generated', reads)).toBeNull();
-  expect(app.resolve('testIds/registry.generated', reads)).toBeNull();
-  expect(app.resolve('./testIds/registry.generated', reexport)).toBeNull();
-  await expect(app.load(registry)).resolves.toBeDefined();
-  // Each importer was refused at a path already: the end of the build adds nothing.
-  expect(app.end()).toBeNull();
+  const seen: Record<string, string> = {};
+  for (const name of Object.keys(sources)) seen[name] = await app.load(join(app.dir, 'src', name)).then(() => 'loaded', (error: Error) => error.message);
+  const refusal = (name: string, at: string) =>
+    `[playwright-elements/testids] macro build failed:\n  ${pathKey(join(app.dir, 'src', name))}:${at} [MACRO_REGISTRY_IMPORT] the generated registry is a test artifact: app code must not import it, or the module that reads test IDs ships to production. Import it from your tests instead`;
+  expect(seen).toEqual({
+    'reads.ts': refusal('reads.ts', '2:1'),
+    'types.ts': refusal('types.ts', '1:1'),
+    'extension.ts': refusal('extension.ts', '1:1'),
+    'View.tsx': refusal('View.tsx', '1:1'),
+  });
 });
 
 test('the forwarding helper is pinned to the lane, not left to process.env', async () => {
@@ -449,121 +419,34 @@ test('a re-export, a dynamic import or a .js specifier of the registry builds, a
   }
 });
 
-const bundleEntry = async (app: Harness, plugins: NonNullable<import('esbuild').BuildOptions['plugins']>, extra: Pick<import('esbuild').BuildOptions, 'tsconfigRaw'> = {}) => {
+const bundleEntry = async (app: Harness, plugins: NonNullable<import('esbuild').BuildOptions['plugins']>) => {
   const { build } = await import('esbuild');
-  return build({ absWorkingDir: app.dir, entryPoints: ['src/entry.ts'], bundle: true, write: false, format: 'esm', platform: 'neutral', logLevel: 'silent', plugins, ...extra });
+  return build({ absWorkingDir: app.dir, entryPoints: ['src/entry.ts'], bundle: true, write: false, format: 'esm', platform: 'neutral', logLevel: 'silent', plugins });
 };
 
-/** `file:line` of each registry refusal, where esbuild placed it; none when the build passed. Any other failure is thrown. */
-const refusedAt = (bundle: Promise<unknown>): Promise<string[]> =>
+/** 'built', or where the registry refusal says the module imports it (`entry.ts:1:1`). Any other failure is thrown. */
+const outcomeOf = (bundle: Promise<unknown>): Promise<string> =>
   bundle.then(
-    () => [],
+    () => 'built',
     (failure: import('esbuild').BuildFailure) => {
-      const refusals = failure.errors.filter((error) => error.text.includes('[MACRO_REGISTRY_IMPORT]'));
-      if (!refusals.length) throw failure;
-      return refusals.map((error) => `${error.location?.file.replace(/\\/g, '/')}:${error.location?.line}`);
+      const at = /([\w.]+:\d+:\d+) \[MACRO_REGISTRY_IMPORT\] the generated registry is a test artifact/.exec(failure.errors[0]?.text ?? '');
+      if (failure.errors.length !== 1 || !at) throw failure;
+      return `refused at ${at[1]}`;
     },
   );
 
-test('one plugin instance in two builds judges each by its own options: the build that does not bundle refuses at load, whatever the other started with', async () => {
+test('one plugin instance in two builds of two projects judges each module against its own build\'s registry', async () => {
   const plugin = testIdsPlugin();
-  const bundled = harness({}, { dir: harness().dir, plugin, bundle: true });
-  const unbundled = harness({}, { dir: bundled.dir, plugin, bundle: false });
-  writeRegistry(bundled);
-  const reads = join(bundled.dir, 'src', 'reads.ts');
-  writeFileSync(reads, "import { ids } from './testIds/registry.generated';\nexport const read = ids;\n");
-  await unbundled.start();
-  await bundled.start();
-  await expect(unbundled.load(reads)).rejects.toThrow(/reads\.ts:1:1 \[MACRO_REGISTRY_IMPORT\] the generated registry is a test artifact/);
-  await expect(bundled.load(reads)).resolves.toBeNull();
-  expect(() => bundled.resolve('./testIds/registry.generated', reads)).toThrow('[MACRO_REGISTRY_IMPORT] esbuild bundles the generated registry through this import');
-});
-
-test('a build object without an end hook, as 2.0.1 typed one, gets 2.0.1\'s refusal when the module loads', async () => {
-  const plugin = testIdsPlugin();
-  const app = harness({}, { dir: harness().dir, plugin, bundle: true, withoutEnd: true });
-  writeRegistry(app);
-  const types = join(app.dir, 'src', 'types.ts');
-  writeFileSync(types, "import type { ids } from './testIds/registry.generated';\nexport type Ids = typeof ids;\n");
-  await app.start();
-  await expect(app.load(types)).rejects.toThrow(/types\.ts:1:1 \[MACRO_REGISTRY_IMPORT\] the generated registry is a test artifact/);
-});
-
-test('a module that imports the registry, in a build whose end finds the registry bundled, fails there at its import; with the registry not bundled it builds', async () => {
-  const app = harness();
-  const registry = writeRegistry(app);
-  const types = join(app.dir, 'src', 'types.ts');
-  writeFileSync(types, "export const before = 1;\nimport type { ids } from './testIds/registry.generated';\nexport type Ids = typeof ids;\n");
-  await app.start();
-  await app.load(types);
-  expect(app.end()).toBeNull();
-  await app.start();
-  await app.load(types);
-  await app.load(registry);
-  expect(app.end()).toEqual({
-    errors: [
-      {
-        text: '[playwright-elements/testids] macro build failed: [MACRO_REGISTRY_IMPORT] esbuild bundled the generated registry, and this module imports it: it is a test artifact, and app code that imports it ships the module that reads test IDs to production. Import it from your tests instead',
-        location: { file: 'src/types.ts', line: 2, column: 0 },
-      },
-    ],
-  });
-});
-
-test('a build that bundles the registry fails on each module that imports it, whatever path brought the registry in, at that import, as 2.0.1 refused it', async () => {
-  const typeImport = "import type { ids } from './testIds/registry.generated';\n";
-  // The modules under src/ each build writes.
-  const forms: Record<string, Record<string, string>> = {
-    'a .js specifier': { 'entry.ts': `${typeImport}export * from './testIds/registry.generated.js';\nexport type Ids = typeof ids;\n` },
-    'a .js side-effect import': { 'entry.ts': "import { type ids } from './testIds/registry.generated';\nimport './testIds/registry.generated.js';\nexport type Ids = typeof ids;\n" },
-    'a paths alias': { 'entry.ts': `${typeImport}export * from '@/testIds/registry.generated';\nexport type Ids = typeof ids;\n` },
-    'a baseUrl path': { 'entry.ts': `${typeImport}export * from 'testIds/registry.generated';\nexport type Ids = typeof ids;\n` },
-    'another module': { 'entry.ts': `${typeImport}export * from './other';\nexport type Ids = typeof ids;\n`, 'other.ts': "export * from '@/testIds/registry.generated';\n" },
-    'no other path': { 'entry.ts': `${typeImport}export type Ids = typeof ids;\nexport const read = 1;\n` },
-  };
-  const seen: Record<string, string[]> = {};
-  for (const [form, files] of Object.entries(forms)) {
-    const app = harness();
-    writeRegistry(app, "export const ids = { marker: 'REGISTRY_MARKER' };\n");
-    const tsconfig = join(app.dir, 'tsconfig.json');
-    const config = JSON.parse(readFileSync(tsconfig, 'utf8'));
-    writeFileSync(tsconfig, JSON.stringify({ ...config, compilerOptions: { ...config.compilerOptions, baseUrl: 'src', paths: { '@/*': ['*'] } } }));
-    for (const [name, text] of Object.entries(files)) writeFileSync(join(app.dir, 'src', name), text);
-    seen[form] = await refusedAt(bundleEntry(app, [testIdsPlugin()]));
+  const first = harness({}, plugin);
+  const second = harness({}, plugin);
+  for (const app of [first, second]) {
+    writeRegistry(app);
+    writeFileSync(join(app.dir, 'src', 'reads.ts'), "import { ids } from './testIds/registry.generated';\nexport const read = ids;\n");
   }
-  expect(seen).toEqual({
-    'a .js specifier': ['src/entry.ts:1'],
-    'a .js side-effect import': ['src/entry.ts:1'],
-    'a paths alias': ['src/entry.ts:1'],
-    'a baseUrl path': ['src/entry.ts:1'],
-    'another module': ['src/entry.ts:1'],
-    'no other path': [],
-  });
-});
-
-test('a real esbuild build refuses each module that imports the registry, whichever module brought the registry in first', async () => {
-  for (const order of [['./b', './c'], ['./c', './b']]) {
-    const app = harness();
-    writeRegistry(app, "export const ids = { marker: 'REGISTRY_MARKER' };\n");
-    writeFileSync(join(app.dir, 'src', 'b.ts'), "export * from './testIds/registry.generated';\n");
-    writeFileSync(join(app.dir, 'src', 'c.ts'), "import './c2';\n");
-    writeFileSync(join(app.dir, 'src', 'c2.ts'), "import './d';\n");
-    writeFileSync(join(app.dir, 'src', 'd.ts'), "import { ids } from './testIds/registry.generated';\nconsole.log(ids);\n");
-    writeFileSync(join(app.dir, 'src', 'entry.ts'), order.map((path) => `export * from '${path}';\n`).join(''));
-    expect(await refusedAt(bundleEntry(app, [testIdsPlugin()])), order.join(' ')).toEqual(['src/d.ts:1']);
-  }
-});
-
-test('a real esbuild build that another module brings the registry into refuses a module whose import esbuild drops at that import, as 2.0.1 refused it, and no other', async () => {
-  const app = harness();
-  writeRegistry(app, "export const ids = { marker: 'REGISTRY_MARKER' };\n");
-  writeFileSync(join(app.dir, 'src', 'a.ts'), "import { ids } from './testIds/registry.generated';\nexport type Ids = typeof ids;\nexport const read = 1;\n");
-  writeFileSync(join(app.dir, 'src', 'b.ts'), "export * from './testIds/registry.generated';\n");
-  writeFileSync(join(app.dir, 'src', 'entry.ts'), "export * from './a';\nexport * from './b';\n");
-  // b has no import of the registry, so 2.0.1 did not refuse it either.
-  expect(await refusedAt(bundleEntry(app, [testIdsPlugin()]))).toEqual(['src/a.ts:1']);
-  writeFileSync(join(app.dir, 'src', 'entry.ts'), "export * from './a';\n");
-  expect((await bundleEntry(app, [testIdsPlugin()])).outputFiles[0].text).not.toContain('REGISTRY_MARKER');
+  await first.start();
+  await second.start();
+  await expect(first.load(join(first.dir, 'src', 'reads.ts'))).rejects.toThrow(`${pathKey(join(first.dir, 'src', 'reads.ts'))}:1:1 [MACRO_REGISTRY_IMPORT]`);
+  await expect(second.load(join(second.dir, 'src', 'reads.ts'))).rejects.toThrow(`${pathKey(join(second.dir, 'src', 'reads.ts'))}:1:1 [MACRO_REGISTRY_IMPORT]`);
 });
 
 test('a plugin reused for a later build judges that build by its own modules', async () => {
@@ -571,23 +454,12 @@ test('a plugin reused for a later build judges that build by its own modules', a
   writeRegistry(app, "export const ids = { marker: 'REGISTRY_MARKER' };\n");
   const plugin = testIdsPlugin();
   writeFileSync(join(app.dir, 'src', 'entry.ts'), "import { ids } from './testIds/registry.generated';\nconsole.log(ids);\n");
-  expect(await refusedAt(bundleEntry(app, [plugin]))).toEqual(['src/entry.ts:1']);
+  expect(await outcomeOf(bundleEntry(app, [plugin]))).toBe('refused at entry.ts:1:1');
   writeFileSync(join(app.dir, 'src', 'entry.ts'), "export * from './testIds/registry.generated';\n");
   expect((await bundleEntry(app, [plugin])).outputFiles[0].text).toContain('REGISTRY_MARKER');
 });
 
-test('a real esbuild build keeps or drops an import by the compiler options esbuild reads, tsconfigRaw included', async () => {
-  const app = harness();
-  writeRegistry(app, "export const ids = { marker: 'REGISTRY_MARKER' };\nconsole.log('REGISTRY_MARKER');\n");
-  writeFileSync(join(app.dir, 'src', 'entry.ts'), "import { type ids } from './testIds/registry.generated';\nexport type Ids = typeof ids;\nexport const read = 1;\n");
-  const verbatim = { tsconfigRaw: { compilerOptions: { verbatimModuleSyntax: true } } };
-  expect((await bundleEntry(app, [], verbatim)).outputFiles[0].text).toContain('REGISTRY_MARKER');
-  expect(await refusedAt(bundleEntry(app, [testIdsPlugin()], verbatim))).toEqual(['src/entry.ts:1']);
-  expect((await bundleEntry(app, [testIdsPlugin()])).outputFiles[0].text).not.toContain('REGISTRY_MARKER');
-});
-
-test('a real esbuild build fails exactly when a relative import esbuild keeps brings the registry in, under either verbatimModuleSyntax', async () => {
-  const { build } = await import('esbuild');
+test('a real esbuild build refuses exactly the modules 2.0.1 refused, whether esbuild keeps their import or not, under either verbatimModuleSyntax', async () => {
   const forms: Record<string, string> = {
     value: "import { ids } from './testIds/registry.generated';\nexport const read = ids;\n",
     'js-extension': "import { ids } from './testIds/registry.generated.js';\nexport const read = ids;\n",
@@ -599,7 +471,7 @@ test('a real esbuild build fails exactly when a relative import esbuild keeps br
     'inline-type': "import { type ids } from './testIds/registry.generated';\nexport type Ids = typeof ids;\nexport const read = 1;\n",
     'value-as-type': "import { ids } from './testIds/registry.generated';\nexport type Ids = typeof ids;\nexport const read = 1;\n",
   };
-  const seen: Record<string, { shipped: boolean; named: boolean }> = {};
+  const seen: Record<string, { shipped: boolean; outcome: string }> = {};
   for (const [setting, verbatim] of [['default', false], ['verbatim', true]] as const) {
     for (const [form, source] of Object.entries(forms)) {
       const app = harness();
@@ -608,89 +480,65 @@ test('a real esbuild build fails exactly when a relative import esbuild keeps br
       const project = JSON.parse(readFileSync(tsconfig, 'utf8')) as { compilerOptions: Record<string, unknown> };
       writeFileSync(tsconfig, JSON.stringify({ ...project, compilerOptions: { ...project.compilerOptions, verbatimModuleSyntax: verbatim } }));
       writeFileSync(join(app.dir, 'src', 'entry.ts'), source);
-      const bundle = (plugins: Parameters<typeof build>[0]['plugins']) =>
-        build({ absWorkingDir: app.dir, entryPoints: ['src/entry.ts'], bundle: true, write: false, format: 'esm', platform: 'neutral', logLevel: 'silent', plugins });
       // Without the plugin, the bundle itself says whether the registry ships.
-      const shipped = (await bundle([])).outputFiles[0].text.includes('REGISTRY_MARKER');
-      const at = await refusedAt(bundle([testIdsPlugin()]));
-      seen[`${setting} ${form}`] = { shipped, named: at.join() === 'src/entry.ts:1' };
+      const shipped = (await bundleEntry(app, [])).outputFiles[0].text.includes('REGISTRY_MARKER');
+      seen[`${setting} ${form}`] = { shipped, outcome: await outcomeOf(bundleEntry(app, [testIdsPlugin()])) };
     }
   }
-  // Refused: a relative import 2.0.1 refused too, and only when the bundle carries the registry.
-  // Built: what 2.0.1 built (another route to the registry), and an import the compiler erases.
-  const refused = { shipped: true, named: true };
-  const builtAs201 = { shipped: true, named: false };
-  const erased = { shipped: false, named: false };
+  // Refused: a relative `import` of the registry, kept or erased. Built: another route to it, as in 2.0.1.
+  const refused = (shipped: boolean) => ({ shipped, outcome: 'refused at entry.ts:1:1' });
+  const built = { shipped: true, outcome: 'built' };
+  const erased = { shipped: false, outcome: 'built' };
   expect(seen).toEqual({
-    'default value': refused,
-    'default js-extension': builtAs201,
-    'default side-effect': refused,
-    'default reexport': builtAs201,
-    'default dynamic': builtAs201,
-    'default import-type': erased,
+    'default value': refused(true),
+    'default js-extension': built,
+    'default side-effect': refused(true),
+    'default reexport': built,
+    'default dynamic': built,
+    'default import-type': refused(false),
     'default export-type': erased,
-    'default inline-type': erased,
-    'default value-as-type': erased,
-    'verbatim value': refused,
-    'verbatim js-extension': builtAs201,
-    'verbatim side-effect': refused,
-    'verbatim reexport': builtAs201,
-    'verbatim dynamic': builtAs201,
-    'verbatim import-type': erased,
+    'default inline-type': refused(false),
+    'default value-as-type': refused(false),
+    'verbatim value': refused(true),
+    'verbatim js-extension': built,
+    'verbatim side-effect': refused(true),
+    'verbatim reexport': built,
+    'verbatim dynamic': built,
+    'verbatim import-type': refused(false),
     'verbatim export-type': erased,
-    'verbatim inline-type': refused,
-    'verbatim value-as-type': refused,
+    'verbatim inline-type': refused(true),
+    'verbatim value-as-type': refused(true),
   });
 });
 
-test('a real esbuild build places the refusal at the path esbuild followed, never at an import it dropped', async () => {
-  // Line 1 is erased under esbuild's default semantics; line 2 brings the registry in.
-  const sources: Record<string, string> = {
-    'another spelling': "import { type ids } from './testIds/registry.generated';\nimport './testIds/registry.generated.ts';\nexport type Ids = typeof ids;\n",
-    'the same spelling': "import { type ids } from './testIds/registry.generated';\nimport './testIds/registry.generated';\nexport type Ids = typeof ids;\n",
-    're-export': "import { type ids } from './testIds/registry.generated';\nexport { ids as shipped } from './testIds/registry.generated';\nexport type Ids = typeof ids;\n",
-    'import type, then a re-export': "import type { ids } from './testIds/registry.generated';\nexport * from './testIds/registry.generated';\nexport type Ids = typeof ids;\n",
-  };
-  const seen: Record<string, { shipped: boolean; at: string[] }> = {};
-  for (const [name, source] of Object.entries(sources)) {
-    const app = harness();
-    writeRegistry(app, "export const ids = { marker: 'REGISTRY_MARKER' };\nconsole.log('REGISTRY_MARKER');\n");
-    writeFileSync(join(app.dir, 'src', 'entry.ts'), source);
-    seen[name] = {
-      shipped: (await bundleEntry(app, [])).outputFiles[0].text.includes('REGISTRY_MARKER'),
-      at: await refusedAt(bundleEntry(app, [testIdsPlugin()])),
-    };
-  }
-  const followed = { shipped: true, at: ['src/entry.ts:2'] };
-  expect(seen).toEqual({ 'another spelling': followed, 'the same spelling': followed, 're-export': followed, 'import type, then a re-export': followed });
-});
-
-test('in a module the plugin rewrote, the refusal is placed at the line of the path esbuild followed, in either lane', async () => {
+test('in a module the plugin rewrote, esbuild reports its own error at the module\'s line, in either lane', async () => {
   const rewritten = [
-    "import type { ids } from './testIds/registry.generated';",
     "import { h } from './h';",
     'export const View = () => (',
     '  <header',
     "    {...testIdProps('board.title')}",
     '  >Board</header>',
     ');',
-    "export { ids as shipped } from './testIds/registry.generated';",
-    'export type Ids = typeof ids;',
+    "export * from './missing';",
     '',
   ].join('\n');
   const seen: Record<string, string[]> = {};
   for (const lane of ['strip', 'keep'] as const) {
     const app = harness();
-    writeRegistry(app, "export const ids = { marker: 'REGISTRY_MARKER' };\n");
     writeFileSync(join(app.dir, 'src', 'rewritten.tsx'), rewritten);
     writeFileSync(join(app.dir, 'src', 'entry.ts'), "export * from './rewritten';\n");
-    seen[lane] = await refusedAt(bundleEntry(app, [testIdsPlugin({ lane })]));
+    seen[lane] = await bundleEntry(app, [testIdsPlugin({ lane })]).then(
+      () => [],
+      (failure: import('esbuild').BuildFailure) =>
+        failure.errors.filter((error) => error.text.includes('./missing')).map((error) => `${error.location?.file.replace(/\\/g, '/')}:${error.location?.line} ${error.text}`),
+    );
   }
-  // The strip lane removes the stamp and its line break; the keep lane adds the runtime import.
-  expect(seen).toEqual({ strip: ['src/rewritten.tsx:8'], keep: ['src/rewritten.tsx:8'] });
+  // The strip lane removes the stamp and its line break; the keep lane adds the runtime import (which a fixture copy cannot resolve).
+  const unresolved = ['src/rewritten.tsx:7 Could not resolve "./missing"'];
+  expect(seen).toEqual({ strip: unresolved, keep: unresolved });
 });
 
-test('where esbuild may not hand the plugin the path, a module that imports the registry is refused when it loads, as 2.0.1 refused it', async () => {
+test('a module that imports the registry is refused when it loads whatever the build options and the plugins before this one, as 2.0.1 refused it', async () => {
   const { build } = await import('esbuild');
   // Resolves every relative path itself, so esbuild never asks a later plugin.
   const resolver = {
@@ -701,6 +549,7 @@ test('where esbuild may not hand the plugin the path, a module that imports the 
   };
   const inert = { name: 'inert', setup() {} };
   const settings: Record<string, (app: Harness) => Promise<unknown>> = {
+    bundling: (app) => bundleEntry(app, [testIdsPlugin()]),
     'not bundling': (app) => build({ absWorkingDir: app.dir, entryPoints: ['src/entry.ts'], bundle: false, write: false, logLevel: 'silent', plugins: [testIdsPlugin()] }),
     'a resolver first': (app) => bundleEntry(app, [resolver, testIdsPlugin()]),
     'another plugin first': (app) => bundleEntry(app, [inert, testIdsPlugin()]),
@@ -716,15 +565,7 @@ test('where esbuild may not hand the plugin the path, a module that imports the 
       const app = harness();
       writeRegistry(app, "export const ids = { marker: 'REGISTRY_MARKER' };\n");
       writeFileSync(join(app.dir, 'src', 'entry.ts'), source);
-      seen[`${setting}: ${form}`] = await run(app).then(
-        () => 'built',
-        (failure: import('esbuild').BuildFailure) => {
-          const [error] = failure.errors;
-          const at = /([\w.]+:\d+:\d+) \[MACRO_REGISTRY_IMPORT\] the generated registry is a test artifact/.exec(error.text);
-          if (!at) throw failure;
-          return `refused at ${at[1]}`;
-        },
-      );
+      seen[`${setting}: ${form}`] = await outcomeOf(run(app));
     }
   }
   const asIn201 = { value: 'refused at entry.ts:1:1', 'import type': 'refused at entry.ts:1:1', none: 'built' };
