@@ -566,6 +566,16 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     }
   });
 
+  test('a module the project does not include is refused an opaque spread on a tag it imports while forward names a forwarder, and served as before without one', async () => {
+    const root = project({ 'page.tsx': PAGE, 'Link.tsx': 'export const Link = (props: Record<string, unknown>) => null;\n' });
+    const outside = join(dirname(root), `${root.split(/[\\/]/).pop()}-outside.tsx`);
+    const spread = "import { Link } from './elsewhere/Link';\nexport const A = (rest: object) => <Link {...rest} />;\n";
+    const served = async (forward: string[]): Promise<Call> =>
+      load(outside, spread, ours((await withTestIds({}, { root, forward })(DEV, {})).turbopack!.rules!, '*.tsx')[0].loaders[0].options);
+    expect((await served(['./Link#Link'])).error?.message).toMatch(/outside\.tsx:2:\d+ \[UNSAFE_SPREAD\] Link is imported/);
+    expect(await served([])).toEqual({ error: null, content: spread });
+  });
+
   test('a config evaluated again with another forward list is served with that list, and the server it replaces closes', async () => {
     const link = (name: string) => `export const ${name} = (props: Record<string, unknown>) => null;\n`;
     const root = project({ 'page.tsx': PAGE, 'LinkA.tsx': link('LinkA'), 'LinkB.tsx': link('LinkB') });

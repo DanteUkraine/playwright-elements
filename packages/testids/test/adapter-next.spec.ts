@@ -359,6 +359,46 @@ test('a stamp in a module no tsconfig includes fails the build', () => {
   expect(built.stderr + built.stdout).toMatch(/outside\/Badge\.tsx:1:\d+ \[MACRO_OUT_OF_PROJECT\]/);
 });
 
+test('an opaque spread on next/link in a module no tsconfig includes fails the build with either bundler; with its props enumerated, no caller ID reaches the page', async () => {
+  test.setTimeout(480_000);
+  const app = fixture();
+  const tsconfig = join(app.dir, 'tsconfig.json');
+  const project = JSON.parse(readFileSync(tsconfig, 'utf8')) as { exclude: string[] };
+  writeFileSync(tsconfig, JSON.stringify({ ...project, exclude: [...project.exclude, 'outside'] }));
+  mkdirSync(join(app.dir, 'outside'));
+  const outside = join(app.dir, 'outside', 'Outside.tsx');
+  const component = (spread: string): string =>
+    `import Link from 'next/link';\n\nexport function Outside({ rest }: { rest: Record<string, string> }) {\n  return <Link href="/other" ${spread}>Outside</Link>;\n}\n`;
+  writeFileSync(outside, component('{...rest}'));
+  const page = join(app.dir, 'app', 'page.tsx');
+  writeFileSync(
+    page,
+    `import { Outside } from '../outside/Outside';\n${readFileSync(page, 'utf8').replace(
+      '<Lane level={2} />',
+      "<Lane level={2} />\n      <Outside rest={{ 'data-testid': 'caller-outside', title: 'outside-title' }} />",
+    )}`,
+  );
+  for (const bundler of ['turbopack', 'webpack'] as const) {
+    const built = build(app.dir, bundler);
+    expect(built.status, bundler).not.toBe(0);
+    expect(built.stderr + built.stdout, bundler).toMatch(/outside\/Outside\.tsx:4:\d+ \[UNSAFE_SPREAD\] Link is imported/);
+  }
+  writeFileSync(outside, component('{...{ title: rest.title }}'));
+  for (const bundler of ['turbopack', 'webpack'] as const) {
+    const built = build(app.dir, bundler);
+    expect(built.status, `${bundler}\n${built.stderr}${built.stdout}`).toBe(0);
+    const server = await serve(app.dir, 'start');
+    try {
+      const html = await (await fetch(server.url)).text();
+      // The caller's props did reach the page: only the ID is absent.
+      expect(html, bundler).toMatch(/<a title="outside-title" href="\/other">Outside<\/a>/);
+      expect(html, bundler).not.toContain('caller-outside');
+    } finally {
+      await stop(server.child);
+    }
+  }
+});
+
 // `next dev` runs Turbopack unless told otherwise; webpack's dev compiler reaches the loader on its own path.
 for (const [bundler, flags] of [['turbopack', []], ['webpack', ['--webpack']]] as const) {
   test(`next dev with ${bundler} keeps the IDs, and an edit is held to the same rules before it renders`, async () => {

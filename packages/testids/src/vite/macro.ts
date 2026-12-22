@@ -21,7 +21,7 @@
 
 import { DEFAULT_TEST_ID_ATTRIBUTE } from '../attribute';
 import type { Diagnostic } from '../cli/diagnostics';
-import type { ForwardMatcher } from '../cli/forward';
+import type { ModuleForward } from '../cli/forward';
 import { analyzeStamps, isForwardHelperSymbol, FORWARD_HELPER_NAME, type StampRecord } from '../cli/stamps';
 import type { Ts } from '../cli/tsload';
 
@@ -171,7 +171,7 @@ export function transformMacroModule(
   sourceFile: import('typescript').SourceFile,
   checker: import('typescript').TypeChecker | undefined,
   inProject = true,
-  forward?: ForwardMatcher,
+  forward?: ModuleForward,
 ): MacroTransformResult {
   const analysis = analyzeStamps(ts, sourceFile, checker, file, attribute, forward);
   const errors = [...analysis.diagnostics];

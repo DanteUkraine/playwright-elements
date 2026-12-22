@@ -1306,7 +1306,8 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     // — an unverified key is never accepted silently — and a stamp in a file no
     // tsconfig includes cannot be in the registry at all.
     const checker = current?.checker;
-    const result = transformMacroModule(tsModule, code, file, attribute, strip, sourceFile, checker, current !== undefined, current?.forward);
+    const forward = current?.forward ?? (forwardEntries.entries.length ? 'unread' : undefined);
+    const result = transformMacroModule(tsModule, code, file, attribute, strip, sourceFile, checker, current !== undefined, forward);
     macroAnalyzed.add(file);
     if (result.errors.length) {
       ctx.error('[playwright-elements/testids] macro build failed:\n' + formatMacroDiagnostics(result.errors));

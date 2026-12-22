@@ -19,6 +19,7 @@ export interface ModuleResult {
 /**
  * `entry` is the module as the project analysis read it, when its text is the
  * text in `code`; without it the module is judged as one no tsconfig includes.
+ * `forwarding`: the build names forwarding components.
  */
 export function transformModule(
   ts: Ts,
@@ -26,10 +27,12 @@ export function transformModule(
   code: string,
   strip: boolean,
   entry: ProjectModule | undefined,
+  forwarding: boolean,
 ): ModuleResult {
   if (isMacroModuleId(file)) {
     const sourceFile = entry ? entry.sourceFile : parseJsxModule(ts, file, code);
-    const result = transformMacroModule(ts, code, file, MACRO_DEFAULT_ATTRIBUTE, strip, sourceFile, entry?.checker, entry !== undefined, entry?.forward);
+    const forward = entry ? entry.forward : forwarding ? 'unread' : undefined;
+    const result = transformMacroModule(ts, code, file, MACRO_DEFAULT_ATTRIBUTE, strip, sourceFile, entry?.checker, entry !== undefined, forward);
     const map = result.code === null ? null : lineShiftMap(code, result.code, result.edits ?? [], file);
     return { code: result.code, map, errors: result.errors };
   }

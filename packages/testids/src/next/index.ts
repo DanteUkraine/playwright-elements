@@ -163,7 +163,7 @@ const serveEdits = (
   const project = createDevProject(ts, root, registry, forward, skip, seed);
   const handle = (file: string, code: string): { code: string | null; map: unknown; errors: Diagnostic[] } => {
     const judged = project.judge(file, code);
-    const result = transformModule(ts, file, code, strip, judged.entry);
+    const result = transformModule(ts, file, code, strip, judged.entry, forward.length > 0);
     const errors = new Map<string, Diagnostic>();
     for (const diagnostic of [...judged.diagnostics, ...result.errors]) {
       errors.set(`${diagnostic.code}|${diagnostic.location}|${diagnostic.message}`, diagnostic);
@@ -238,6 +238,7 @@ const prepare = async (
   const skip = (file: string): boolean => pathKey(file).startsWith(generated);
   const lane = strip ? 'strip' : 'keep';
   const cacheFile = join(cacheDir, `${lane}.json`);
+  const forwarding = forward.length > 0;
   // Next.js evaluates the config in more than one process of one build, each
   // forked from the first: they inherit its mark and reuse its analysis. A new
   // build analyses again, since the analysis also read what no key here names
@@ -264,7 +265,7 @@ const prepare = async (
     if (analysis.diagnostics.length) throw failed(analysis.diagnostics);
     const files: Record<string, CachedModule> = {};
     for (const [file, entry] of analysis.modules) {
-      const result = transformModule(ts, file, entry.sourceFile.text, strip, entry);
+      const result = transformModule(ts, file, entry.sourceFile.text, strip, entry, forwarding);
       if (result.errors.length) throw failed(result.errors);
       files[file] = {
         hash: hashText(entry.sourceFile.text),
@@ -273,7 +274,7 @@ const prepare = async (
     }
     writeJsonAtomic(cacheFile, { version: 1, build, key, files } satisfies TransformCache);
   }
-  if (!dev) return { options: { kind: 'module', strip, cache: cacheFile, registry } };
+  if (!dev) return { options: { kind: 'module', strip, cache: cacheFile, registry, forwarding } };
   const addressFile = join(cacheDir, `${lane}.server.json`);
   const config = JSON.stringify({ root, registry, strip, forward: forward.map((entry) => entry.spelled) });
   const running = servers.get(addressFile);
@@ -288,7 +289,7 @@ const prepare = async (
     servers.set(addressFile, { config, started });
   }
   await servers.get(addressFile)!.started;
-  return { options: { kind: 'module', strip, cache: cacheFile, registry, server: addressFile } };
+  return { options: { kind: 'module', strip, cache: cacheFile, registry, forwarding, server: addressFile } };
 };
 
 /**

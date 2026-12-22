@@ -233,7 +233,7 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
             sourceFile,
             current?.checker,
             current !== undefined,
-            current?.forward,
+            current?.forward ?? (forwardEntries.entries.length ? 'unread' : undefined),
           );
           if (result.errors.length) {
             throw new Error(`[playwright-elements/testids] macro build failed:\n${format(result.errors)}`);

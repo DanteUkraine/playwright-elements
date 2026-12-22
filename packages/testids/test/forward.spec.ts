@@ -205,6 +205,72 @@ test.describe('UNRESOLVED_FORWARD', () => {
   });
 });
 
+test.describe('in a module no tsconfig includes, while the build names forwarders', () => {
+  /** Analyzes the module as an adapter does when no program read it: parsed, with no checker. */
+  const outside = (body: string, forward?: 'unread') => {
+    const file = '/virtual/outside/Outside.tsx';
+    const sourceFile = ts.createSourceFile(file, body, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    return analyzeStamps(ts, sourceFile, undefined, file, 'data-testid', forward).diagnostics;
+  };
+  const codes = (body: string, forward?: 'unread'): string[] => outside(body, forward).map((diagnostic) => diagnostic.code);
+  const spreadOn = (imports: string, tag: string): string => `${imports}\nexport const A = (rest: { href?: string }) => <${tag} {...rest} />;\n`;
+
+  test('an opaque spread on a tag the module imports is refused, however the import binds the name', () => {
+    const bound = {
+      default: spreadOn("import Link from 'next/link';", 'Link'),
+      named: spreadOn("import { type Props, NavLink } from '../src/ui';", 'NavLink'),
+      renamed: spreadOn("import { Link as L } from '../src/ui';", 'L'),
+      namespace: spreadOn("import * as UI from '../src/ui';", 'UI.Link'),
+      lowercaseNamespace: spreadOn("import * as ui from '../src/ui';", 'ui.nav.Link'),
+      defaultAndNamed: spreadOn("import UI, { Other } from '../src/ui';", 'UI.Link'),
+      importEquals: spreadOn("import L = require('../src/ui');", 'L'),
+    };
+    const verdicts = Object.fromEntries(Object.entries(bound).map(([name, body]) => [name, codes(body, 'unread')]));
+    expect(verdicts).toEqual(Object.fromEntries(Object.keys(bound).map((name) => [name, ['UNSAFE_SPREAD']])));
+  });
+
+  test('the refusal says why a component is judged, and offers what works where no program reads the module', () => {
+    const [refusal] = outside(spreadOn("import Link from 'next/link';", 'Link'), 'unread');
+    expect(refusal.location).toBe('/virtual/outside/Outside.tsx:2:57');
+    expect(refusal.message).toMatch(
+      /^Link is imported, and this module is outside every tsconfig the build analyzed, so whether it is a component named in `forward` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's "data-testid"\. /,
+    );
+    expect(refusal.message).toContain('Enumerate the props the element needs ({...{ id: props.id }}), or add "Outside.tsx" to the "include" of a tsconfig');
+  });
+
+  test('a tag the module declares or copies, a type-only import and a spread it can read are judged as in an analysed module', () => {
+    const judged = {
+      declared: spreadOn('const Local = (props: object) => <i />;', 'Local'),
+      // As in an analysed module: a const that copies the import is another component.
+      copied: spreadOn("import Link from 'next/link';\nconst Copy = Link;", 'Copy'),
+      typeOnly: spreadOn("import type { Link } from '../src/ui';", 'Link'),
+      typeOnlySpecifier: spreadOn("import { type Link } from '../src/ui';", 'Link'),
+      importedElsewhere: spreadOn("import { Other } from '../src/ui';", 'Link'),
+      enumerated: "import Link from 'next/link';\nexport const A = (rest: { href?: string }) => <Link {...{ href: rest.href }} />;\n",
+    };
+    expect(Object.fromEntries(Object.entries(judged).map(([name, body]) => [name, codes(body, 'unread')]))).toEqual(
+      Object.fromEntries(Object.keys(judged).map((name) => [name, []])),
+    );
+    // A key the analysis can read is refused on any element, as it always was.
+    expect(codes("import Link from 'next/link';\nexport const A = () => <Link {...{ 'data-testid': 'x' }} />;\n", 'unread')).toEqual(['RAW_ATTRIBUTE']);
+  });
+
+  test('without forwarders the module is judged as 2.0.1 judged it, and no forwarder admits a stamp there', () => {
+    const imported = spreadOn("import Link from 'next/link';", 'Link');
+    expect(codes(imported)).toEqual([]);
+    // A plain lowercase tag is judged the same either way.
+    const host = spreadOn('', 'a');
+    expect(codes(host)).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(host, 'unread')).toEqual(['UNSAFE_SPREAD']);
+    // Lowercase is the host element even when the module imports the name, and is judged as one.
+    const [importedHost] = outside(spreadOn("import a from '../src/ui';", 'a'), 'unread');
+    expect(importedHost.code).toBe('UNSAFE_SPREAD');
+    expect(importedHost.message).not.toContain('is imported');
+    // What cannot be resolved is no forwarder: a stamp on the imported tag is still MACRO_NON_DOM.
+    expect(codes("import Link from 'next/link';\nexport const A = () => <Link {...testIdProps('nav.home')} />;\n", 'unread')).toEqual(['MACRO_NON_DOM']);
+  });
+});
+
 test('a relative entry is resolved from the tsconfig directory by the CLI and by every adapter, whatever directory the bundler runs from', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-forward-')));
   dirs.push(dir);
@@ -245,4 +311,62 @@ test('a relative entry is resolved from the tsconfig directory by the CLI and by
   const { withTestIds } = lib('next/index.js') as typeof import('../lib/next/index');
   await expect(withTestIds({}, { forward: [entry], root: bundlerRoot })('phase-production-build', {})).resolves.toBeDefined();
   delete process.env.PE_TESTIDS_NEXT_BUILD;
+});
+
+test('every adapter judges a module no tsconfig includes by its forward entries: refused while they name a forwarder, as 2.0.1 judged it without', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-forward-')));
+  dirs.push(dir);
+  write(dir, {
+    'tsconfig.json': JSON.stringify({ compilerOptions: { jsx: 'preserve', strict: true, types: [] }, include: ['src'] }),
+    'src/globals.d.ts': 'declare function testIdProps(path: string, key?: string): Record<string, string>;\n',
+    'src/ui/NavLink.tsx': 'export const NavLink = (props: { href?: string }) => <a href={props.href} />;\n',
+    'outside/Outside.tsx': "import { NavLink } from '../src/ui/NavLink';\nexport const Outside = (rest: { href?: string }) => <NavLink {...rest} />;\n",
+  });
+  const outside = join(dir, 'outside', 'Outside.tsx');
+  const code = readFileSync(outside, 'utf8');
+  const refusal = /outside[\\/]Outside\.tsx:2:\d+ \[UNSAFE_SPREAD\] NavLink is imported/;
+  const lib = (path: string) => require(join(__dirname, '..', 'lib', path));
+
+  const { testIdsPlugin: esbuildPlugin } = lib('esbuild/index.js') as typeof import('../lib/esbuild/index');
+  const esbuild = async (forward: string[]): Promise<unknown> => {
+    let start: (() => Promise<void> | void) | undefined;
+    let load: ((args: { path: string }) => unknown) | undefined;
+    esbuildPlugin({ forward }).setup({
+      initialOptions: { absWorkingDir: dir },
+      onStart: (callback: () => Promise<void> | void) => (start = callback),
+      onLoad: (_options: unknown, callback: (args: { path: string }) => unknown) => (load = callback),
+      onResolve: () => undefined,
+    } as never);
+    await start!();
+    return load!({ path: outside });
+  };
+
+  const { testIdsPlugin: vitePlugin } = lib('vite/index.js') as typeof import('../lib/vite/index');
+  const vite = async (forward: string[]): Promise<unknown> => {
+    const plugin = vitePlugin({ forward });
+    const context = { error: (message: unknown): never => { throw new Error(String(message)); } } as unknown as ThisParameterType<typeof plugin.buildStart>;
+    plugin.apply({ root: dir, command: 'build' }, { command: 'build' });
+    plugin.configResolved({ root: dir } as Parameters<typeof plugin.configResolved>[0]);
+    await plugin.buildStart.call(context);
+    return plugin.transform.call(context, code, outside);
+  };
+
+  const { withTestIds } = lib('next/index.js') as typeof import('../lib/next/index');
+  const loader = lib('next/loader.js') as typeof import('../lib/next/loader');
+  const next = async (forward: string[]): Promise<unknown> => {
+    const config = await withTestIds({}, { forward, root: dir })('phase-production-build', {});
+    delete process.env.PE_TESTIDS_NEXT_BUILD;
+    const options = (config.turbopack!.rules!['*.tsx'] as { loaders: { options: Record<string, unknown> }[] }[])[0].loaders[0].options;
+    return new Promise((settle, fail) => {
+      loader.call(
+        { resourcePath: outside, getOptions: () => options as never, async: () => (error: Error | null, content?: string) => (error ? fail(error) : settle(content)) },
+        code,
+      );
+    });
+  };
+
+  for (const [name, run] of [['esbuild', esbuild], ['vite', vite], ['next', next]] as const) {
+    await expect(run(['./src/ui/NavLink#NavLink']), name).rejects.toThrow(refusal);
+    expect(await run([]).then(() => 'built', (error: Error) => error.message), name).toBe('built');
+  }
 });

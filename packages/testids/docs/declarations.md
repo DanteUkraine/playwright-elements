@@ -61,9 +61,7 @@ cannot resolve is `UNRESOLVED_FORWARD`. The declaration is trusted: a component 
 props loses the ID in the E2E lane, and the test that looks for it fails.
 
 The declaration also says where the component's props land, so every other spread on it is judged
-as a spread on that DOM element, with or without a stamp. A module no tsconfig includes has no
-symbols to match, so there the component is judged as any other (a stamp there is already
-`MACRO_OUT_OF_PROJECT`). The element may be one the analysis never
+as a spread on that DOM element, with or without a stamp. The element may be one the analysis never
 reads (`next/link` renders its `<a>` from `node_modules`), and in a production build the stamp is
 gone, so an opaque spread is the one thing left that could write the attribute:
 
@@ -71,6 +69,14 @@ gone, so an opaque spread is the one thing left that could write the attribute:
 <Link href="/" {...rest} {...testIdProps('nav.home')} />                      // UNSAFE_SPREAD
 <Link href="/" {...omitTestIdAttribute(rest)} {...testIdProps('nav.home')} />  // accepted
 ```
+
+A module no tsconfig includes has no symbols to match, and an entry matches only a tag an `import`
+binds: in any module, a `const` copy, a destructured or `require()` binding, or a component from
+`import()` is a binding of its own, which no entry matches. So there, while `forward` names a
+component, every tag the module imports is judged as a forwarder for its spreads: an opaque one is
+`UNSAFE_SPREAD`, wrapped or not, since `omitTestIdAttribute` is recognized by symbol as well. Add
+the module to a tsconfig and wrap the spread, or enumerate the props it passes. A tag the module declares is judged as any other component, and a stamp there
+is already `MACRO_OUT_OF_PROJECT`.
 
 ## Declare one ID per repeat
 

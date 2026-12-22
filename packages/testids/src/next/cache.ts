@@ -38,6 +38,8 @@ export type LoaderOptions =
       readonly cache: string;
       /** `pathKey` of the generated registry, which app code may not import. */
       readonly registry: string;
+      /** The build names forwarding components: a module no tsconfig includes cannot resolve them. */
+      readonly forwarding: boolean;
       /** `next dev` only: the file that holds the address of the process that re-analyses an edit. */
       readonly server?: string;
     }

@@ -229,7 +229,8 @@ Macro mode fails the build - it does not warn - when a declaration is malformed,
 two declaration sites, when a raw or hand-written attribute can reach a DOM element, when an opaque
 spread on a plain lowercase tag (`<div>`, not `<motion.div>`), a stamped tag typed as tag names or,
 in a module a tsconfig includes, a component named in `forward` is not wrapped in
-`omitTestIdAttribute`, when a `forward` entry names a
+`omitTestIdAttribute`, when, while `forward` names a component, an opaque spread sits on a tag
+imported by a module no tsconfig includes, when a `forward` entry names a
 module or an export the project cannot resolve, or when an emitted
 chunk, the HTML entry, `public/` markup or a source map still carries the attribute name or a
 test-ID value.

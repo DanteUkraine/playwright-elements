@@ -31,7 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same entries. An entry the project cannot resolve is the new `UNRESOLVED_FORWARD`. In a module a
   tsconfig includes, every other spread on a forwarder is judged as one on a DOM element, with or
   without a stamp: an opaque one is `UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`,
-  because the component puts it on an element the analysis may never read.
+  because the component puts it on an element the analysis may never read. A module no tsconfig
+  includes resolves no tag, so there, while `forward` names a component, an opaque spread on any
+  tag the module imports is `UNSAFE_SPREAD`, and the refusal says to add the module to a tsconfig,
+  where `omitTestIdAttribute` is recognized, or enumerate the props; without `forward` such a
+  module is judged as 2.0.1 judged it.
 
 ### 🐛 Fixed
 

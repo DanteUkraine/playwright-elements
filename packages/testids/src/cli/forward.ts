@@ -34,6 +34,13 @@ export interface ForwardEntry {
 /** True when the JSX tag is one of the declared forwarding components. */
 export type ForwardMatcher = (tagName: import('typescript').JsxTagNameExpression) => boolean;
 
+/**
+ * What a module's tags are matched against: the matcher of the program that
+ * read it, or `'unread'` when the build names forwarders and no program read
+ * the module (no tsconfig includes it), so no tag in it can be resolved.
+ */
+export type ModuleForward = ForwardMatcher | 'unread';
+
 type Outcome = 'resolved' | 'not-in-program' | 'unresolved' | 'no-export';
 
 /** What one program made of the entries: a matcher, and an outcome per entry. */

@@ -101,7 +101,7 @@ function testIdsLoader(this: LoaderContext, source: string, inputMap?: unknown):
   void (async () => {
     const { loadTypescript } = await import('../cli/tsload');
     const { transformModule } = await import('./transform');
-    const result = transformModule(await loadTypescript(), file, source, options.strip, undefined);
+    const result = transformModule(await loadTypescript(), file, source, options.strip, undefined, options.forwarding);
     if (result.errors.length) return done(failure(result.errors));
     return result.code === null ? done(null, source, inputMap) : done(null, result.code, result.map ?? undefined);
   })().catch((error: Error) => done(error));
