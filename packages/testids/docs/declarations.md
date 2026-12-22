@@ -55,8 +55,9 @@ icon button. Name it in `forward` as `<module>#<export>`, in the build plugin an
 
 The entry is resolved the way an import written beside the project's `tsconfig.json` is (a
 `paths` alias works), wherever the bundler runs from, so the plugin and the generator read the
-same entries. The component is matched by symbol, through imports and re-exports: a local `Link`, or a `const`
-that copies the import, is still a component. An entry the project
+same entries. The component is matched by symbol, through imports, re-exports and a `const` that
+copies it (`const L = Link`, `const L = ui.Link`): a local `Link`, a `let` copy or a pick between
+two components is still a component. An entry the project
 cannot resolve is `UNRESOLVED_FORWARD`. The declaration is trusted: a component that drops its
 props loses the ID in the E2E lane, and the test that looks for it fails.
 
@@ -72,9 +73,9 @@ gone, so an opaque spread is the one thing left that could write the attribute:
 
 A module no tsconfig includes has no symbols to match. An entry matches a tag an `import` binds,
 or, in a JavaScript module, a declaration initialised to `require('m')` or a member of it
-(`const L = require('m').L`, `const { L } = require('m')`), which TypeScript binds as an import. A
-`const` copy of such a binding, a later assignment or a component from `import()` is a binding of
-its own, which no entry matches. So there, while `forward` names a component, every tag bound
+(`const L = require('m').L`, `const { L } = require('m')`), which TypeScript binds as an import,
+and a `const` that copies either. A `let` copy, a later assignment or a component from `import()`
+is a binding of its own, which no entry matches. So there, while `forward` names a component, every tag bound
 either way is judged as a forwarder for its spreads: an opaque one is `UNSAFE_SPREAD`, wrapped or
 not, since `omitTestIdAttribute` is recognized by symbol as well. Add the module to a tsconfig and
 wrap the spread, or enumerate the props it passes. A tag the module declares is judged as any other

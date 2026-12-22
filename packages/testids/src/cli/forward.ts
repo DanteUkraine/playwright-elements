@@ -86,8 +86,28 @@ export function resolveForwardEntries(
   entries: readonly ForwardEntry[],
 ): ForwardResolution {
   const checker = program.getTypeChecker();
-  const final = (symbol: import('typescript').Symbol): import('typescript').Symbol =>
+  const unaliased = (symbol: import('typescript').Symbol): import('typescript').Symbol =>
     symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+  /** The component a `const` copies (`const L = Link`, `const L = ui.Link`), or undefined. */
+  const copied = (symbol: import('typescript').Symbol): import('typescript').Symbol | undefined => {
+    const declaration = symbol.valueDeclaration;
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) return undefined;
+    if (!(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return undefined;
+    let value = declaration.initializer;
+    while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value)) value = value.expression;
+    if (ts.isIdentifier(value)) return checker.getSymbolAtLocation(value);
+    return ts.isPropertyAccessExpression(value) ? checker.getSymbolAtLocation(value.name) : undefined;
+  };
+  // An entry names a component, and a `const` that copies it is that component.
+  const final = (symbol: import('typescript').Symbol): import('typescript').Symbol => {
+    const seen = new Set<import('typescript').Symbol>();
+    let current = unaliased(symbol);
+    for (let next = copied(current); next && !seen.has(current); next = copied(current)) {
+      seen.add(current);
+      current = unaliased(next);
+    }
+    return current;
+  };
   const targets = new Set<import('typescript').Symbol>();
   const outcomes = new Map<string, Outcome>();
   const containing = join(root, '__playwright_elements_forward__.ts');

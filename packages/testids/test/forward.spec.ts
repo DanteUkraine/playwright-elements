@@ -120,6 +120,31 @@ test.describe('a stamp on a declared forwarding component', () => {
     expect(project({ 'Link.tsx': LINK, 'App.tsx': `import './Link';\n${app}` }, ['./Link#Link']).codes).toEqual(['MACRO_NON_DOM']);
   });
 
+  test('matches a const that copies the declared component, through a member and a type assertion; a let, a pick between two and a wrapper are other components', () => {
+    const files = (copy: string, tag: string) => ({
+      'Link.tsx': LINK,
+      'ui.ts': `export { Link } from './Link';\n`,
+      'App.tsx': `import { Link } from './Link';\nimport * as ui from './ui';\n${copy}\nexport const A = (rest: { href: string }) => <${tag} {...rest} />;\nexport const B = () => <${tag} {...testIdProps('nav.home')} />;`,
+    });
+    const copies = {
+      direct: ['const Copy = Link;', 'Copy'],
+      chained: ['const First = Link;\nconst Copy = First;', 'Copy'],
+      member: ['const Copy = ui.Link;', 'Copy'],
+      asserted: ['const Copy = (Link as typeof Link);', 'Copy'],
+      memberOfCopy: ['const parts = ui;\nconst Copy = parts.Link;', 'Copy'],
+    };
+    const others = {
+      let: ['let Copy = Link;', 'Copy'],
+      picked: ['declare const cond: boolean;\nconst Copy = cond ? Link : ui.Link;', 'Copy'],
+      wrapper: ['const Copy = (props: { href: string }) => <i title={props.href} />;', 'Copy'],
+    };
+    const codes = (table: Record<string, string[]>) =>
+      Object.fromEntries(Object.entries(table).map(([name, [copy, tag]]) => [name, project(files(copy, tag), ['./Link#Link']).codes]));
+    // A forwarder's opaque spread is refused and its stamp accepted; another component's spread passes and its stamp is MACRO_NON_DOM.
+    expect(codes(copies)).toEqual(Object.fromEntries(Object.keys(copies).map((name) => [name, ['UNSAFE_SPREAD']])));
+    expect(codes(others)).toEqual(Object.fromEntries(Object.keys(others).map((name) => [name, ['MACRO_NON_DOM']])));
+  });
+
   test('is judged like a DOM element for its other spreads, stamped or not: an opaque one must go through omitTestIdAttribute', () => {
     const files = (body: string) => ({
       'Link.tsx': LINK,
@@ -257,11 +282,24 @@ test.describe('in a module no tsconfig includes, while the build names forwarder
     expect(refusal.message).toContain('Enumerate the props the element needs ({...{ id: props.id }}), or add "Outside.tsx" to the "include" of a tsconfig');
   });
 
-  test('a tag the module declares or copies, a type-only import and a spread it can read are judged as in an analysed module', () => {
+  test('a const that copies an imported tag counts as it, as an entry matches such a copy in an analysed module', () => {
+    const copies = {
+      direct: spreadOn("import Link from 'next/link';\nconst Copy = Link;", 'Copy'),
+      chained: spreadOn("import Link from 'next/link';\nconst First = Link;\nconst Copy = First;", 'Copy'),
+      member: spreadOn("import * as ui from '../src/ui';\nconst Copy = ui.Link;", 'Copy'),
+      asserted: spreadOn("import Link from 'next/link';\nconst Copy = (Link as typeof Link);", 'Copy'),
+      required: spreadOn("const Link = require('next/link').default;\nconst Copy = Link;", 'Copy'),
+    };
+    expect(Object.fromEntries(Object.entries(copies).map(([name, body]) => [name, codes(body, 'unread')]))).toEqual(
+      Object.fromEntries(Object.keys(copies).map((name) => [name, ['UNSAFE_SPREAD']])),
+    );
+  });
+
+  test('a tag the module declares, a let copy, a type-only import and a spread it can read are judged as in an analysed module', () => {
     const judged = {
       declared: spreadOn('const Local = (props: object) => <i />;', 'Local'),
-      // As in an analysed module: a const that copies the import is another component.
-      copied: spreadOn("import Link from 'next/link';\nconst Copy = Link;", 'Copy'),
+      letCopy: spreadOn("import Link from 'next/link';\nlet Copy = Link;", 'Copy'),
+      copiesItself: spreadOn('const Copy: any = Copy;', 'Copy'),
       typeOnly: spreadOn("import type { Link } from '../src/ui';", 'Link'),
       typeOnlySpecifier: spreadOn("import { type Link } from '../src/ui';", 'Link'),
       importedElsewhere: spreadOn("import { Other } from '../src/ui';", 'Link'),

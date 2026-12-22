@@ -167,8 +167,9 @@ npx generate-registry generate --forward ./src/ui/NavLink#NavLink
 ```
 
 An entry is `<module>#<export>` (`next/link#default` for a default export), resolved the way an
-import at the project root is. The build matches the component by symbol, so another `NavLink`
-is still a component; the component has to pass the attribute on, as `Panel` does above.
+import at the project root is. The build matches the component by symbol, through imports and a
+`const` that copies it, so another `NavLink` is still a component; the component has to pass the
+attribute on, as `Panel` does above.
 Because its props land on that element, every other spread on it is judged as a spread on a DOM
 element, stamp or no stamp: `<NavLink {...rest} />` is `UNSAFE_SPREAD` until `rest` goes through
 `omitTestIdAttribute`. A module no tsconfig includes resolves no tag, so while `forward` names a

@@ -246,28 +246,26 @@ const isRequire = (ts: TsApi, node: import('typescript').Expression): boolean =>
 const bindsName = (ts: TsApi, binding: import('typescript').BindingName, name: string): boolean =>
   ts.isIdentifier(binding) ? binding.text === name : binding.elements.some((element) => !ts.isOmittedExpression(element) && bindsName(ts, element.name, name));
 
+/** The name a `const` copies (`const L = Link`, `const L = ui.Link` gives `Link`, `ui`), or undefined. */
+const copiedName = (ts: TsApi, declaration: import('typescript').VariableDeclaration): string | undefined => {
+  if (!declaration.initializer || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return undefined;
+  let value = declaration.initializer;
+  while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value)) value = value.expression;
+  while (ts.isPropertyAccessExpression(value)) value = value.expression;
+  return ts.isIdentifier(value) ? value.text : undefined;
+};
+
 /**
- * True when the tag's name, or the name its member access starts from, is bound
- * by one of the module's imports (`import type` aside), or by a declaration
- * initialised to `require('m')` or a member of it, which TypeScript binds as an
- * import in a JavaScript module. A forward entry matches a tag only through such
- * bindings (a `const` copy of one, or a later assignment, is matched in no
- * module), so these are the tags it could match. The name is compared, not
- * resolved, so a local that reuses an imported name counts as well.
+ * True when `name` is bound by one of the module's imports (`import type`
+ * aside), by a declaration initialised to `require('m')` or a member of it,
+ * which TypeScript binds as an import in a JavaScript module, or by a `const`
+ * that copies such a name. These are the tags a forward entry could match (a
+ * `let` copy or a later assignment is matched in no module). The name is
+ * compared, not resolved, so a local that reuses an imported name counts as well.
  */
-const isImportedTag = (ts: TsApi, sourceFile: SourceFile, tagName: import('typescript').JsxTagNameExpression): boolean => {
-  let root: Node = tagName;
-  while (ts.isPropertyAccessExpression(root)) root = root.expression;
-  if (!ts.isIdentifier(root)) return false;
-  const name = root.text;
-  let required = false;
-  const findRequire = (node: Node): void => {
-    if (required) return;
-    if (ts.isVariableDeclaration(node) && node.initializer && isRequire(ts, node.initializer) && bindsName(ts, node.name, name)) required = true;
-    else ts.forEachChild(node, findRequire);
-  };
-  findRequire(sourceFile);
-  if (required) return true;
+const isImportedName = (ts: TsApi, sourceFile: SourceFile, name: string, seen = new Set<string>()): boolean => {
+  if (seen.has(name)) return false;
+  seen.add(name);
   for (const statement of sourceFile.statements) {
     if (ts.isImportEqualsDeclaration(statement)) {
       if (!statement.isTypeOnly && statement.name.text === name) return true;
@@ -283,7 +281,24 @@ const isImportedTag = (ts: TsApi, sourceFile: SourceFile, tagName: import('types
       return true;
     }
   }
-  return false;
+  let bound = false;
+  const find = (node: Node): void => {
+    if (bound) return;
+    if (ts.isVariableDeclaration(node) && node.initializer && bindsName(ts, node.name, name)) {
+      const copied = ts.isIdentifier(node.name) ? copiedName(ts, node) : undefined;
+      bound = isRequire(ts, node.initializer) || (copied !== undefined && isImportedName(ts, sourceFile, copied, seen));
+    }
+    if (!bound) ts.forEachChild(node, find);
+  };
+  find(sourceFile);
+  return bound;
+};
+
+/** True when the tag's name, or the name its member access starts from, is an imported name (see isImportedName). */
+const isImportedTag = (ts: TsApi, sourceFile: SourceFile, tagName: import('typescript').JsxTagNameExpression): boolean => {
+  let root: Node = tagName;
+  while (ts.isPropertyAccessExpression(root)) root = root.expression;
+  return ts.isIdentifier(root) && isImportedName(ts, sourceFile, root.text);
 };
 
 /**
