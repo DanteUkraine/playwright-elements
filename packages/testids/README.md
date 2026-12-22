@@ -173,8 +173,8 @@ attribute on, as `Panel` does above.
 Because its props land on that element, every other spread on it is judged as a spread on a DOM
 element, stamp or no stamp: `<NavLink {...rest} />` is `UNSAFE_SPREAD` until `rest` goes through
 `omitTestIdAttribute`. A module no tsconfig includes resolves no tag, so while `forward` names a
-component, an opaque spread on any tag that module imports, by `import` or `require()`, is
-`UNSAFE_SPREAD`, helper or not: add the module to a tsconfig and wrap the spread in
+component, an opaque spread on any component that module does not declare as a function or class
+is `UNSAFE_SPREAD`, helper or not: add the module to a tsconfig and wrap the spread in
 `omitTestIdAttribute`, which a component named in `forward` still needs there, or enumerate the
 props it passes.
 
@@ -288,7 +288,7 @@ produces.
 | You see | Meaning | Fix |
 |---|---|---|
 | `UNSAFE_SPREAD` on a `<div>` | an opaque spread can carry `data-testid` | wrap it: `{...omitTestIdAttribute(rest)}` |
-| `UNSAFE_SPREAD` on an imported tag, in a module no tsconfig includes | `forward` names a component, and no tag resolves there | add the module to a tsconfig's `include` and wrap the spread, `{...omitTestIdAttribute(rest)}`, or enumerate the props: `{...{ href: rest.href }}` |
+| `UNSAFE_SPREAD` on a component, in a module no tsconfig includes | `forward` names a component, and no tag resolves there: only a function or class the module declares is known to be another component | add the module to a tsconfig's `include` and wrap the spread, `{...omitTestIdAttribute(rest)}`, or enumerate the props: `{...{ href: rest.href }}` |
 | `RAW_ATTRIBUTE` | you wrote `data-testid="…"` (any case) or `setAttribute` | use the stamp / `testIds.value` |
 | `MACRO_NOT_LAST` | another spread follows the stamp | move the stamp to the last spread |
 | `MACRO_KEY_TYPE` / `MACRO_KEY_FORM` | the second argument is not a `string` local | `const rowId = String(x)` first |
@@ -403,7 +403,8 @@ Macro mode fails the build — it does not warn — when:
 3. an opaque spread on a plain lowercase tag (`<div>`, not `<motion.div>`), on a tag typed as tag
    names that carries a stamp, or, in a module a tsconfig includes, on a component named in
    `forward`, is not wrapped in `omitTestIdAttribute`, or, while `forward` names a component, sits
-   on a tag imported by a module no tsconfig includes, where no tag resolves;
+   on a component that a module no tsconfig includes does not declare as a function or class,
+   where no tag resolves;
 4. an emitted chunk, the HTML entry, `public/` markup or a source map still carries the attribute
    name or a test-ID value.
 

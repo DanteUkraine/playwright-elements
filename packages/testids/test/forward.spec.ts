@@ -245,71 +245,55 @@ test.describe('in a module no tsconfig includes, while the build names forwarder
   const codes = (body: string, forward?: 'unread'): string[] => outside(body, forward).map((diagnostic) => diagnostic.code);
   const spreadOn = (imports: string, tag: string): string => `${imports}\nexport const A = (rest: { href?: string }) => <${tag} {...rest} />;\n`;
 
-  test('an opaque spread on a tag the module imports is refused, however the import binds the name', () => {
-    const bound = {
+  test('an opaque spread on a tag the module does not declare as a function or class is refused, however the name is bound', () => {
+    const refused = {
       default: spreadOn("import Link from 'next/link';", 'Link'),
       named: spreadOn("import { type Props, NavLink } from '../src/ui';", 'NavLink'),
       renamed: spreadOn("import { Link as L } from '../src/ui';", 'L'),
       namespace: spreadOn("import * as UI from '../src/ui';", 'UI.Link'),
       lowercaseNamespace: spreadOn("import * as ui from '../src/ui';", 'ui.nav.Link'),
-      defaultAndNamed: spreadOn("import UI, { Other } from '../src/ui';", 'UI.Link'),
       importEquals: spreadOn("import L = require('../src/ui');", 'L'),
+      typeOnly: spreadOn("import type { Link } from '../src/ui';", 'Link'),
+      required: spreadOn("const Link = require('next/link').default;", 'Link'),
+      requiredInFunction: "export function A(rest: object) {\n  const Inner = require('../src/ui').NavLink;\n  return <Inner {...rest} />;\n}\n",
+      constCopy: spreadOn("import Link from 'next/link';\nconst Copy = Link;", 'Copy'),
+      letCopy: spreadOn("import Link from 'next/link';\nlet Copy = Link;", 'Copy'),
+      destructured: spreadOn("import * as ui from '../src/ui';\nconst { Link: Copy } = ui;", 'Copy'),
+      dynamicImport: spreadOn("const { default: Copy } = await import('next/link');", 'Copy'),
+      callResult: spreadOn("declare function load(): any;\nconst Copy = load().Link;", 'Copy'),
+      parameter: 'export const A = (Comp: any, rest: object) => <Comp {...rest} />;\n',
+      memberOfLocal: spreadOn('function Local() { return null; }', 'Local.Link'),
+      unbound: spreadOn('', 'Link'),
+      letFunction: spreadOn('let Local = (props: object) => <i />;', 'Local'),
+      reassigned: spreadOn("function Local(props: object) { return <i />; }\nLocal = require('next/link').default;", 'Local'),
+      shadowed: "function Local(props: object) { return <i />; }\nexport const A = (Local: any, rest: object) => <Local {...rest} />;\n",
+      ambientFunction: spreadOn('declare function Local(props: object): any;', 'Local'),
+      ambientClass: spreadOn('declare class Local { render(): any; }', 'Local'),
+      importedBesideNested: spreadOn("import Local from 'next/link';\nexport function wrap() {\n  function Local(props: object) { return <i />; }\n  return Local;\n}", 'Local'),
     };
-    const verdicts = Object.fromEntries(Object.entries(bound).map(([name, body]) => [name, codes(body, 'unread')]));
-    expect(verdicts).toEqual(Object.fromEntries(Object.keys(bound).map((name) => [name, ['UNSAFE_SPREAD']])));
-  });
-
-  test('a declaration initialised to require() or a member of it counts as an import, as TypeScript binds one in a JavaScript module; a later assignment does not', () => {
-    const bound = {
-      member: spreadOn("const Link = require('next/link').default;", 'Link'),
-      bare: spreadOn("const UI = require('../src/ui');", 'UI.Link'),
-      destructured: spreadOn("const { NavLink } = require('../src/ui');", 'NavLink'),
-      renamed: spreadOn("const { NavLink: Nav } = require('../src/ui');", 'Nav'),
-      var: spreadOn("var L = require('../src/ui').NavLink;", 'L'),
-      inFunction: "export function A(rest: object) {\n  const Inner = require('../src/ui').NavLink;\n  return <Inner {...rest} />;\n}\n",
-    };
-    expect(Object.fromEntries(Object.entries(bound).map(([name, body]) => [name, codes(body, 'unread')]))).toEqual(
-      Object.fromEntries(Object.keys(bound).map((name) => [name, ['UNSAFE_SPREAD']])),
+    expect(Object.fromEntries(Object.entries(refused).map(([name, body]) => [name, codes(body, 'unread')]))).toEqual(
+      Object.fromEntries(Object.keys(refused).map((name) => [name, ['UNSAFE_SPREAD']])),
     );
-    // TypeScript binds neither as an import, so no entry matches them in an analysed module either.
-    const unbound = {
-      assignedLater: spreadOn("let Late: any;\nLate = require('../src/ui').NavLink;", 'Late'),
-      indirect: spreadOn("const Wrapped = (0, require)('../src/ui').NavLink;", 'Wrapped'),
-      computed: spreadOn("declare const where: string;\nconst Computed = require(where).NavLink;", 'Computed'),
-    };
-    expect(Object.fromEntries(Object.entries(unbound).map(([name, body]) => [name, codes(body, 'unread')]))).toEqual({ assignedLater: [], indirect: [], computed: [] });
   });
 
   test('the refusal says why a component is judged, and offers what works where no program reads the module', () => {
     const [refusal] = outside(spreadOn("import Link from 'next/link';", 'Link'), 'unread');
     expect(refusal.location).toBe('/virtual/outside/Outside.tsx:2:57');
     expect(refusal.message).toMatch(
-      /^Link is imported, and this module is outside every tsconfig the build analyzed, so whether it is a component named in `forward` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's "data-testid"\. /,
+      /^Link is not a function or class this module declares, and the module is outside every tsconfig the build analyzed, so whether it is a component named in `forward` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's "data-testid"\. /,
     );
     expect(refusal.message).toContain('Enumerate the props the element needs ({...{ id: props.id }}), or add "Outside.tsx" to the "include" of a tsconfig');
   });
 
-  test('a const that copies an imported tag counts as it, as an entry matches such a copy in an analysed module', () => {
-    const copies = {
-      direct: spreadOn("import Link from 'next/link';\nconst Copy = Link;", 'Copy'),
-      chained: spreadOn("import Link from 'next/link';\nconst First = Link;\nconst Copy = First;", 'Copy'),
-      member: spreadOn("import * as ui from '../src/ui';\nconst Copy = ui.Link;", 'Copy'),
-      asserted: spreadOn("import Link from 'next/link';\nconst Copy = (Link as typeof Link);", 'Copy'),
-      required: spreadOn("const Link = require('next/link').default;\nconst Copy = Link;", 'Copy'),
-    };
-    expect(Object.fromEntries(Object.entries(copies).map(([name, body]) => [name, codes(body, 'unread')]))).toEqual(
-      Object.fromEntries(Object.keys(copies).map((name) => [name, ['UNSAFE_SPREAD']])),
-    );
-  });
-
-  test('a tag the module declares, a let copy, a type-only import and a spread it can read are judged as in an analysed module', () => {
+  test('a component the module declares as a function or class, bound no other way, and a spread it can read are judged as in an analysed module', () => {
     const judged = {
-      declared: spreadOn('const Local = (props: object) => <i />;', 'Local'),
-      letCopy: spreadOn("import Link from 'next/link';\nlet Copy = Link;", 'Copy'),
-      copiesItself: spreadOn('const Copy: any = Copy;', 'Copy'),
-      typeOnly: spreadOn("import type { Link } from '../src/ui';", 'Link'),
-      typeOnlySpecifier: spreadOn("import { type Link } from '../src/ui';", 'Link'),
-      importedElsewhere: spreadOn("import { Other } from '../src/ui';", 'Link'),
+      functionDeclaration: spreadOn('function Local(props: object) { return <i />; }', 'Local'),
+      classDeclaration: spreadOn('class Local { render() { return null; } }', 'Local'),
+      constArrow: spreadOn('const Local = (props: object) => <i />;', 'Local'),
+      parenthesised: spreadOn('const Local = ((props: object) => <i />);', 'Local'),
+      constFunction: spreadOn('const Local = function (props: object) { return <i />; };', 'Local'),
+      constClass: spreadOn('const Local = class { render() { return null; } };', 'Local'),
+      mergedNamespace: spreadOn('function Local(props: object) { return <i />; }\nnamespace Local { export const size = 1; }', 'Local'),
       enumerated: "import Link from 'next/link';\nexport const A = (rest: { href?: string }) => <Link {...{ href: rest.href }} />;\n",
     };
     expect(Object.fromEntries(Object.entries(judged).map(([name, body]) => [name, codes(body, 'unread')]))).toEqual(
@@ -329,7 +313,7 @@ test.describe('in a module no tsconfig includes, while the build names forwarder
     // Lowercase is the host element even when the module imports the name, and is judged as one.
     const [importedHost] = outside(spreadOn("import a from '../src/ui';", 'a'), 'unread');
     expect(importedHost.code).toBe('UNSAFE_SPREAD');
-    expect(importedHost.message).not.toContain('is imported');
+    expect(importedHost.message).not.toContain('this module declares');
     // What cannot be resolved is no forwarder: a stamp on the imported tag is still MACRO_NON_DOM.
     expect(codes("import Link from 'next/link';\nexport const A = () => <Link {...testIdProps('nav.home')} />;\n", 'unread')).toEqual(['MACRO_NON_DOM']);
   });
@@ -388,7 +372,7 @@ test('every adapter judges a module no tsconfig includes by its forward entries:
   });
   const outside = join(dir, 'outside', 'Outside.tsx');
   const code = readFileSync(outside, 'utf8');
-  const refusal = /outside[\\/]Outside\.tsx:2:\d+ \[UNSAFE_SPREAD\] NavLink is imported/;
+  const refusal = /outside[\\/]Outside\.tsx:2:\d+ \[UNSAFE_SPREAD\] NavLink is not a function or class this module declares/;
   const lib = (path: string) => require(join(__dirname, '..', 'lib', path));
 
   const { testIdsPlugin: esbuildPlugin } = lib('esbuild/index.js') as typeof import('../lib/esbuild/index');

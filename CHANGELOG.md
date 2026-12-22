@@ -37,8 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without a stamp: an opaque one is `UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`,
   because the component puts it on an element the analysis may never read. A module no tsconfig
   includes resolves no tag, so there, while `forward` names a component, an opaque spread on any
-  tag the module imports, by `import` or by a declaration initialised to `require()`, is
-  `UNSAFE_SPREAD`, and the refusal says to add the module to a tsconfig, where
+  component the module does not declare as a function or class is `UNSAFE_SPREAD`, and the
+  refusal says to add the module to a tsconfig, where
   `omitTestIdAttribute` is recognized, or enumerate the props; without `forward` such a module is
   judged as 2.0.1 judged it.
 

@@ -140,7 +140,7 @@ An entry is `<module>#<export>`, resolved as an import at the project root, and 
 matched by symbol, through a `const` that copies, destructures or holds the import too (a `let` copy is another component). An entry the project cannot resolve is `UNRESOLVED_FORWARD`. Its props land on
 that element, so in a module a tsconfig includes every other spread on it is judged as one on a DOM element: an opaque spread is
 `UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`, stamped or not. A module no tsconfig includes resolves no tag, so
-there, while `forward` names a component, an opaque spread on any tag the module imports, by `import` or `require()`, is `UNSAFE_SPREAD`, helper or not.
+there, while `forward` names a component, an opaque spread on any component the module does not declare as a function or class is `UNSAFE_SPREAD`, helper or not.
 
 ### 5. Generate the test module
 
@@ -283,7 +283,8 @@ Macro mode fails the build — it does not warn — when:
 3. an opaque spread on a plain lowercase tag (`<div>`, not `<motion.div>`), on a tag typed as tag
    names that carries a stamp, or, in a module a tsconfig includes, on a component named in
    `forward`, is not wrapped in `omitTestIdAttribute`, or, while `forward` names a component, sits
-   on a tag imported by a module no tsconfig includes, where no tag resolves;
+   on a component that a module no tsconfig includes does not declare as a function or class,
+   where no tag resolves;
 4. an emitted chunk, the HTML entry, `public/` markup or a source map still carries the attribute
    name or a test-ID value.
 

@@ -610,7 +610,7 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     const spread = "import { Link } from './elsewhere/Link';\nexport const A = (rest: object) => <Link {...rest} />;\n";
     const served = async (forward: string[]): Promise<Call> =>
       load(outside, spread, ours((await withTestIds({}, { root, forward })(DEV, {})).turbopack!.rules!, '*.tsx')[0].loaders[0].options);
-    expect((await served(['./Link#Link'])).error?.message).toMatch(/outside\.tsx:2:\d+ \[UNSAFE_SPREAD\] Link is imported/);
+    expect((await served(['./Link#Link'])).error?.message).toMatch(/outside\.tsx:2:\d+ \[UNSAFE_SPREAD\] Link is not a function or class this module declares/);
     expect(await served([])).toEqual({ error: null, content: spread });
   });
 

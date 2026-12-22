@@ -230,76 +230,59 @@ const stampSpreadOf = (ts: TsApi, call: import('typescript').CallExpression): im
 const isIntrinsicTag = (ts: TsApi, tagName: import('typescript').JsxTagNameExpression): boolean =>
   ts.isIdentifier(tagName) && /^[a-z]/.test(tagName.text);
 
-/** True for `require('m')` or a member of it: what TypeScript binds as an import when a JavaScript module declares a name with it. */
-const isRequire = (ts: TsApi, node: import('typescript').Expression): boolean => {
-  let call = node;
-  while (ts.isPropertyAccessExpression(call) || ts.isElementAccessExpression(call)) call = call.expression;
-  return (
-    ts.isCallExpression(call) &&
-    ts.isIdentifier(call.expression) &&
-    call.expression.text === 'require' &&
-    call.arguments.length === 1 &&
-    ts.isStringLiteralLike(call.arguments[0])
-  );
-};
+const DECLARED_COMPONENTS = new WeakMap<SourceFile, ReadonlySet<string>>();
 
-const bindsName = (ts: TsApi, binding: import('typescript').BindingName, name: string): boolean =>
-  ts.isIdentifier(binding) ? binding.text === name : binding.elements.some((element) => !ts.isOmittedExpression(element) && bindsName(ts, element.name, name));
-
-/** The name a `const` copies (`const L = Link`, `const L = ui.Link` gives `Link`, `ui`), or undefined. */
-const copiedName = (ts: TsApi, declaration: import('typescript').VariableDeclaration): string | undefined => {
-  if (!declaration.initializer || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return undefined;
-  let value = declaration.initializer;
-  while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value)) value = value.expression;
-  while (ts.isPropertyAccessExpression(value)) value = value.expression;
-  return ts.isIdentifier(value) ? value.text : undefined;
+/**
+ * The names a module declares as components: by a function or class
+ * declaration that is not ambient, or a `const` whose value is a function or
+ * class expression, and bound no other way in the module (no import,
+ * parameter, other variable, ambient declaration or assignment of the same
+ * name, in any scope). Read once per module.
+ */
+const declaredComponents = (ts: TsApi, sourceFile: SourceFile): ReadonlySet<string> => {
+  const known = DECLARED_COMPONENTS.get(sourceFile);
+  if (known) return known;
+  const declared = new Set<string>();
+  const other = new Set<string>();
+  const bindOther = (binding: import('typescript').BindingName): void => {
+    if (ts.isIdentifier(binding)) other.add(binding.text);
+    else for (const element of binding.elements) if (!ts.isOmittedExpression(element)) bindOther(element.name);
+  };
+  const visit = (node: Node): void => {
+    if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name) {
+      // An ambient declaration (`declare function`) names a component implemented elsewhere.
+      (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Ambient ? other : declared).add(node.name.text);
+    } else if (ts.isVariableDeclaration(node)) {
+      let value = node.initializer;
+      while (value && ts.isParenthesizedExpression(value)) value = value.expression;
+      const isComponent =
+        ts.isIdentifier(node.name) &&
+        (ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const) !== 0 &&
+        value !== undefined &&
+        (ts.isArrowFunction(value) || ts.isFunctionExpression(value) || ts.isClassExpression(value));
+      if (isComponent && ts.isIdentifier(node.name)) declared.add(node.name.text);
+      else bindOther(node.name);
+    } else if (ts.isParameter(node)) bindOther(node.name);
+    else if (ts.isImportClause(node) || ts.isNamespaceImport(node) || ts.isImportSpecifier(node) || ts.isImportEqualsDeclaration(node)) {
+      if (node.name) other.add(node.name.text);
+    } else if (ts.isBinaryExpression(node) && ts.isIdentifier(node.left) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      other.add(node.left.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  for (const name of other) declared.delete(name);
+  DECLARED_COMPONENTS.set(sourceFile, declared);
+  return declared;
 };
 
 /**
- * True when `name` is bound by one of the module's imports (`import type`
- * aside), by a declaration initialised to `require('m')` or a member of it,
- * which TypeScript binds as an import in a JavaScript module, or by a `const`
- * that copies such a name. These are the tags a forward entry could match (a
- * `let` copy or a later assignment is matched in no module). The name is
- * compared, not resolved, so a local that reuses an imported name counts as well.
+ * True when a module no program read cannot show the tag is not a forwarder: no
+ * symbol resolves there, so only a component the module declares (see
+ * declaredComponents) is known to be another component. A member tag never is.
  */
-const isImportedName = (ts: TsApi, sourceFile: SourceFile, name: string, seen = new Set<string>()): boolean => {
-  if (seen.has(name)) return false;
-  seen.add(name);
-  for (const statement of sourceFile.statements) {
-    if (ts.isImportEqualsDeclaration(statement)) {
-      if (!statement.isTypeOnly && statement.name.text === name) return true;
-      continue;
-    }
-    const clause = ts.isImportDeclaration(statement) ? statement.importClause : undefined;
-    if (!clause || clause.isTypeOnly) continue;
-    if (clause.name?.text === name) return true;
-    const bindings = clause.namedBindings;
-    if (bindings && ts.isNamespaceImport(bindings)) {
-      if (bindings.name.text === name) return true;
-    } else if (bindings?.elements.some((element) => !element.isTypeOnly && element.name.text === name)) {
-      return true;
-    }
-  }
-  let bound = false;
-  const find = (node: Node): void => {
-    if (bound) return;
-    if (ts.isVariableDeclaration(node) && node.initializer && bindsName(ts, node.name, name)) {
-      const copied = ts.isIdentifier(node.name) ? copiedName(ts, node) : undefined;
-      bound = isRequire(ts, node.initializer) || (copied !== undefined && isImportedName(ts, sourceFile, copied, seen));
-    }
-    if (!bound) ts.forEachChild(node, find);
-  };
-  find(sourceFile);
-  return bound;
-};
-
-/** True when the tag's name, or the name its member access starts from, is an imported name (see isImportedName). */
-const isImportedTag = (ts: TsApi, sourceFile: SourceFile, tagName: import('typescript').JsxTagNameExpression): boolean => {
-  let root: Node = tagName;
-  while (ts.isPropertyAccessExpression(root)) root = root.expression;
-  return ts.isIdentifier(root) && isImportedName(ts, sourceFile, root.text);
-};
+const isUnprovenTag = (ts: TsApi, sourceFile: SourceFile, tagName: import('typescript').JsxTagNameExpression): boolean =>
+  !ts.isIdentifier(tagName) || !declaredComponents(ts, sourceFile).has(tagName.text);
 
 /**
  * True when the tag renders a host element: a lowercase name, or a binding the
@@ -1979,7 +1962,7 @@ export function analyzeStamps(
         ? 'strip the reserved key with the verified helper ({...omitTestIdAttribute(props)} from @playwright-elements/testids/strippable - the adapter forces the removal in production and keeps the stamp in E2E)'
         : `add ${JSON.stringify(fileName.split(/[\\/]/).pop() ?? 'this file')} to the "include" of a tsconfig in the project: the verified helper {...omitTestIdAttribute(props)} is recognized only in a module the build analyzed`;
       const judged = unread
-        ? `${unread.getText(sourceFile)} is imported, and this module is outside every tsconfig the build analyzed, so whether it is a component named in \`forward\` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's ${JSON.stringify(attribute)}. `
+        ? `${unread.getText(sourceFile)} is not a function or class this module declares, and the module is outside every tsconfig the build analyzed, so whether it is a component named in \`forward\` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's ${JSON.stringify(attribute)}. `
         : '';
       error('UNSAFE_SPREAD', verdict.node, `${judged}${what}. Enumerate the props the element needs ({...{ id: props.id }}), or ${helper}`);
     }
@@ -2021,8 +2004,8 @@ export function analyzeStamps(
     // package's component), so its spreads are judged here, as that element's.
     // A tag typed as tag names is judged so once it carries a stamp: 2.0.1 read
     // it as a component and refused the stamp, and an unstamped one keeps that.
-    // Where no forwarder can be resolved, every tag the module imports may be one.
-    const unread = forward === 'unread' && !isIntrinsicTag(ts, opening.tagName) && isImportedTag(ts, sourceFile, opening.tagName);
+    // Where no forwarder can be resolved, every component the module does not declare may be one.
+    const unread = forward === 'unread' && !isIntrinsicTag(ts, opening.tagName) && isUnprovenTag(ts, sourceFile, opening.tagName);
     const dom =
       isIntrinsicTag(ts, opening.tagName) ||
       matches?.(opening.tagName) === true ||
