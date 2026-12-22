@@ -96,7 +96,7 @@ test.describe('withTestIds extends the config it is given', () => {
     const tests = result.module!.rules!.map((rule) => String((rule as { test: RegExp }).test));
     expect(tests).toEqual([String(/\.css$/), String(/\.svg$/), String(/\.[cm]?[jt]sx?$/), String(/[\\/]lib[\\/]flag\.js$/)]);
     const bare = await withTestIds({}, { root })(BUILD, {});
-    expect((bare.webpack!({}, {}).module!.rules as { enforce: string }[]).map((rule) => rule.enforce)).toEqual(['pre', 'pre']);
+    expect((bare.webpack!({}, {} as never).module!.rules as { enforce: string }[]).map((rule) => rule.enforce)).toEqual(['pre', 'pre']);
   });
 
   test('the package joins transpilePackages once, and a function config is awaited', async () => {
@@ -108,7 +108,7 @@ test.describe('withTestIds extends the config it is given', () => {
 
   test('a phase that compiles nothing gets the config back untouched, and nothing is analysed', async () => {
     const root = project({ 'page.tsx': "export const Page = () => <main {...testIdProps('Home')}>x</main>;\n" });
-    const base: NextConfigLike = { reactStrictMode: true };
+    const base: NextConfigLike & { reactStrictMode: boolean } = { reactStrictMode: true };
     expect(await withTestIds(base, { root })('phase-production-server', {})).toBe(base);
     await expect(withTestIds(base, { root })(BUILD, {})).rejects.toThrow(/page\.tsx:1:\d+ \[MACRO_INVALID_PATH\]/);
   });
