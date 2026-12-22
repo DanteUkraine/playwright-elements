@@ -39,6 +39,18 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const inRange = (value: unknown, min: number, max: number): value is number => Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
 
+const isDiagnostic = (value: unknown): boolean =>
+  typeof value === 'object' && value !== null && 'code' in value && typeof value.code === 'string' && 'message' in value && typeof value.message === 'string';
+
+const isDevResponse = (value: unknown): value is DevResponse =>
+  typeof value === 'object' &&
+  value !== null &&
+  'code' in value &&
+  (value.code === null || typeof value.code === 'string') &&
+  'errors' in value &&
+  Array.isArray(value.errors) &&
+  value.errors.every(isDiagnostic);
+
 const askDevProcess = (addressFile: string, file: string, code: string): Promise<DevResponse> =>
   new Promise((resolve, reject) => {
     const { port, token, answerWithinMs } = readJson<Partial<DevServerAddress>>(addressFile) ?? {};
@@ -57,11 +69,14 @@ const askDevProcess = (addressFile: string, file: string, code: string): Promise
       data += chunk;
     });
     socket.on('end', () => {
+      let answer: unknown;
       try {
-        resolve(JSON.parse(data) as DevResponse);
+        answer = JSON.parse(data);
       } catch {
-        reject(new Error(`[playwright-elements/testids] the next dev process answered ${JSON.stringify(data.slice(0, 200))} for ${file}: restart next dev`));
+        answer = undefined;
       }
+      if (isDevResponse(answer)) resolve(answer);
+      else reject(new Error(`[playwright-elements/testids] the next dev process answered ${JSON.stringify(data.slice(0, 200))} for ${file}: restart next dev`));
     });
     socket.on('error', (error) => reject(new Error(`[playwright-elements/testids] cannot reach the next dev process for ${file} (${error.message}): restart next dev`)));
   });

@@ -721,6 +721,41 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     }
   });
 
+  test('a dev process that answers JSON of another shape is told apart from an answer, and the loader says to restart next dev', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE });
+    const edited = PAGE.replace('x</main>', 'y</main>');
+    let answer = '';
+    const answering = createServer({ allowHalfOpen: true }, (socket) => {
+      socket.resume();
+      socket.on('end', () => socket.end(answer));
+    });
+    await new Promise<void>((ready) => answering.listen(0, '127.0.0.1', ready));
+    try {
+      const { port } = answering.address() as { port: number };
+      writeFileSync(options.server as string, JSON.stringify({ port, token: 'any', answerWithinMs: 5_000 }));
+      const seen: Record<string, string> = {};
+      for (const shape of ['null', '[]', '"text"', '{}', '{"code":null}', '{"code":null,"errors":{}}', '{"code":5,"errors":[]}', '{"code":null,"errors":[null]}', '{"code":null,"errors":[{"code":"X"}]}', '{"code":null,"errors":[],"map":null}']) {
+        answer = shape;
+        const { error, content } = await load(join(root, 'page.tsx'), edited, options);
+        seen[shape] = error?.message.match(/answered .* for .*page\.tsx: restart next dev/)?.[0].split(' for ')[0] ?? `built: ${content === edited}`;
+      }
+      expect(seen).toEqual({
+        null: 'answered "null"',
+        '[]': 'answered "[]"',
+        '"text"': 'answered "\\"text\\""',
+        '{}': 'answered "{}"',
+        '{"code":null}': 'answered "{\\"code\\":null}"',
+        '{"code":null,"errors":{}}': 'answered "{\\"code\\":null,\\"errors\\":{}}"',
+        '{"code":5,"errors":[]}': 'answered "{\\"code\\":5,\\"errors\\":[]}"',
+        '{"code":null,"errors":[null]}': 'answered "{\\"code\\":null,\\"errors\\":[null]}"',
+        '{"code":null,"errors":[{"code":"X"}]}': 'answered "{\\"code\\":null,\\"errors\\":[{\\"code\\":\\"X\\"}]}"',
+        '{"code":null,"errors":[],"map":null}': 'built: true',
+      });
+    } finally {
+      answering.close();
+    }
+  });
+
   test('without a reachable dev process the loader says to restart next dev', async () => {
     const { root, options } = await dev({ 'page.tsx': PAGE });
     const edited = PAGE.replace('x</main>', 'y</main>');
