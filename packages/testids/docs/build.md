@@ -98,12 +98,18 @@ the package never imports `esbuild` and never depends on it. On this lane the pl
   rewritten;
 - rewrites each stamp: removed in a stripping build, `stampProps(...)` in a keeping build;
 - pins `omitTestIdAttribute` to the lane's decision;
-- refuses a build that bundles the generated module (`MACRO_REGISTRY_IMPORT`) when esbuild loads
-  it, however the build reached it (an import, a re-export, `import()` or `require()`, a computed
-  `import()`, a glob), and names each module of the build that imports it, at that line, resolved
-  as the module's tsconfig resolves it (a `paths` alias, a `.js` specifier). An import the compiler
-  erases brings nothing in and fails nothing: `import type`, `export type … from`, and an import
-  whose every name is a `type` unless `verbatimModuleSyntax` keeps it.
+- refuses a module that imports the generated module by a relative `import`
+  (`MACRO_REGISTRY_IMPORT`, at that import's line) when esbuild resolves that path from it: the
+  path as written, or with `.ts` or `.tsx`. esbuild resolves only the imports it keeps, so an import
+  the compiler erases brings nothing in (`import type`, and an import whose every name is a `type`
+  or is used only as a type, unless `verbatimModuleSyntax` keeps it): a module whose only path to
+  the generated module is such an import builds. A module that reaches it only by a re-export,
+  `import()`, `require()`, a `paths` alias, a glob or a `.js` specifier is not refused on this lane,
+  as 2.0.1 did not refuse it; the Next.js adapter refuses the module whatever brought it in.
+
+The plugin judges what esbuild hands it, and esbuild hands a module, or a path to resolve, to the
+first plugin that answers for it: put `testIdsPlugin()` before a plugin that loads the project's
+modules or resolves relative paths.
 
 Two checks stop at this boundary. The first is the artifact scan, which inspects Rollup's emitted
 chunks and HTML - esbuild does not hand them over in the same shape. If you need the same verdict,

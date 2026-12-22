@@ -9,19 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## @playwright-elements/testids [2.1.0] - 2026-12-22
 
-### 💥 Breaking changes
-
-It rejects code that 2.0.1 built.
-
-- The esbuild adapter refused a relative `import` of the generated registry at its line, whether or
-  not the compiler kept it, and nothing else. It now refuses the build when esbuild loads the
-  generated module, however it was reached (an import, a re-export, `import()`, `require()`, a
-  `paths` alias, a computed `import()`, a glob), as `MACRO_REGISTRY_IMPORT`, and names each module
-  of the build that imports it. A build that brought it in any way but a relative `import` was
-  built by 2.0.1 and now fails; an import the compiler erases (`import type`, an import whose every
-  name is a `type`) no longer does. Import the registry in tests only, as `MACRO_REGISTRY_IMPORT`
-  on the Vite adapter already says.
-
 ### ✨ Added
 
 - A tag the type checker types as tag names only (`headingTag: 'h1' | 'h2'`, or a type parameter
@@ -48,6 +35,12 @@ It rejects code that 2.0.1 built.
 
 ### 🐛 Fixed
 
+- The esbuild adapter refused a module with a relative `import` of the generated registry even
+  when the compiler erased that import (`import type`, an import whose every name is a `type`, a
+  value import used only as a type). It now refuses such a module only when esbuild resolves that
+  path from it, which esbuild does not do for an import it drops, and names that import's line:
+  every build 2.0.1 accepted still builds, and a module whose only path to the registry is an import
+  esbuild drops no longer fails one.
 - `generate-registry` answered an argument error in text whatever `--format` said, with the usage
   after it: an unknown command or option, and a malformed `--forward` entry. Under `--format json`
   it is now one `ARGUMENTS` entry in the JSON array on stderr, as every other diagnostic is; text
