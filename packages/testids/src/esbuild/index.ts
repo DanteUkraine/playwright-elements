@@ -134,16 +134,13 @@ const namesRegistry = (importer: string, specifier: string, registry: string): b
 
 /**
  * True when the module has a relative `import` of the generated registry, as
- * 2.0.1 matched it. `import type` never brings it in and does not count; whether
- * another import does is esbuild's call, made when it resolves the path.
+ * 2.0.1 matched it, `import type` included. Whether a path to it is bundled is
+ * esbuild's call, made when it resolves the path: an import it erases never is.
  */
 const importsRegistry = (ts: Ts, sourceFile: import('typescript').SourceFile, file: string, registry: string): boolean =>
   sourceFile.statements.some(
     (statement) =>
-      ts.isImportDeclaration(statement) &&
-      ts.isStringLiteral(statement.moduleSpecifier) &&
-      !statement.importClause?.isTypeOnly &&
-      namesRegistry(file, statement.moduleSpecifier.text, registry),
+      ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier) && namesRegistry(file, statement.moduleSpecifier.text, registry),
   );
 
 const REGISTRY_REFUSAL =

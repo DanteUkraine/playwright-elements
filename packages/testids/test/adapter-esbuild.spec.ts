@@ -185,20 +185,23 @@ test('a module that imports the registry is refused when esbuild follows a path 
   writeFileSync(reads, "export const before = 1;\nimport { ids } from './testIds/registry.generated';\n\nexport const header = ids.board.header;\n");
   const typeOnly = join(app.dir, 'src', 'types.ts');
   writeFileSync(typeOnly, "import type { ids } from './testIds/registry.generated';\nexport * from './testIds/registry.generated';\nexport type Ids = typeof ids;\n");
+  const reexport = join(app.dir, 'src', 'reexport.ts');
+  writeFileSync(reexport, "export * from './testIds/registry.generated';\n");
   await app.start();
-  await expect(app.load(reads)).resolves.toBeDefined();
-  await expect(app.load(typeOnly)).resolves.toBeDefined();
+  for (const file of [reads, typeOnly, reexport]) await expect(app.load(file), file).resolves.toBeDefined();
   const refusal =
     '[playwright-elements/testids] macro build failed: [MACRO_REGISTRY_IMPORT] esbuild bundles the generated registry through this import, from a module that imports it: it is a test artifact, and app code that imports it ships the module that reads test IDs to production. Import it from your tests instead';
   expect(() => app.resolve('./testIds/registry.generated', reads)).toThrow(refusal);
   expect(() => app.resolve('./testIds/registry.generated.ts', reads)).toThrow(refusal);
   // Named by where it resolves, not by how its text ends.
   expect(() => app.resolve('./testIds/registry.generated.ts/.', reads)).toThrow(refusal);
-  // 2.0.1 built these: another spelling of the path, an alias, a bare path, and a module whose only import of it is `import type`.
+  // An `import type` counts, as in 2.0.1: the re-export beside it is what esbuild follows.
+  expect(() => app.resolve('./testIds/registry.generated', typeOnly)).toThrow(refusal);
+  // 2.0.1 built these: another spelling of the path, an alias, a bare path, and a module with no import of it.
   expect(app.resolve('./testIds/registry.generated.js', reads)).toBeNull();
   expect(app.resolve('@/testIds/registry.generated', reads)).toBeNull();
   expect(app.resolve('testIds/registry.generated', reads)).toBeNull();
-  expect(app.resolve('./testIds/registry.generated', typeOnly)).toBeNull();
+  expect(app.resolve('./testIds/registry.generated', reexport)).toBeNull();
   await expect(app.load(registry)).resolves.toBeDefined();
 });
 
@@ -531,6 +534,7 @@ test('a real esbuild build places the refusal at the path esbuild followed, neve
     'another spelling': "import { type ids } from './testIds/registry.generated';\nimport './testIds/registry.generated.ts';\nexport type Ids = typeof ids;\n",
     'the same spelling': "import { type ids } from './testIds/registry.generated';\nimport './testIds/registry.generated';\nexport type Ids = typeof ids;\n",
     're-export': "import { type ids } from './testIds/registry.generated';\nexport { ids as shipped } from './testIds/registry.generated';\nexport type Ids = typeof ids;\n",
+    'import type, then a re-export': "import type { ids } from './testIds/registry.generated';\nexport * from './testIds/registry.generated';\nexport type Ids = typeof ids;\n",
   };
   const seen: Record<string, { shipped: boolean; at: string[] }> = {};
   for (const [name, source] of Object.entries(sources)) {
@@ -543,7 +547,7 @@ test('a real esbuild build places the refusal at the path esbuild followed, neve
     };
   }
   const followed = { shipped: true, at: ['src/entry.ts:2'] };
-  expect(seen).toEqual({ 'another spelling': followed, 'the same spelling': followed, 're-export': followed });
+  expect(seen).toEqual({ 'another spelling': followed, 'the same spelling': followed, 're-export': followed, 'import type, then a re-export': followed });
 });
 
 test('the registry module loads like any other when no relative import brought it in (a computed import(), a glob), as in 2.0.1', async () => {
