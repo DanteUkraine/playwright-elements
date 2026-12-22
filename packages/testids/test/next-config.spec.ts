@@ -599,8 +599,14 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
       for (let written = 0; written <= 64 && !socket.destroyed; written += 1) {
         await new Promise<void>((next) => {
           if (socket.write(chunk)) return next();
-          socket.once('drain', next);
-          socket.once('close', next);
+          // Whichever comes first settles this write; the other listener goes with it.
+          const settle = (): void => {
+            socket.off('drain', settle);
+            socket.off('close', settle);
+            next();
+          };
+          socket.once('drain', settle);
+          socket.once('close', settle);
         });
       }
     });
