@@ -75,12 +75,10 @@ test.describe('a forward entry is "<module>#<export>"', () => {
   });
 
   test('an entry with no module, no export or an export that is no identifier is refused by name', () => {
-    const { entries, errors } = parseForwardEntries(['next/link', '#Link', 'next/link#', 'next/link#icon-button']);
+    const spelled = ['next/link', '#Link', 'next/link#', 'next/link#icon-button'];
+    const { entries, errors } = parseForwardEntries(spelled);
     expect(entries).toEqual([]);
-    expect(errors).toHaveLength(4);
-    for (const [index, spelled] of ['next/link', '#Link', 'next/link#', 'next/link#icon-button'].entries()) {
-      expect(errors[index]).toContain(JSON.stringify(spelled));
-    }
+    expect(errors).toEqual(spelled.map((entry) => expect.stringContaining(JSON.stringify(entry))));
   });
 });
 
