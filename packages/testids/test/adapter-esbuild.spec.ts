@@ -552,6 +552,31 @@ test('a real esbuild build places the refusal at the path esbuild followed, neve
   expect(seen).toEqual({ 'another spelling': followed, 'the same spelling': followed, 're-export': followed, 'import type, then a re-export': followed });
 });
 
+test('in a module the plugin rewrote, the refusal is placed at the line of the path esbuild followed, in either lane', async () => {
+  const rewritten = [
+    "import type { ids } from './testIds/registry.generated';",
+    "import { h } from './h';",
+    'export const View = () => (',
+    '  <header',
+    "    {...testIdProps('board.title')}",
+    '  >Board</header>',
+    ');',
+    "export { ids as shipped } from './testIds/registry.generated';",
+    'export type Ids = typeof ids;',
+    '',
+  ].join('\n');
+  const seen: Record<string, string[]> = {};
+  for (const lane of ['strip', 'keep'] as const) {
+    const app = harness();
+    writeRegistry(app, "export const ids = { marker: 'REGISTRY_MARKER' };\n");
+    writeFileSync(join(app.dir, 'src', 'rewritten.tsx'), rewritten);
+    writeFileSync(join(app.dir, 'src', 'entry.ts'), "export * from './rewritten';\n");
+    seen[lane] = await refusedAt(bundleEntry(app, [testIdsPlugin({ lane })]));
+  }
+  // The strip lane removes the stamp and its line break; the keep lane adds the runtime import.
+  expect(seen).toEqual({ strip: ['src/rewritten.tsx:8'], keep: ['src/rewritten.tsx:8'] });
+});
+
 test('where esbuild may not hand the plugin the path, a module that imports the registry is refused when it loads, as 2.0.1 refused it', async () => {
   const { build } = await import('esbuild');
   // Resolves every relative path itself, so esbuild never asks a later plugin.

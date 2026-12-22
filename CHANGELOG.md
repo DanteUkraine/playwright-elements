@@ -48,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   asks a plugin to resolve a path only while it bundles and no plugin before it answered, so in a
   build with `bundle` off, or with another plugin first, the module is refused when it loads, as
   2.0.1 refused it.
+- The esbuild adapter handed esbuild a rewritten module whose lines had moved (the runtime import
+  added in the keeping lane, a multi-line stamp removed in the stripping one), and esbuild has no
+  source map for it, so a location it reported there was off by a line or more. Every line now
+  keeps its number.
 - `generate-registry` answered an argument error in text whatever `--format` said, with the usage
   after it: an unknown command or option, and a malformed `--forward` entry. Under `--format json`
   it is now one `ARGUMENTS` entry in the JSON array on stderr, as every other diagnostic is; text

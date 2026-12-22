@@ -161,6 +161,9 @@ export const applyEdits = (code: string, edits: readonly MacroEdit[]): string =>
  *   stamp there could not reach the typed registry (`generate-registry generate`
  *   scans the program's files), so it is refused with the coordinates and the
  *   way to include the file — the build never invents an ID the registry lacks.
+ * @param keepLines true when the caller hands the result on with no source map
+ *   (esbuild): every line keeps its number, so a line esbuild reports in the
+ *   result is the module's. A column on a line the result changed is not.
  */
 export function transformMacroModule(
   ts: Ts,
@@ -172,6 +175,7 @@ export function transformMacroModule(
   checker: import('typescript').TypeChecker | undefined,
   inProject = true,
   forward?: ModuleForward,
+  keepLines = false,
 ): MacroTransformResult {
   const analysis = analyzeStamps(ts, sourceFile, checker, file, attribute, forward);
   const errors = [...analysis.diagnostics];
@@ -200,7 +204,8 @@ export function transformMacroModule(
     for (const node of analysis.nodes) {
       let start = node.spread.getStart(sourceFile);
       while (start > 0 && /\s/.test(code[start - 1])) start -= 1;
-      edits.push({ start, end: node.spread.getEnd() });
+      const end = node.spread.getEnd();
+      edits.push(keepLines ? { start, end, replacement: code.slice(start, end).replace(/[^\r\n]/g, '') } : { start, end });
     }
   } else {
     // Dev/E2E: rewrite the callee to the shared runtime helper and import it once.
@@ -217,10 +222,12 @@ export function transformMacroModule(
     // import in front of it turns a client component into a server one.
     const prologue = directivePrologueEnd(ts, sourceFile);
     const runtimeImport = `import { stampProps as ${alias} } from '${STAMP_RUNTIME_MODULE}';`;
+    // With keepLines the import shares the line it joins; after a directive, a semicolon ends the directive first.
+    const separator = keepLines ? '' : '\n';
     edits.push(
       prologue === undefined
-        ? { start: 0, end: 0, replacement: `${runtimeImport}\n` }
-        : { start: prologue, end: prologue, replacement: `\n${runtimeImport}` },
+        ? { start: 0, end: 0, replacement: `${runtimeImport}${separator}` }
+        : { start: prologue, end: prologue, replacement: `${keepLines && code[prologue - 1] !== ';' ? ';' : separator}${runtimeImport}` },
     );
   }
   return { code: applyEdits(code, edits), stamps: analysis.stamps, errors: [], edits };

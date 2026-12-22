@@ -250,6 +250,7 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
             current?.checker,
             current !== undefined,
             current?.forward ?? (forwardEntries.entries.length ? 'unread' : undefined),
+            true,
           );
           if (result.errors.length) {
             throw new Error(`[playwright-elements/testids] macro build failed:\n${format(result.errors)}`);

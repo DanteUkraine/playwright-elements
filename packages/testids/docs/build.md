@@ -98,6 +98,9 @@ the package never imports `esbuild` and never depends on it. On this lane the pl
   rewritten;
 - rewrites each stamp: removed in a stripping build, `stampProps(...)` in a keeping build;
 - pins `omitTestIdAttribute` to the lane's decision;
+- hands esbuild each module it rewrites with every line where it was, so a line esbuild reports
+  in it (a path it cannot resolve, the refusal below) is the module's line; a column on a line the
+  adapter changed (the first, in a keeping build, which takes the runtime import) is not;
 - refuses a module that imports the generated module by a relative `import` (`import type`
   included; the path as written, or with `.ts` or `.tsx`) when esbuild resolves such a path from that module
   (`MACRO_REGISTRY_IMPORT`, which esbuild places at the path it followed). esbuild resolves only

@@ -136,3 +136,44 @@ test('the injected helper import shifts every line by one and says so', async ()
   expect(mapped[0]).toBe(0);
   expect(mapped[1]).toBe(0);
 });
+
+test('with keepLines, every line keeps its number: a multi-line stamp stripped, and the runtime import kept on the line it joins, after any directive', async () => {
+  const ts: Ts = await loadTypescript();
+  const body = ['export const View = () => (', '  <header', "    {...testIdProps('board.header')}", '  >Board</header>', ');', 'export const marker = 1;'];
+  const prologues: Record<string, string[]> = {
+    'no directive': [],
+    "'use client';": ["'use client';"],
+    "'use client'": ["'use client'"],
+    "'use client' 'use strict';": ["'use client'", "'use strict';"],
+  };
+  const lanes = { strip: true, keep: false };
+  const seen: Record<string, { lines: number; marker: number; syntax: unknown; first: string }> = {};
+  for (const [directives, prologue] of Object.entries(prologues)) {
+    const code = [...prologue, ...body].join('\n');
+    for (const [lane, strip] of Object.entries(lanes)) {
+      const sourceFile = ts.createSourceFile('view.tsx', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+      const result = transformMacroModule(ts, code, 'view.tsx', 'data-testid', strip, sourceFile, undefined, true, undefined, true);
+      expect(result.errors).toEqual([]);
+      const out = result.code!;
+      const parsed = ts.createSourceFile('out.tsx', out, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+      const transpiled = ts.transpileModule(out, { fileName: 'out.tsx', reportDiagnostics: true, compilerOptions: { jsx: ts.JsxEmit.Preserve } });
+      seen[`${directives}, ${lane}`] = {
+        lines: out.split('\n').length - code.split('\n').length,
+        marker: out.split('\n').indexOf('export const marker = 1;') - (prologue.length + body.length - 1),
+        syntax: transpiled.diagnostics,
+        first: parsed.statements[0].getText(parsed),
+      };
+    }
+  }
+  const expected = (first: string) => ({ lines: 0, marker: 0, syntax: [], first });
+  expect(seen).toEqual({
+    'no directive, strip': expected('export const View = () => (\n  <header\n\n  >Board</header>\n);'),
+    'no directive, keep': expected("import { stampProps as __peStampProps } from '@playwright-elements/testids/stamp';"),
+    "'use client';, strip": expected("'use client';"),
+    "'use client';, keep": expected("'use client';"),
+    "'use client', strip": expected("'use client'"),
+    "'use client', keep": expected("'use client';"),
+    "'use client' 'use strict';, strip": expected("'use client'"),
+    "'use client' 'use strict';, keep": expected("'use client'"),
+  });
+});
