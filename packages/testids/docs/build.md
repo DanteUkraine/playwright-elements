@@ -102,12 +102,14 @@ the package never imports `esbuild` and never depends on it. On this lane the pl
   in it (a path it cannot resolve, the refusal below) is the module's line; a column on a line the
   adapter changed (the first, in a keeping build, which takes the runtime import) is not;
 - refuses a module that imports the generated module by a relative `import` (`import type`
-  included; the path as written, or with `.ts` or `.tsx`) when esbuild resolves such a path from that module
-  (`MACRO_REGISTRY_IMPORT`, which esbuild places at the path it followed). esbuild resolves only
-  the imports it keeps, so an import the compiler erases brings nothing in (`import type`, and an
-  import whose every name is a `type` or is used only as a type, unless `verbatimModuleSyntax`
-  keeps it): a module whose only path to the generated module is such an import builds, and one
-  that also re-exports it is refused at the re-export, as 2.0.1 refused it. A module with no such
+  included; the path as written, or with `.ts` or `.tsx`), as 2.0.1 refused it, in a build that
+  bundles the generated module (`MACRO_REGISTRY_IMPORT`). When esbuild resolves such a path from
+  that module, it places the error at the path it followed; when the generated module came in by
+  another path (a `.js` specifier, a `paths` alias, a glob, another module), the module is refused
+  when the build ends, at its `import`. esbuild resolves only the imports it keeps, so an import
+  the compiler erases brings nothing in (`import type`, and an import whose every name is a `type`
+  or is used only as a type, unless `verbatimModuleSyntax` keeps it): a module whose only path to
+  the generated module is such an import builds while nothing else bundles it. A module with no such
   `import`, which reaches it only by a re-export, `import()`, `require()`, a `paths` alias, a glob
   or a `.js` specifier, is not refused on this lane, as 2.0.1 did not refuse it; the Next.js
   adapter refuses the module whatever brought it in. esbuild resolves paths only while it
