@@ -1901,11 +1901,11 @@ export function analyzeStamps(
             ? `${JSON.stringify(verdict.name)} is not proven here: a local const only counts when its initializer is an object literal with statically known keys AND every other use of it is a spread. Passing it to a call, assigning it to an alias, writing through a member or exporting it keeps ${JSON.stringify(attribute)} reachable at render time, and a name built at render time is invisible to the artifact scan`
             : `a spread of the name ${JSON.stringify(verdict.name)} is not proven here: this module is outside every tsconfig the build analyzed, so its symbol cannot be resolved and the object's keys cannot be read`
           : `${JSON.stringify(verdict.node.getText(sourceFile))} is not an inline object literal, so macro mode cannot read its keys`;
-      error(
-        'UNSAFE_SPREAD',
-        verdict.node,
-        `${what}. Enumerate the props the element needs ({...{ id: props.id }}), or strip the reserved key with the verified helper ({...omitTestIdAttribute(props)} from @playwright-elements/testids/strippable - the adapter forces the removal in production and keeps the stamp in E2E)`,
-      );
+      // The helper is recognized by symbol, so a module without a checker has no helper to offer.
+      const helper = checker
+        ? 'strip the reserved key with the verified helper ({...omitTestIdAttribute(props)} from @playwright-elements/testids/strippable - the adapter forces the removal in production and keeps the stamp in E2E)'
+        : `add ${JSON.stringify(fileName.split(/[\\/]/).pop() ?? 'this file')} to the "include" of a tsconfig in the project: the verified helper {...omitTestIdAttribute(props)} is recognized only in a module the build analyzed`;
+      error('UNSAFE_SPREAD', verdict.node, `${what}. Enumerate the props the element needs ({...{ id: props.id }}), or ${helper}`);
     }
   };
 

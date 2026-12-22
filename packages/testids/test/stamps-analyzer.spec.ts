@@ -609,6 +609,20 @@ const props: Record<string, string> = { title: "safe" };
 const spread = { ...props, [attr]: "computed" };
 export const A = () => <main {...spread}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
   });
+
+  test('an opaque spread is refused with the tsconfig include as its fix, never the helper the same module would refuse', () => {
+    const module = (spread: string): string => `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';
+export const A = (props: Record<string, string>) => <main {...${spread}}>x</main>;`;
+    for (const spread of ['omitTestIdAttribute(props)', 'props']) {
+      const [refusal] = analyzeParsed(module(spread)).diagnostics;
+      expect(refusal.code, spread).toBe('UNSAFE_SPREAD');
+      expect(refusal.message, spread).toContain('add "App.tsx" to the "include" of a tsconfig in the project: the verified helper');
+      expect(refusal.message, spread).not.toContain('strip the reserved key with the verified helper');
+    }
+    // With a checker the helper is the verified form, and the refusal still offers it.
+    expect(codes(module('omitTestIdAttribute(props)'))).toEqual([]);
+    expect(analyze(module('props')).diagnostics[0].message).toContain('strip the reserved key with the verified helper');
+  });
 });
 
 test.describe('the forwarding helper form is matched against what the adapter rewrites', () => {

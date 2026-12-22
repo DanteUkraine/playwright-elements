@@ -50,6 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   module's directives.
 - `docs/build.md` said an opaque spread fails only on an element with a stamp; it fails on every
   plain lowercase tag (`<div>`, not `<motion.div>`), stamped or not, as the README says.
+- In a module no tsconfig includes, the refusal of an opaque spread offered
+  `{...omitTestIdAttribute(props)}` as the fix, which is recognized only in a module the build
+  analysed, so following it gave the same refusal. It now says to enumerate the props or add the
+  module to a tsconfig.
 
 ---
 
