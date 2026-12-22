@@ -88,15 +88,32 @@ export function resolveForwardEntries(
   const checker = program.getTypeChecker();
   const unaliased = (symbol: import('typescript').Symbol): import('typescript').Symbol =>
     symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
-  /** The component a `const` copies (`const L = Link`, `const L = ui.Link`), or undefined. */
-  const copied = (symbol: import('typescript').Symbol): import('typescript').Symbol | undefined => {
-    const declaration = symbol.valueDeclaration;
-    if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) return undefined;
-    if (!(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return undefined;
-    let value = declaration.initializer;
+  const isConst = (declaration: import('typescript').VariableDeclaration): boolean => (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0;
+  /** The symbol an expression names: an identifier, or a member, behind parentheses, `as`, `satisfies` or `!`. */
+  const named = (expression: import('typescript').Expression): import('typescript').Symbol | undefined => {
+    let value = expression;
     while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value)) value = value.expression;
     if (ts.isIdentifier(value)) return checker.getSymbolAtLocation(value);
     return ts.isPropertyAccessExpression(value) ? checker.getSymbolAtLocation(value.name) : undefined;
+  };
+  /**
+   * The component a declaration holds: a `const` that copies it (`const L = Link`,
+   * `const L = ui.Link`) or destructures it (`const { Link: L } = ui`), or an
+   * object literal's property (`{ Link }`, `{ nav: Link }`). Undefined otherwise.
+   */
+  const copied = (symbol: import('typescript').Symbol): import('typescript').Symbol | undefined => {
+    const declaration = symbol.valueDeclaration;
+    if (!declaration) return undefined;
+    if (ts.isShorthandPropertyAssignment(declaration)) return checker.getShorthandAssignmentValueSymbol(declaration);
+    if (ts.isPropertyAssignment(declaration)) return named(declaration.initializer);
+    if (ts.isBindingElement(declaration)) {
+      const holder = declaration.parent.parent;
+      if (!ts.isObjectBindingPattern(declaration.parent) || declaration.dotDotDotToken || !ts.isVariableDeclaration(holder) || !holder.initializer || !isConst(holder)) return undefined;
+      const key = declaration.propertyName ?? declaration.name;
+      if (!ts.isIdentifier(key) && !ts.isStringLiteral(key)) return undefined;
+      return checker.getPropertyOfType(checker.getTypeAtLocation(holder.initializer), key.text);
+    }
+    return ts.isVariableDeclaration(declaration) && declaration.initializer && isConst(declaration) ? named(declaration.initializer) : undefined;
   };
   // An entry names a component, and a `const` that copies it is that component.
   const final = (symbol: import('typescript').Symbol): import('typescript').Symbol => {

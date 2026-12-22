@@ -120,7 +120,7 @@ test.describe('a stamp on a declared forwarding component', () => {
     expect(project({ 'Link.tsx': LINK, 'App.tsx': `import './Link';\n${app}` }, ['./Link#Link']).codes).toEqual(['MACRO_NON_DOM']);
   });
 
-  test('matches a const that copies the declared component, through a member and a type assertion; a let, a pick between two and a wrapper are other components', () => {
+  test('matches a const that copies, destructures or holds the declared component; a let, an array element, a pick between two and a wrapper are other components', () => {
     const files = (copy: string, tag: string) => ({
       'Link.tsx': LINK,
       'ui.ts': `export { Link } from './Link';\n`,
@@ -132,9 +132,16 @@ test.describe('a stamp on a declared forwarding component', () => {
       member: ['const Copy = ui.Link;', 'Copy'],
       asserted: ['const Copy = (Link as typeof Link);', 'Copy'],
       memberOfCopy: ['const parts = ui;\nconst Copy = parts.Link;', 'Copy'],
+      destructured: ['const { Link: Copy } = ui;', 'Copy'],
+      destructuredModule: ["declare const loaded: typeof import('./ui');\nconst { Link: Copy } = loaded;", 'Copy'],
+      heldShorthand: ['const parts = { Link };', 'parts.Link'],
+      heldAssigned: ['const parts = { nav: ui.Link };', 'parts.nav'],
+      destructuredHolder: ['const parts = { nav: Link };\nconst { nav: Copy } = parts;', 'Copy'],
     };
     const others = {
       let: ['let Copy = Link;', 'Copy'],
+      letDestructured: ['let { Link: Copy } = ui;', 'Copy'],
+      arrayElement: ['const [Copy] = [Link];', 'Copy'],
       picked: ['declare const cond: boolean;\nconst Copy = cond ? Link : ui.Link;', 'Copy'],
       wrapper: ['const Copy = (props: { href: string }) => <i title={props.href} />;', 'Copy'],
     };

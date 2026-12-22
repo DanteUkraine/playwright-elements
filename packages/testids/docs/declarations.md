@@ -55,9 +55,11 @@ icon button. Name it in `forward` as `<module>#<export>`, in the build plugin an
 
 The entry is resolved the way an import written beside the project's `tsconfig.json` is (a
 `paths` alias works), wherever the bundler runs from, so the plugin and the generator read the
-same entries. The component is matched by symbol, through imports, re-exports and a `const` that
-copies it (`const L = Link`, `const L = ui.Link`): a local `Link`, a `let` copy or a pick between
-two components is still a component. An entry the project
+same entries. The component is matched by symbol: through imports and re-exports, a member of a
+namespace or module that holds it, and a `const` that copies it (`const L = Link`), destructures
+it (`const { Link: L } = ui`) or holds it in an object literal (`const nav = { Link }`). A local
+`Link`, a `let` copy, an array element, a parameter, a pick between two components and a call's
+result (`next/dynamic`, a higher-order component) are other components. An entry the project
 cannot resolve is `UNRESOLVED_FORWARD`. The declaration is trusted: a component that drops its
 props loses the ID in the E2E lane, and the test that looks for it fails.
 

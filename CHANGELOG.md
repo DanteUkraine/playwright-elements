@@ -29,8 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Forwarding components: `forward` on the Vite, esbuild and Next.js adapters and `--forward` on
   `generate-registry` name, as `<module>#<export>`, the components that pass a stamp on to the
   one element they render. A stamp on such a component is accepted; the component is matched by
-  symbol, through imports, re-exports and a `const` that copies it, so another component with the
-  same name is still `MACRO_NON_DOM`. A relative entry is
+  symbol, through imports, re-exports and a `const` that copies, destructures or holds it, so
+  another component with the same name is still `MACRO_NON_DOM`. A relative entry is
   resolved from the tsconfig's directory everywhere, so the plugins and the generator take the
   same entries. An entry the project cannot resolve is the new `UNRESOLVED_FORWARD`. In a module a
   tsconfig includes, every other spread on a forwarder is judged as one on a DOM element, with or
