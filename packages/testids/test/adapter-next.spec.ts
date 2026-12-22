@@ -66,9 +66,14 @@ const freePort = async (): Promise<number> => {
 };
 
 /** Starts `next start` or `next dev` and resolves once it answers. */
-const serve = async (dir: string, command: 'start' | 'dev', extra: Record<string, string> = {}): Promise<{ url: string; child: ChildProcess; log: () => string }> => {
+const serve = async (
+  dir: string,
+  command: 'start' | 'dev',
+  extra: Record<string, string> = {},
+  flags: readonly string[] = [],
+): Promise<{ url: string; child: ChildProcess; log: () => string }> => {
   const port = await freePort();
-  const child = spawn(process.execPath, [nextBin(), command, '--hostname', '127.0.0.1', '--port', String(port)], {
+  const child = spawn(process.execPath, [nextBin(), command, ...flags, '--hostname', '127.0.0.1', '--port', String(port)], {
     cwd: dir,
     env: env(extra),
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -181,7 +186,7 @@ for (const bundler of ['turbopack', 'webpack'] as const) {
       }
     });
 
-    test('a production build ships no ID: not in the HTML, the DOM or any file it wrote', async () => {
+    test('a production build ships no ID: not in the HTML, the DOM, or a file it wrote under .next/static or .next/server', async () => {
       const app = fixture();
       const built = build(app.dir, bundler);
       expect(built.status, built.stderr + built.stdout).toBe(0);
@@ -354,23 +359,26 @@ test('a stamp in a module no tsconfig includes fails the build', () => {
   expect(built.stderr + built.stdout).toMatch(/outside\/Badge\.tsx:1:\d+ \[MACRO_OUT_OF_PROJECT\]/);
 });
 
-test('next dev keeps the IDs, and an edit is held to the same rules before it renders', async () => {
-  test.setTimeout(240_000);
-  const app = fixture();
-  const server = await serve(app.dir, 'dev');
-  try {
-    expect((await read(server.url)).ids).toEqual(KEPT);
-    const page = join(app.dir, 'app', 'page.tsx');
-    const original = readFileSync(page, 'utf8');
-    // A keyed stamp: proving its key needs the checker, which only the dev process holds.
-    writeFileSync(page, original.replace("testIdProps('watchlist.row', rowId)", "testIdProps('watchlist.item', rowId)"));
-    await expect.poll(async () => (await read(server.url)).ids, { timeout: 60_000 }).toContain('li|pe1.watchlist.item@4:AAPL');
-    writeFileSync(page, original.replace('{ rowId }: { rowId: string }', '{ rowId }: { rowId: number }').replace('rowId={symbol}', 'rowId={symbol.length}'));
-    await expect.poll(async () => `${await (await fetch(server.url)).text()}\n${server.log()}`, { timeout: 60_000 }).toMatch(/app\/page\.tsx:\d+:\d+ \[MACRO_KEY_TYPE\]/);
-    // A rule only the whole project can judge: a path Lane.tsx already declares.
-    writeFileSync(page, original.replace("testIdProps('home.main')", "testIdProps('lane.heading')"));
-    await expect.poll(async () => `${await (await fetch(server.url)).text()}\n${server.log()}`, { timeout: 60_000 }).toMatch(/\[DUPLICATE_PATH\]/);
-  } finally {
-    await stop(server.child);
-  }
-});
+// `next dev` runs Turbopack unless told otherwise; webpack's dev compiler reaches the loader on its own path.
+for (const [bundler, flags] of [['turbopack', []], ['webpack', ['--webpack']]] as const) {
+  test(`next dev with ${bundler} keeps the IDs, and an edit is held to the same rules before it renders`, async () => {
+    test.setTimeout(240_000);
+    const app = fixture();
+    const server = await serve(app.dir, 'dev', {}, flags);
+    try {
+      expect((await read(server.url)).ids).toEqual(KEPT);
+      const page = join(app.dir, 'app', 'page.tsx');
+      const original = readFileSync(page, 'utf8');
+      // A keyed stamp: proving its key needs the checker, which only the dev process holds.
+      writeFileSync(page, original.replace("testIdProps('watchlist.row', rowId)", "testIdProps('watchlist.item', rowId)"));
+      await expect.poll(async () => (await read(server.url)).ids, { timeout: 60_000 }).toContain('li|pe1.watchlist.item@4:AAPL');
+      writeFileSync(page, original.replace('{ rowId }: { rowId: string }', '{ rowId }: { rowId: number }').replace('rowId={symbol}', 'rowId={symbol.length}'));
+      await expect.poll(async () => `${await (await fetch(server.url)).text()}\n${server.log()}`, { timeout: 60_000 }).toMatch(/app\/page\.tsx:\d+:\d+ \[MACRO_KEY_TYPE\]/);
+      // A rule only the whole project can judge: a path Lane.tsx already declares.
+      writeFileSync(page, original.replace("testIdProps('home.main')", "testIdProps('lane.heading')"));
+      await expect.poll(async () => `${await (await fetch(server.url)).text()}\n${server.log()}`, { timeout: 60_000 }).toMatch(/\[DUPLICATE_PATH\]/);
+    } finally {
+      await stop(server.child);
+    }
+  });
+}
