@@ -6,7 +6,7 @@
  */
 
 import { test, expect } from '@playwright/test';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { connect, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -14,6 +14,7 @@ import { dirname, join, resolve } from 'node:path';
 import ts from 'typescript';
 import { withTestIds, type NextConfigLike, type WebpackConfigLike } from '../lib/next/index';
 import testIdsLoader = require('../lib/next/loader');
+import { readTransformCache, writeJsonAtomic } from '../lib/next/cache';
 
 const PKG_ROOT = resolve(__dirname, '..');
 const BUILD = 'phase-production-build';
@@ -376,6 +377,28 @@ test('the registry guard compares canonical paths: the registry of a project ope
     );
     expect(loaded?.message, dir).toMatch(/registry\.generated\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
   }
+});
+
+test('the transform cache is read again whenever the file is replaced, at the same size and mtime too', () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-transform-cache-')));
+  dirs.push(dir);
+  const file = join(dir, 'keep.json');
+  const cache = (build: string) => ({ version: 1, build, key: 'k', files: {} });
+  // A whole second, so every file below can be given exactly the same mtime.
+  const second = Math.floor(Date.now() / 1000) - 60;
+  const write = (build: string): void => {
+    writeJsonAtomic(file, cache(build));
+    utimesSync(file, second, second);
+  };
+  write('a');
+  expect(readTransformCache(file)?.build).toBe('a');
+  write('b');
+  expect(statSync(file).size).toBe(Buffer.byteLength(JSON.stringify(cache('a'))));
+  expect(readTransformCache(file)?.build).toBe('b');
+  rmSync(file);
+  expect(readTransformCache(file)).toBeUndefined();
+  write('c');
+  expect(readTransformCache(file)?.build).toBe('c');
 });
 
 /** True when nothing listens on the port any more. */

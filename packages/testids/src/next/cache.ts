@@ -71,12 +71,16 @@ export const readJson = <T>(file: string): T | undefined => {
 
 const loaded = new Map<string, { readonly stamp: string; readonly cache: TransformCache | undefined }>();
 
-/** The cache at `file`, read again only when the file on disk changed. */
+/**
+ * The cache at `file`, read again only when the file on disk changed. The
+ * writer replaces it by a rename, so its inode and change time are new each
+ * time even where the size and the mtime are not.
+ */
 export const readTransformCache = (file: string): TransformCache | undefined => {
   let stamp = '';
   try {
-    const stat = statSync(file);
-    stamp = `${stat.mtimeMs}:${stat.size}`;
+    const stat = statSync(file, { bigint: true });
+    stamp = `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
   } catch {
     return undefined;
   }
