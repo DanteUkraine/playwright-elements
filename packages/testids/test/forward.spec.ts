@@ -229,6 +229,27 @@ test.describe('in a module no tsconfig includes, while the build names forwarder
     expect(verdicts).toEqual(Object.fromEntries(Object.keys(bound).map((name) => [name, ['UNSAFE_SPREAD']])));
   });
 
+  test('a declaration initialised to require() or a member of it counts as an import, as TypeScript binds one in a JavaScript module; a later assignment does not', () => {
+    const bound = {
+      member: spreadOn("const Link = require('next/link').default;", 'Link'),
+      bare: spreadOn("const UI = require('../src/ui');", 'UI.Link'),
+      destructured: spreadOn("const { NavLink } = require('../src/ui');", 'NavLink'),
+      renamed: spreadOn("const { NavLink: Nav } = require('../src/ui');", 'Nav'),
+      var: spreadOn("var L = require('../src/ui').NavLink;", 'L'),
+      inFunction: "export function A(rest: object) {\n  const Inner = require('../src/ui').NavLink;\n  return <Inner {...rest} />;\n}\n",
+    };
+    expect(Object.fromEntries(Object.entries(bound).map(([name, body]) => [name, codes(body, 'unread')]))).toEqual(
+      Object.fromEntries(Object.keys(bound).map((name) => [name, ['UNSAFE_SPREAD']])),
+    );
+    // TypeScript binds neither as an import, so no entry matches them in an analysed module either.
+    const unbound = {
+      assignedLater: spreadOn("let Late: any;\nLate = require('../src/ui').NavLink;", 'Late'),
+      indirect: spreadOn("const Wrapped = (0, require)('../src/ui').NavLink;", 'Wrapped'),
+      computed: spreadOn("declare const where: string;\nconst Computed = require(where).NavLink;", 'Computed'),
+    };
+    expect(Object.fromEntries(Object.entries(unbound).map(([name, body]) => [name, codes(body, 'unread')]))).toEqual({ assignedLater: [], indirect: [], computed: [] });
+  });
+
   test('the refusal says why a component is judged, and offers what works where no program reads the module', () => {
     const [refusal] = outside(spreadOn("import Link from 'next/link';", 'Link'), 'unread');
     expect(refusal.location).toBe('/virtual/outside/Outside.tsx:2:57');

@@ -230,18 +230,44 @@ const stampSpreadOf = (ts: TsApi, call: import('typescript').CallExpression): im
 const isIntrinsicTag = (ts: TsApi, tagName: import('typescript').JsxTagNameExpression): boolean =>
   ts.isIdentifier(tagName) && /^[a-z]/.test(tagName.text);
 
+/** True for `require('m')` or a member of it: what TypeScript binds as an import when a JavaScript module declares a name with it. */
+const isRequire = (ts: TsApi, node: import('typescript').Expression): boolean => {
+  let call = node;
+  while (ts.isPropertyAccessExpression(call) || ts.isElementAccessExpression(call)) call = call.expression;
+  return (
+    ts.isCallExpression(call) &&
+    ts.isIdentifier(call.expression) &&
+    call.expression.text === 'require' &&
+    call.arguments.length === 1 &&
+    ts.isStringLiteralLike(call.arguments[0])
+  );
+};
+
+const bindsName = (ts: TsApi, binding: import('typescript').BindingName, name: string): boolean =>
+  ts.isIdentifier(binding) ? binding.text === name : binding.elements.some((element) => !ts.isOmittedExpression(element) && bindsName(ts, element.name, name));
+
 /**
  * True when the tag's name, or the name its member access starts from, is bound
- * by one of the module's imports (`import type` aside). A forward entry matches
- * a tag only through import and export aliases (a `const` copy or a `require()`
- * binding is matched in no module), so these are the tags it could match; the
- * name is compared, not resolved.
+ * by one of the module's imports (`import type` aside), or by a declaration
+ * initialised to `require('m')` or a member of it, which TypeScript binds as an
+ * import in a JavaScript module. A forward entry matches a tag only through such
+ * bindings (a `const` copy of one, or a later assignment, is matched in no
+ * module), so these are the tags it could match. The name is compared, not
+ * resolved, so a local that reuses an imported name counts as well.
  */
 const isImportedTag = (ts: TsApi, sourceFile: SourceFile, tagName: import('typescript').JsxTagNameExpression): boolean => {
   let root: Node = tagName;
   while (ts.isPropertyAccessExpression(root)) root = root.expression;
   if (!ts.isIdentifier(root)) return false;
   const name = root.text;
+  let required = false;
+  const findRequire = (node: Node): void => {
+    if (required) return;
+    if (ts.isVariableDeclaration(node) && node.initializer && isRequire(ts, node.initializer) && bindsName(ts, node.name, name)) required = true;
+    else ts.forEachChild(node, findRequire);
+  };
+  findRequire(sourceFile);
+  if (required) return true;
   for (const statement of sourceFile.statements) {
     if (ts.isImportEqualsDeclaration(statement)) {
       if (!statement.isTypeOnly && statement.name.text === name) return true;

@@ -171,9 +171,10 @@ is still a component; the component has to pass the attribute on, as `Panel` doe
 Because its props land on that element, every other spread on it is judged as a spread on a DOM
 element, stamp or no stamp: `<NavLink {...rest} />` is `UNSAFE_SPREAD` until `rest` goes through
 `omitTestIdAttribute`. A module no tsconfig includes resolves no tag, so while `forward` names a
-component, an opaque spread on any tag that module imports is `UNSAFE_SPREAD`, helper or not: add
-the module to a tsconfig and wrap the spread in `omitTestIdAttribute`, which a component named in
-`forward` still needs there, or enumerate the props it passes.
+component, an opaque spread on any tag that module imports, by `import` or `require()`, is
+`UNSAFE_SPREAD`, helper or not: add the module to a tsconfig and wrap the spread in
+`omitTestIdAttribute`, which a component named in `forward` still needs there, or enumerate the
+props it passes.
 
 ### Step 5. Generate the test module
 

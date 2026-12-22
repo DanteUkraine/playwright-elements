@@ -323,6 +323,7 @@ test.describe('the loader', () => {
       'stamp.js': "export const A = () => <b {...testIdProps('out.side')}>x</b>;\n",
       'forwarded.mjs': "import { Link } from './elsewhere/Link';\nexport const A = (rest) => <Link {...rest} />;\n",
       'host.cjs': 'exports.A = (rest) => <a {...rest} />;\n',
+      'required.cjs': "const Link = require('./elsewhere/Link').Link;\nexports.A = (rest) => <Link {...rest} />;\n",
       'plain.js': 'export const a = 1 < 2;\n',
     };
     for (const [name, code] of Object.entries(modules)) verdicts[name] = outcome(await load(outside(name), code, options), code);
@@ -330,6 +331,7 @@ test.describe('the loader', () => {
       'stamp.js': 'MACRO_OUT_OF_PROJECT MACRO_SCRIPT_MODULE',
       'forwarded.mjs': 'UNSAFE_SPREAD',
       'host.cjs': 'UNSAFE_SPREAD',
+      'required.cjs': 'UNSAFE_SPREAD',
       'plain.js': 'built, unchanged',
     });
   });

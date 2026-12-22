@@ -140,7 +140,7 @@ An entry is `<module>#<export>`, resolved as an import at the project root, and 
 matched by symbol (a `const` that copies the import is another component). An entry the project cannot resolve is `UNRESOLVED_FORWARD`. Its props land on
 that element, so in a module a tsconfig includes every other spread on it is judged as one on a DOM element: an opaque spread is
 `UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`, stamped or not. A module no tsconfig includes resolves no tag, so
-there, while `forward` names a component, an opaque spread on any tag the module imports is `UNSAFE_SPREAD`, helper or not.
+there, while `forward` names a component, an opaque spread on any tag the module imports, by `import` or `require()`, is `UNSAFE_SPREAD`, helper or not.
 
 ### 5. Generate the test module
 

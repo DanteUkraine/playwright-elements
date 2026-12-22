@@ -70,13 +70,16 @@ gone, so an opaque spread is the one thing left that could write the attribute:
 <Link href="/" {...omitTestIdAttribute(rest)} {...testIdProps('nav.home')} />  // accepted
 ```
 
-A module no tsconfig includes has no symbols to match, and an entry matches only a tag an `import`
-binds: in any module, a `const` copy, a destructured or `require()` binding, or a component from
-`import()` is a binding of its own, which no entry matches. So there, while `forward` names a
-component, every tag the module imports is judged as a forwarder for its spreads: an opaque one is
-`UNSAFE_SPREAD`, wrapped or not, since `omitTestIdAttribute` is recognized by symbol as well. Add
-the module to a tsconfig and wrap the spread, or enumerate the props it passes. A tag the module declares is judged as any other component, and a stamp there
-is already `MACRO_OUT_OF_PROJECT`.
+A module no tsconfig includes has no symbols to match. An entry matches a tag an `import` binds,
+or, in a JavaScript module, a declaration initialised to `require('m')` or a member of it
+(`const L = require('m').L`, `const { L } = require('m')`), which TypeScript binds as an import. A
+`const` copy of such a binding, a later assignment or a component from `import()` is a binding of
+its own, which no entry matches. So there, while `forward` names a component, every tag bound
+either way is judged as a forwarder for its spreads: an opaque one is `UNSAFE_SPREAD`, wrapped or
+not, since `omitTestIdAttribute` is recognized by symbol as well. Add the module to a tsconfig and
+wrap the spread, or enumerate the props it passes. A tag the module declares is judged as any other
+component unless it reuses a name the module imports (the name is compared, not resolved), and a
+stamp there is already `MACRO_OUT_OF_PROJECT`.
 
 ## Declare one ID per repeat
 
