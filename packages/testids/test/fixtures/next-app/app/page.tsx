@@ -18,6 +18,7 @@ export default function Home() {
         ))}
       </ul>
       <Lane level={2} />
+      <p>{'project loader: not run'}</p>
     </main>
   );
 }

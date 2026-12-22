@@ -175,6 +175,7 @@ for (const bundler of ['turbopack', 'webpack'] as const) {
         const page = await read(server.url);
         expect(page.ids).toEqual(KEPT);
         for (const id of KEPT) expect(page.html).toContain(`data-testid="${id.split('|')[1]}"`);
+        expect(page.html).toContain('project loader: ran');
         expect(page.lane).toBe('true');
         expect(page.errors).toEqual([]);
         const legacy = await read(`${server.url}/legacy`);
@@ -196,8 +197,11 @@ for (const bundler of ['turbopack', 'webpack'] as const) {
       expect(written).not.toContain('pe1.');
       const server = await serve(app.dir, 'start', { PE_TESTIDS: 'on' });
       try {
+        const home = await (await fetch(server.url)).text();
         // The caller's spread did reach next/link's <a>: only the attribute it carried is gone.
-        expect(await (await fetch(server.url)).text()).toContain('aria-label="Other page"');
+        expect(home).toContain('aria-label="Other page"');
+        // The project's own loader still ran on the module the adapter rewrote.
+        expect(home).toContain('project loader: ran');
         for (const path of ['', '/legacy']) {
           const page = await read(`${server.url}${path}`);
           expect(page.ids, path).toEqual([]);
