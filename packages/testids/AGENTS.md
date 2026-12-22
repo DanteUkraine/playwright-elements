@@ -109,7 +109,7 @@ a new public name, and `check-docs-coverage` fails when one is undocumented.
 | `MACRO_NON_DOM`, `MACRO_NOT_LAST`, `MACRO_ALIAS`, `MACRO_SHADOWED`, `MACRO_MULTIPLE`, `MACRO_CALL_POSITION` | the stamp is in an unsupported position |
 | `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS` | the path is not a well-formed literal |
 | `MACRO_KEY_FORM`, `MACRO_KEY_TYPE`, `MACRO_KEY_BINDING` | the key is not a string-typed binding live at the stamp |
-| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT`, `MACRO_OUT_OF_PROJECT` | app code pulled the runtime or the registry into a bundle, or the stamp is outside every tsconfig |
+| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT`, `MACRO_OUT_OF_PROJECT`, `MACRO_SCRIPT_MODULE` | app code pulled the runtime or the registry into a bundle, or the stamp is outside every tsconfig, or, on Next.js, in a `.js` module |
 | `UNRESOLVED_STAMP_IMPORT` | a `stampId` call the generator cannot prove is this package's: the path would be missing from the registry while `check` stayed green |
 | `UNRESOLVED_FORWARD` | a `forward` entry (`--forward` on the CLI) names a module or an export the project cannot resolve |
 | `RAW_ATTRIBUTE`, `UNSAFE_SPREAD` | a hand-written attribute (JSX, `setAttribute`, `dataset`, a markup string), or an unwrapped opaque spread |

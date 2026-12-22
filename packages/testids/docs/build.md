@@ -193,7 +193,11 @@ On this lane the adapter:
   it to the loader, however the build reached it, and Next.js's import trace names the module that
   brought it in. Whether an import brings it in is the bundler's call, not a rule the adapter
   guesses: under `verbatimModuleSyntax` Turbopack keeps `import { type x }` and webpack drops it;
-- judges a module no tsconfig includes as `MACRO_OUT_OF_PROJECT`.
+- judges a module no tsconfig includes as `MACRO_OUT_OF_PROJECT`;
+- holds the JSX of a `.js`, `.mjs` or `.cjs` module, which Next.js compiles, to a `.jsx` module's
+  rules, and refuses a stamp there (`MACRO_SCRIPT_MODULE`): `generate-registry` reads stamps from
+  `.tsx` and `.jsx` modules only. The Vite and esbuild adapters read JSX in `.tsx` and `.jsx`
+  modules only, as in 2.0.1.
 
 Its loader has to be the first to read a module: it applies the result for the text it analysed,
 and refuses a module another loader already rewrote. `withTestIds` puts its Turbopack rule first

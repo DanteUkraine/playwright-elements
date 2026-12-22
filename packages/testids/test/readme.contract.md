@@ -389,6 +389,7 @@ turns into the static value: it throws. U+0000 throws too (it has no CSS spellin
 | `DUPLICATE_PATH`, `DUPLICATE_VALUE`, `DUPLICATE_KIND` | the registry cannot be generated unambiguously |
 | `LEGACY_DECLARATION` | a 1.x declaration is still in the tree |
 | `UNRESOLVED_FORWARD` | a `forward` entry names a module or an export the project cannot resolve |
+| `MACRO_OUT_OF_PROJECT`, `MACRO_SCRIPT_MODULE` | the stamp is in a module the registry is not generated from: one no tsconfig includes, or, on Next.js, a `.js` module |
 
 ## Guarantees
 

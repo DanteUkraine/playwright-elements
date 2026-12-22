@@ -399,6 +399,42 @@ test('an opaque spread on next/link in a module no tsconfig includes fails the b
   }
 });
 
+test("next build holds the JSX of a .js module to a .jsx module's rules with either bundler: an opaque spread on next/link and a stamp fail it, enumerated props build", async () => {
+  test.setTimeout(600_000);
+  const app = fixture();
+  const component = join(app.dir, 'components', 'JsLink.js');
+  const page = join(app.dir, 'app', 'page.tsx');
+  writeFileSync(
+    page,
+    `import { JsLink } from '../components/JsLink';\n${readFileSync(page, 'utf8').replace('<Lane level={2} />', "<Lane level={2} />\n      <JsLink rest={{ title: 'js-title' }} />")}`,
+  );
+  const link = (spread: string): string =>
+    `import Link from 'next/link';\n\nexport function JsLink({ rest }) {\n  return <Link href="/other" ${spread}>Js</Link>;\n}\n`;
+  const refused: Record<string, RegExp> = {
+    [link('{...rest}')]: /components\/JsLink\.js:4:\d+ \[UNSAFE_SPREAD\] Link is imported/,
+    "export function JsLink() {\n  return <b {...testIdProps('home.js')}>Js</b>;\n}\n": /components\/JsLink\.js:2:\d+ \[MACRO_SCRIPT_MODULE\]/,
+  };
+  for (const [source, refusal] of Object.entries(refused)) {
+    writeFileSync(component, source);
+    for (const bundler of ['turbopack', 'webpack'] as const) {
+      const built = build(app.dir, bundler);
+      expect(built.status, bundler).not.toBe(0);
+      expect(built.stderr + built.stdout, bundler).toMatch(refusal);
+    }
+  }
+  writeFileSync(component, link('{...{ title: rest.title }}'));
+  for (const bundler of ['turbopack', 'webpack'] as const) {
+    const built = build(app.dir, bundler);
+    expect(built.status, `${bundler}\n${built.stderr}${built.stdout}`).toBe(0);
+    const server = await serve(app.dir, 'start');
+    try {
+      expect(await (await fetch(server.url)).text(), bundler).toMatch(/<a title="js-title" href="\/other">Js<\/a>/);
+    } finally {
+      await stop(server.child);
+    }
+  }
+});
+
 // `next dev` runs Turbopack unless told otherwise; webpack's dev compiler reaches the loader on its own path.
 for (const [bundler, flags] of [['turbopack', []], ['webpack', ['--webpack']]] as const) {
   test(`next dev with ${bundler} keeps the IDs, and an edit is held to the same rules before it renders`, async () => {

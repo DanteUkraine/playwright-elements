@@ -21,8 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   project is analysed once per build, when Next.js evaluates the config, and the loader its worker
   processes run applies the cached result; in `next dev` the process that evaluated the config
   analyses an edited module against the project it holds. Options: `lane`, `registry`, `forward`,
-  `root`; a config typed as Next.js's `NextConfig` keeps its type. Built in CI with Next.js 16.4.6,
-  both bundlers and both lanes, an App Router and a Pages Router page, and `next dev`.
+  `root`; a config typed as Next.js's `NextConfig` keeps its type. Next.js compiles JSX in a `.js`,
+  `.mjs` or `.cjs` module too, so the adapter holds that JSX to a `.jsx` module's rules and refuses
+  a stamp there, the new `MACRO_SCRIPT_MODULE`: `generate-registry` reads stamps from `.tsx` and
+  `.jsx` modules only. Built in CI with Next.js 16.4.6, both bundlers and both lanes, an App Router
+  and a Pages Router page, and `next dev`.
 - Forwarding components: `forward` on the Vite, esbuild and Next.js adapters and `--forward` on
   `generate-registry` name, as `<module>#<export>`, the components that pass a stamp on to the
   one element they render. A stamp on such a component is accepted; the component is matched by

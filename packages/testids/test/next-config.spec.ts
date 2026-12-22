@@ -265,6 +265,10 @@ test.describe('the loader', () => {
       );
     });
 
+  /** The codes a refusal names, or whether the module came back as it went in. */
+  const outcome = (call: Call, code: string): string =>
+    call.error ? [...call.error.message.matchAll(/\[([A-Z_]+)\]/g)].map((match) => match[1]).join(' ') : call.content === code ? 'built, unchanged' : 'built';
+
   /** A copy of the package's manifest and lib, as an install would place it. */
   const installed = (): string => {
     const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'pe-next-loader-')));
@@ -308,6 +312,38 @@ test.describe('the loader', () => {
     expect(stamped.error?.message).toMatch(/outside\.tsx:1:\d+ \[MACRO_OUT_OF_PROJECT\]/);
     const plain = await load(outside, 'export const A = 1;\n', options);
     expect(plain).toEqual({ error: null, content: 'export const A = 1;\n', map: 'input-map' });
+  });
+
+  test('holds the JSX of a .js module, which Next.js compiles, to a .jsx module\'s rules, and refuses a stamp there', async () => {
+    const root = project({ 'page.tsx': PAGE, 'Link.tsx': 'export const Link = (props: Record<string, unknown>) => null;\n' });
+    const options = ours((await withTestIds({}, { root, forward: ['./Link#Link'] })(BUILD, {})).turbopack!.rules!, '*.tsx')[0].loaders[0].options;
+    const outside = (name: string) => join(dirname(root), `${root.split(/[\\/]/).pop()}-${name}`);
+    const verdicts: Record<string, string> = {};
+    const modules: Record<string, string> = {
+      'stamp.js': "export const A = () => <b {...testIdProps('out.side')}>x</b>;\n",
+      'forwarded.mjs': "import { Link } from './elsewhere/Link';\nexport const A = (rest) => <Link {...rest} />;\n",
+      'host.cjs': 'exports.A = (rest) => <a {...rest} />;\n',
+      'plain.js': 'export const a = 1 < 2;\n',
+    };
+    for (const [name, code] of Object.entries(modules)) verdicts[name] = outcome(await load(outside(name), code, options), code);
+    expect(verdicts).toEqual({
+      'stamp.js': 'MACRO_OUT_OF_PROJECT MACRO_SCRIPT_MODULE',
+      'forwarded.mjs': 'UNSAFE_SPREAD',
+      'host.cjs': 'UNSAFE_SPREAD',
+      'plain.js': 'built, unchanged',
+    });
+  });
+
+  test('a stamp in a .js module the project includes fails the build when the config is evaluated, and the helper is pinned there', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    writeFileSync(join(root, 'tsconfig.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(root, 'tsconfig.json'), 'utf8')), compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', jsx: 'react-jsx', strict: true, noEmit: true, types: [], allowJs: true }, include: ['**/*.ts', '**/*.tsx', '**/*.js'] }));
+    writeFileSync(join(root, 'Widget.js'), "export const Widget = () => <b {...testIdProps('w.root')}>x</b>;\n");
+    await expect(withTestIds({}, { root })(BUILD, {})).rejects.toThrow(/Widget\.js:1:\d+ \[MACRO_SCRIPT_MODULE\] the stamp "w\.root" is declared in "Widget\.js"/);
+    delete process.env.PE_TESTIDS_NEXT_BUILD;
+    const helped = "import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nexport const Widget = (rest) => <b {...omitTestIdAttribute(rest)}>x</b>;\n";
+    writeFileSync(join(root, 'Widget.js'), helped);
+    const options = ours((await withTestIds({}, { root })(BUILD, {})).turbopack!.rules!, '*.tsx')[0].loaders[0].options;
+    expect((await load(join(root, 'Widget.js'), helped, options)).content).toContain('omitTestIdAttribute(rest, void 0, true)');
   });
 
   test("passes a module that imports the generated registry, whose own load is the refusal, and this package's own modules", async () => {

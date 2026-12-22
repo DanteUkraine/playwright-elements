@@ -245,7 +245,7 @@ const directivePrologueEnd = (ts: Ts, sourceFile: import('typescript').SourceFil
 
 /** Parses a module for macro analysis; returns undefined when it is not JSX. */
 export function parseJsxModule(ts: Ts, file: string, code: string): import('typescript').SourceFile {
-  const scriptKind = /\.jsx$/.test(file) ? ts.ScriptKind.JSX : ts.ScriptKind.TSX;
+  const scriptKind = /\.(?:jsx|[cm]?js)$/.test(file) ? ts.ScriptKind.JSX : ts.ScriptKind.TSX;
   return ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, scriptKind);
 }
 
