@@ -136,13 +136,18 @@ interface Prepared {
   readonly options: LoaderOptions & { kind: 'module' };
 }
 
-/** One dev server per project and lane in this process, whoever evaluates the config. */
-const servers = new Map<string, Promise<void>>();
+/**
+ * One dev server per address file in this process, whoever evaluates the
+ * config, with the configuration it was started for: everything its closure
+ * holds. A config evaluated again with other options gets a server of its own,
+ * and the one it replaces closes once the new one has written the address.
+ */
+const servers = new Map<string, { readonly config: string; readonly started: Promise<() => void> }>();
 /** A module's text and path, JSON-encoded: far above any source file, far below what exhausts the process. */
 const MAX_REQUEST_CHARS = 64 * 1024 * 1024;
 const REQUEST_IDLE_MS = 60_000;
 
-/** Starts the dev process's re-analysis server and writes its address where loaders look. */
+/** Starts the dev process's re-analysis server, writes its address where loaders look, and resolves to its close. */
 const serveEdits = (
   ts: Ts,
   root: string,
@@ -152,7 +157,7 @@ const serveEdits = (
   strip: boolean,
   addressFile: string,
   seed: ProjectAnalysis | undefined,
-): Promise<void> => {
+): Promise<() => void> => {
   const project = createDevProject(ts, root, registry, forward, skip, seed);
   const handle = (file: string, code: string): { code: string | null; map: unknown; errors: Diagnostic[] } => {
     const judged = project.judge(file, code);
@@ -200,14 +205,14 @@ const serveEdits = (
   });
   // The dev server owns the process lifetime; this one must never keep it alive.
   server.unref();
-  return new Promise<void>((ready, reject) => {
+  return new Promise<() => void>((ready, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       try {
         const { port } = server.address() as { port: number };
         // Only this user may read the token.
         writeJsonAtomic(addressFile, { port, token } satisfies DevServerAddress, 0o600);
-        ready();
+        ready(() => server.close());
       } catch (error) {
         server.close();
         reject(error);
@@ -268,14 +273,19 @@ const prepare = async (
   }
   if (!dev) return { options: { kind: 'module', strip, cache: cacheFile, registry } };
   const addressFile = join(cacheDir, `${lane}.server.json`);
-  const serverKey = `${root}|${lane}`;
-  if (!servers.has(serverKey)) {
-    const serving = serveEdits(ts, root, registry, forward, skip, strip, addressFile, analysis);
-    // A server that failed to start is tried again by the next evaluation.
-    serving.catch(() => servers.delete(serverKey));
-    servers.set(serverKey, serving);
+  const config = JSON.stringify({ root, registry, strip, forward: forward.map((entry) => entry.spelled) });
+  const running = servers.get(addressFile);
+  if (running?.config !== config) {
+    const started = serveEdits(ts, root, registry, forward, skip, strip, addressFile, analysis);
+    const retire = (): void => void running?.started.then((close) => close(), () => undefined);
+    started.then(retire, () => {
+      retire();
+      // A server that failed to start is tried again by the next evaluation.
+      if (servers.get(addressFile)?.started === started) servers.delete(addressFile);
+    });
+    servers.set(addressFile, { config, started });
   }
-  await servers.get(serverKey);
+  await servers.get(addressFile)!.started;
   return { options: { kind: 'module', strip, cache: cacheFile, registry, server: addressFile } };
 };
 

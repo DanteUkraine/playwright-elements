@@ -378,6 +378,17 @@ test('the registry guard compares canonical paths: the registry of a project ope
   }
 });
 
+/** True when nothing listens on the port any more. */
+const portClosed = (port: number): Promise<boolean> =>
+  new Promise((settle) => {
+    const socket = connect(port, '127.0.0.1');
+    socket.once('connect', () => {
+      socket.destroy();
+      settle(false);
+    });
+    socket.once('error', () => settle(true));
+  });
+
 test.describe('in next dev, an edited module goes to the process that evaluated the config', () => {
   interface Call {
     error: Error | null;
@@ -522,6 +533,46 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       expect((await load(outside, stamped, options)).error?.message).toMatch(/outside\.tsx:1:\d+ \[MACRO_OUT_OF_PROJECT\]/);
     }
+  });
+
+  test('a config evaluated again with another forward list is served with that list, and the server it replaces closes', async () => {
+    const link = (name: string) => `export const ${name} = (props: Record<string, unknown>) => null;\n`;
+    const root = project({ 'page.tsx': PAGE, 'LinkA.tsx': link('LinkA'), 'LinkB.tsx': link('LinkB') });
+    const first = ours((await withTestIds({}, { root, forward: ['./LinkA#LinkA'] })(DEV, {})).turbopack!.rules!, '*.tsx')[0].loaders[0].options;
+    const replaced = JSON.parse(readFileSync(first.server as string, 'utf8')) as { port: number };
+    const second = ours((await withTestIds({}, { root, forward: ['./LinkB#LinkB'] })(DEV, {})).turbopack!.rules!, '*.tsx')[0].loaders[0].options;
+    const edit = "import { LinkB } from './LinkB';\nexport const Nav = () => <LinkB {...testIdProps('nav.b')} />;\n";
+    writeFileSync(join(root, 'nav.tsx'), edit);
+    const result = await load(join(root, 'nav.tsx'), edit, second);
+    expect(result.error).toBeNull();
+    expect(result.content).toContain("__peStampProps('nav.b')");
+    await expect.poll(() => portClosed(replaced.port), { timeout: 10_000 }).toBe(true);
+  });
+
+  test('two dist directories in one process get a server each, at the address each loader reads', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    const loaders: Record<string, unknown>[] = [];
+    for (const distDir of ['.next-a', '.next-b']) {
+      const options = ours((await withTestIds({ distDir }, { root })(DEV, {})).turbopack!.rules!, '*.tsx')[0].loaders[0].options;
+      expect(options.server).toBe(join(root, distDir, 'cache', 'playwright-elements-testids', 'keep.server.json'));
+      loaders.push(options);
+    }
+    // An edit after both started: each loader has to reach a live server through its own address.
+    const edited = PAGE.replace('home.main', 'home.edited');
+    writeFileSync(join(root, 'page.tsx'), edited);
+    for (const options of loaders) {
+      const result = await load(join(root, 'page.tsx'), edited, options);
+      expect(result.error, String(options.server)).toBeNull();
+      expect(result.content, String(options.server)).toContain("__peStampProps('home.edited')");
+    }
+  });
+
+  test('the same config evaluated again keeps its server', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    const file = ours((await withTestIds({}, { root })(DEV, {})).turbopack!.rules!, '*.tsx')[0].loaders[0].options.server as string;
+    const before = readFileSync(file, 'utf8');
+    await withTestIds({}, { root })(DEV, {});
+    expect(readFileSync(file, 'utf8')).toBe(before);
   });
 
   test('only the token holder is served: the address is private to the user, a request that does not open with the token is closed unread, and an oversized one is closed', async () => {
