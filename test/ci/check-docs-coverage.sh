@@ -69,8 +69,8 @@ if (!failed) ok(`all ${names.size} runtime exports documented in package README 
 const mustHave = {
   'packages/testids/README.md': ['testIdProps', 'stampId', 'testIdsPlugin', 'generate-registry', 'PE_TESTIDS', 'omitTestIdAttribute', '/esbuild', '/next', 'withTestIds'],
   'docs/test_ids.md': ['testIdProps', 'stampId', 'testIdsPlugin', 'generate-registry', 'PE_TESTIDS', 'omitTestIdAttribute', '/esbuild', '/next', 'withTestIds'],
-  'README.md': ['testIdProps', 'stampId', 'generate-registry', 'PE_TESTIDS'],
-  'packages/testids/AGENTS.md': ['stampId', 'testIdProps', 'testIdsPlugin', 'generate-registry', 'PE_TESTIDS'],
+  'README.md': ['testIdProps', 'stampId', 'generate-registry', 'PE_TESTIDS', '/vite', '/esbuild', '/next'],
+  'packages/testids/AGENTS.md': ['stampId', 'testIdProps', 'testIdsPlugin', 'generate-registry', 'PE_TESTIDS', '/vite', '/esbuild', '/next'],
 };
 const contents = {
   'packages/testids/README.md': pkgReadme,

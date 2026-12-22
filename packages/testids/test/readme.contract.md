@@ -397,7 +397,7 @@ Macro mode fails the build — it does not warn — when:
 
 ## What survives
 
-The v2 surface is the macro lane `2.0.0` ships:
+The v2 surface, as `2.1.0` ships it:
 
 | Entry | Exports |
 |---|---|

@@ -5,7 +5,7 @@ The standalone, zero-dependency test-ID package. Read this before changing anyth
 
 ## What 2.0 is
 
-One declaration form per lane, one CLI verb pair, one transform, two adapters. 1.x's builder
+One declaration form per lane, one CLI verb pair, one transform, three adapters. 1.x's builder
 (`sid`, `factory`, `bareFactory`, `ns`, `unsafeId`), its declarative API (`defineTestId`,
 `defineTestIdScope`), its helpers (`createStrippableAttribute`, `createTestIds`, `quote`,
 `testIdValue`, `testId*Selector`) and the `/builder`, `/registry`, `/selectors` subpaths are
@@ -20,7 +20,7 @@ One declaration form per lane, one CLI verb pair, one transform, two adapters. 1
 | `/strippable` | `omitTestIdAttribute`, `testIds`, `TEST_IDS_ENABLED` |
 | `/macro` | ambient `testIdProps` (types only; `src/macro.ts` exports nothing at run time) |
 | `/vite` | `testIdsPlugin()` — macro mode; options `registry` and `forward` |
-| `/esbuild` | `testIdsPlugin()` over the same transform, typed structurally |
+| `/esbuild` | `testIdsPlugin()` over the same transform, typed structurally; options `lane`, `registry` and `forward` |
 | `/next` | `withTestIds(config, options)` — wraps a Next.js config: Turbopack and webpack rules, the lane flag, one analysis per build cached for the loader, the `next dev` project; options `lane`, `registry`, `forward`, `root` |
 | CLI | `generate-registry generate \| check` |
 

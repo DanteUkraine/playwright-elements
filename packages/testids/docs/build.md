@@ -44,8 +44,9 @@ is what puts the name in the type system of the modules that use it.
 ```
 
 `testIdsPlugin()` takes no required option. `forward` names the components that pass a stamp on
-(see [declarations](./declarations.md#put-it-on-an-element)); `registry` is for a generated module
-outside the default `src/testIds/registry.generated.ts`:
+(see [declarations](./declarations.md#put-it-on-an-element)); an entry the project cannot resolve
+fails the build with `UNRESOLVED_FORWARD`. `registry` is for a generated module outside the default
+`src/testIds/registry.generated.ts`:
 
 ```ts
 testIdsPlugin({ registry: 'src/generated/test-ids.ts' })
@@ -82,7 +83,8 @@ testIdsPlugin({ lane: 'keep' })
 | `'keep'` | keeps them, as `vite dev` does |
 
 `lane` wins over `PE_TESTIDS` in both directions. It is a build decision, not a second environment
-variable: the process that runs the dev loop passes it.
+variable: the process that runs the dev loop passes it. `registry` and `forward` mean what they mean
+for the Vite plugin.
 
 `define: { 'process.env.NODE_ENV': ... }` used to be part of this snippet and no longer decides
 anything here: the lane is a constant of the module the build compiles, so `NODE_ENV` changes what
@@ -216,7 +218,8 @@ to `stampProps(...)` before it reaches the browser and no variable is involved.
 
 Macro mode fails the build - it does not warn - when a declaration is malformed, when one path has
 two declaration sites, when a raw or hand-written attribute can reach a DOM element, when an opaque
-spread on a DOM element is not wrapped in `omitTestIdAttribute`, or when an emitted
+spread on a DOM element is not wrapped in `omitTestIdAttribute`, when a `forward` entry names a
+module or an export the project cannot resolve, or when an emitted
 chunk, the HTML entry, `public/` markup or a source map still carries the attribute name or a
 test-ID value.
 
