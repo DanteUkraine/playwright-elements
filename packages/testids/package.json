@@ -1,6 +1,6 @@
 {
   "name": "@playwright-elements/testids",
-  "version": "2.1.1",
+  "version": "2.1.0",
   "description": "Zero-dependency, type-safe test ID generation for Playwright and beyond.",
   "type": "commonjs",
   "main": "lib/index.js",

@@ -7,7 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## @playwright-elements/testids [2.1.1] - 2026-12-21
+## @playwright-elements/testids [2.1.0] - 2026-12-22
+
+### 💥 Breaking changes
+
+Both reject code that 2.0.1 built.
+
+- A tag the type checker types as tag names only (`headingTag: 'h1' | 'h2'`, or a type parameter
+  constrained to them) is a DOM element: it takes a stamp, and an opaque spread on it is now
+  `UNSAFE_SPREAD`, as on any DOM element. 2.0.1 read such a tag as a component and let the spread
+  through, a `data-testid` in it included. Wrap the spread: `<Tag {...omitTestIdAttribute(rest)} />`.
+- The esbuild adapter refused only a relative `import` of the generated registry. It now refuses a
+  re-export, `import()` and `require()` too, resolved as the module's tsconfig resolves them (a
+  `paths` alias, a `.js` specifier), and refuses the generated module itself when a build loads it
+  however it was reached (a computed `import()`, a glob), as `MACRO_REGISTRY_IMPORT`. `import type`
+  of it is erased and allowed. Import the registry in tests only, as `MACRO_REGISTRY_IMPORT` on the
+  Vite adapter already says.
 
 ### ✨ Added
 
@@ -26,23 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resolved from the tsconfig's directory everywhere, so the plugins and the generator take the
   same entries. An entry the project cannot resolve is the new `UNRESOLVED_FORWARD`.
 
-### 🔧 Changed
-
-- A tag the type checker types as tag names only (`headingTag: 'h1' | 'h2'`, or a type parameter
-  constrained to them) is a DOM element: it takes a stamp, and an opaque spread on it is now `UNSAFE_SPREAD`, as on any DOM element. A build
-  that spread unknown props onto such a tag fails until the spread is wrapped in
-  `omitTestIdAttribute`.
-
 ### 🐛 Fixed
 
 - The E2E lane imported the stamp runtime at the top of a module, ahead of a `'use client'`
   directive, which turned a client component into a server one. The import now follows the
   module's directives.
-- The esbuild adapter refused only a relative `import` of the generated registry. It now refuses a
-  re-export, `import()` and `require()` too, resolved as the module's tsconfig resolves them (a
-  `paths` alias, a `.js` specifier), and refuses the generated module itself when a build loads it
-  however it was reached (a computed `import()`, a glob). `import type` of it is erased and
-  allowed.
 - `docs/build.md` said an opaque spread fails only on an element with a stamp; it fails on every DOM
   element, as the README says.
 
