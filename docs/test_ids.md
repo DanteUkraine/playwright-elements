@@ -137,8 +137,8 @@ the plugin and in `generate-registry --forward`:
 ```
 
 An entry is `<module>#<export>`, resolved as an import at the project root, and the component is
-matched by symbol. An entry the project cannot resolve is `UNRESOLVED_FORWARD`. Its props land on
-that element, so every other spread on it is judged as one on a DOM element: an opaque spread is
+matched by symbol (a `const` that copies the import is another component). An entry the project cannot resolve is `UNRESOLVED_FORWARD`. Its props land on
+that element, so in a module a tsconfig includes every other spread on it is judged as one on a DOM element: an opaque spread is
 `UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`, stamped or not.
 
 ### 5. Generate the test module
@@ -279,8 +279,9 @@ Macro mode fails the build — it does not warn — when:
 
 1. a declaration is malformed, or one path has two declaration sites;
 2. a raw, computed or hand-written attribute can reach a DOM element;
-3. an opaque spread on a DOM element, or on a component named in `forward`, is not wrapped in
-   `omitTestIdAttribute`;
+3. an opaque spread on a plain lowercase tag (`<div>`, not `<motion.div>`), on a tag typed as tag
+   names that carries a stamp, or, in a module a tsconfig includes, on a component named in
+   `forward`, is not wrapped in `omitTestIdAttribute`;
 4. an emitted chunk, the HTML entry, `public/` markup or a source map still carries the attribute
    name or a test-ID value.
 

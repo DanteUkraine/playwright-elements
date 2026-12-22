@@ -28,10 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one element they render. A stamp on such a component is accepted; the component is matched by
   symbol, so another component with the same name is still `MACRO_NON_DOM`. A relative entry is
   resolved from the tsconfig's directory everywhere, so the plugins and the generator take the
-  same entries. An entry the project cannot resolve is the new `UNRESOLVED_FORWARD`. Every other
-  spread on a forwarder is judged as one on a DOM element, with or without a stamp: an opaque one
-  is `UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`, because the component puts it on
-  an element the analysis may never read.
+  same entries. An entry the project cannot resolve is the new `UNRESOLVED_FORWARD`. In a module a
+  tsconfig includes, every other spread on a forwarder is judged as one on a DOM element, with or
+  without a stamp: an opaque one is `UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`,
+  because the component puts it on an element the analysis may never read.
 
 ### 🐛 Fixed
 
@@ -48,8 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The E2E lane imported the stamp runtime at the top of a module, ahead of a `'use client'`
   directive, which turned a client component into a server one. The import now follows the
   module's directives.
-- `docs/build.md` said an opaque spread fails only on an element with a stamp; it fails on every DOM
-  element, as the README says.
+- `docs/build.md` said an opaque spread fails only on an element with a stamp; it fails on every
+  plain lowercase tag (`<div>`, not `<motion.div>`), stamped or not, as the README says.
 
 ---
 

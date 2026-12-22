@@ -55,12 +55,15 @@ icon button. Name it in `forward` as `<module>#<export>`, in the build plugin an
 
 The entry is resolved the way an import written beside the project's `tsconfig.json` is (a
 `paths` alias works), wherever the bundler runs from, so the plugin and the generator read the
-same entries. The component is matched by symbol: a local `Link` is still a component. An entry the project
+same entries. The component is matched by symbol, through imports and re-exports: a local `Link`, or a `const`
+that copies the import, is still a component. An entry the project
 cannot resolve is `UNRESOLVED_FORWARD`. The declaration is trusted: a component that drops its
 props loses the ID in the E2E lane, and the test that looks for it fails.
 
 The declaration also says where the component's props land, so every other spread on it is judged
-as a spread on that DOM element, with or without a stamp. The element may be one the analysis never
+as a spread on that DOM element, with or without a stamp. A module no tsconfig includes has no
+symbols to match, so there the component is judged as any other (a stamp there is already
+`MACRO_OUT_OF_PROJECT`). The element may be one the analysis never
 reads (`next/link` renders its `<a>` from `node_modules`), and in a production build the stamp is
 gone, so an opaque spread is the one thing left that could write the attribute:
 

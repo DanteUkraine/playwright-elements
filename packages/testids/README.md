@@ -285,7 +285,7 @@ produces.
 | `RAW_ATTRIBUTE` | you wrote `data-testid="…"` (any case) or `setAttribute` | use the stamp / `testIds.value` |
 | `MACRO_NOT_LAST` | another spread follows the stamp | move the stamp to the last spread |
 | `MACRO_KEY_TYPE` / `MACRO_KEY_FORM` | the second argument is not a `string` local | `const rowId = String(x)` first |
-| `MACRO_NON_DOM` | the stamp is on `<MyComponent>` | move it to the element the component renders, or name the component in `forward`; a tag typed as tag names (`'h1' \| 'h2'`) is an element |
+| `MACRO_NON_DOM` | the stamp is on `<MyComponent>` | move it to the element the component renders, or name the component in `forward`; a tag typed as tag names (`'h1' \| 'h2'`) takes it |
 | `MACRO_ALIAS` | `const s = testIdProps` | call the macro inline |
 | `LEGACY_DECLARATION` | a `defineTestId` from 1.x is still there | replace with a stamp / `stampId` |
 | Test can't find the element | the registry is stale, or the value is E2E-only | `npx generate-registry check`; build with `PE_TESTIDS=on` |
@@ -392,8 +392,9 @@ Macro mode fails the build — it does not warn — when:
 
 1. a declaration is malformed, or one path has two declaration sites;
 2. a raw, computed or hand-written attribute can reach a DOM element;
-3. an opaque spread on a DOM element, or on a component named in `forward`, is not wrapped in
-   `omitTestIdAttribute`;
+3. an opaque spread on a plain lowercase tag (`<div>`, not `<motion.div>`), on a tag typed as tag
+   names that carries a stamp, or, in a module a tsconfig includes, on a component named in
+   `forward`, is not wrapped in `omitTestIdAttribute`;
 4. an emitted chunk, the HTML entry, `public/` markup or a source map still carries the attribute
    name or a test-ID value.
 
