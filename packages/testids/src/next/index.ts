@@ -294,9 +294,11 @@ const prepare = async (
 /**
  * webpack names a module by its loaders, and an options object enters that name
  * only through `ident`: without the lane in it, the persistent cache Next.js
- * keeps between builds served a stripping build the modules a keeping one made.
+ * keeps between builds served a stripping build the modules a keeping one made,
+ * and without the version, an upgrade would be served what the last one wrote.
  */
-const identOf = (options: LoaderOptions): string => `playwright-elements-testids-${hashText(JSON.stringify(options)).slice(0, 16)}`;
+const identOf = (options: LoaderOptions): string =>
+  `playwright-elements-testids@${packageVersion()}-${hashText(JSON.stringify(options)).slice(0, 16)}`;
 
 const isLoaderSpec = (value: unknown): boolean =>
   typeof value === 'string' || (typeof value === 'object' && value !== null && 'loader' in value);

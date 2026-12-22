@@ -100,6 +100,14 @@ test.describe('withTestIds extends the config it is given', () => {
     expect((bare.webpack!({}, {} as never).module!.rules as { enforce: string }[]).map((rule) => rule.enforce)).toEqual(['pre', 'pre']);
   });
 
+  test("names each webpack rule's loader by the package version too, so a persistent cache never serves what another version rewrote", async () => {
+    const { version } = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8')) as { version: string };
+    const config = await withTestIds({}, { root: project({ 'page.tsx': PAGE }) })(BUILD, {});
+    const rules = config.webpack!({}, {} as never).module!.rules as { use: { ident: string }[] }[];
+    expect(rules).toHaveLength(2);
+    for (const rule of rules) expect(rule.use[0].ident).toMatch(new RegExp(`^playwright-elements-testids@${version.replace(/\./g, '\\.')}-[0-9a-f]{16}$`));
+  });
+
   test('the package joins transpilePackages once, and a function config is awaited', async () => {
     const root = project({ 'page.tsx': PAGE });
     const config = await withTestIds(async () => ({ transpilePackages: ['@playwright-elements/testids', 'other'], reactStrictMode: true }), { root })(BUILD, {});
