@@ -7,6 +7,7 @@
 
 import { test, expect } from '@playwright/test';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
 import { connect, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -541,25 +542,30 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     const address = options.server as string;
     expect(statSync(address).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600);
     const { port, token } = JSON.parse(readFileSync(address, 'utf8')) as { port: number; token: string };
-    const closedBeforeEnd = (write: (socket: Socket) => Promise<void>): Promise<boolean> =>
-      new Promise((settle) => {
-        const socket = connect(port, '127.0.0.1', () => {
-          void write(socket).then(() => setTimeout(() => settle(socket.destroyed), 2_000));
-        });
-        socket.on('error', () => undefined);
-        socket.on('close', () => settle(true));
-      });
-    expect(await closedBeforeEnd(async (socket) => void socket.write('x'.repeat(token.length + 1)))).toBe(true);
-    expect(await closedBeforeEnd(async (socket) => void socket.write(`${'0'.repeat(token.length)}\n{}`))).toBe(true);
+    const closedUnanswered = async (write: (socket: Socket) => Promise<void>): Promise<void> => {
+      const socket = connect(port, '127.0.0.1');
+      await once(socket, 'connect');
+      const answer: Buffer[] = [];
+      socket.on('data', (chunk: Buffer) => answer.push(chunk));
+      socket.on('error', () => undefined);
+      await write(socket);
+      // The server's own check closes it, long before the 60 s idle close would.
+      await expect.poll(() => socket.destroyed, { timeout: 10_000 }).toBe(true);
+      expect(Buffer.concat(answer).toString()).toBe('');
+    };
+    await closedUnanswered(async (socket) => void socket.write('x'.repeat(token.length + 1)));
+    await closedUnanswered(async (socket) => void socket.write(`${'0'.repeat(token.length)}\n{}`));
     const chunk = 'x'.repeat(1024 * 1024);
-    expect(
-      await closedBeforeEnd(async (socket) => {
-        socket.write(`${token}\n`);
-        for (let written = 0; written <= 64 && !socket.destroyed; written += 1) {
-          await new Promise<void>((drained) => (socket.write(chunk) ? drained() : socket.once('drain', drained)));
-        }
-      }),
-    ).toBe(true);
+    await closedUnanswered(async (socket) => {
+      socket.write(`${token}\n`);
+      for (let written = 0; written <= 64 && !socket.destroyed; written += 1) {
+        await new Promise<void>((next) => {
+          if (socket.write(chunk)) return next();
+          socket.once('drain', next);
+          socket.once('close', next);
+        });
+      }
+    });
     // The token holder is still served.
     const edited = PAGE.replace('x</main>', 'y</main>');
     writeFileSync(join(root, 'page.tsx'), edited);

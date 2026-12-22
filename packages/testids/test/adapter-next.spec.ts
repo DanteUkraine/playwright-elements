@@ -12,7 +12,7 @@
 import { test, expect, chromium } from '@playwright/test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createServer as createNetServer } from 'node:net';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { prepareNextFixture, prepareNextToolchain, type FixtureApp } from './toolchain';
 
@@ -128,7 +128,7 @@ const read = async (url: string): Promise<Page> => {
   }
 };
 
-/** Every file a build wrote that a server or a browser can load. */
+/** Every file a build wrote that a server or a browser can load; each of the two trees must hold one. */
 const artifacts = (dir: string): string => {
   const files: string[] = [];
   const walk = (current: string): void => {
@@ -139,7 +139,11 @@ const artifacts = (dir: string): string => {
       } else if (/\.(js|html|rsc|json|body)$/.test(name)) files.push(path);
     }
   };
-  for (const part of ['static', 'server']) if (existsSync(join(dir, '.next', part))) walk(join(dir, '.next', part));
+  for (const part of ['static', 'server']) {
+    const before = files.length;
+    walk(join(dir, '.next', part));
+    expect(files.length, `.next/${part} holds no file a server or a browser loads`).toBeGreaterThan(before);
+  }
   return files.map((file) => readFileSync(file, 'utf8')).join('\n');
 };
 
@@ -181,7 +185,10 @@ for (const bundler of ['turbopack', 'webpack'] as const) {
       const app = fixture();
       const built = build(app.dir, bundler);
       expect(built.status, built.stderr + built.stdout).toBe(0);
-      expect(artifacts(app.dir)).not.toContain('pe1.');
+      const written = artifacts(app.dir);
+      // The page's own data is in what was read: the absence below is a strip, not an empty read.
+      expect(written).toContain('AAPL');
+      expect(written).not.toContain('pe1.');
       const server = await serve(app.dir, 'start', { PE_TESTIDS: 'on' });
       try {
         for (const path of ['', '/legacy']) {
@@ -217,7 +224,9 @@ for (const bundler of ['turbopack', 'webpack'] as const) {
       const kept = [{ ids: KEPT, lane: 'true' }, { ids: LEGACY_KEPT, lane: 'true' }];
       expect(await lanes({ PE_TESTIDS: 'on' })).toEqual(kept);
       expect(await lanes({})).toEqual([{ ids: [], lane: 'false' }, { ids: [], lane: 'false' }]);
-      expect(artifacts(app.dir)).not.toContain('pe1.');
+      const written = artifacts(app.dir);
+      expect(written).toContain('AAPL');
+      expect(written).not.toContain('pe1.');
       expect(await lanes({ PE_TESTIDS: 'on' })).toEqual(kept);
     });
   });
