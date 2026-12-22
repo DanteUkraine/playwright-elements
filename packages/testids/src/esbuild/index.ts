@@ -234,7 +234,8 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
         if (!ts) return null;
         const file = pathKey(args.path);
         if (file.includes('node_modules') || /\.d\.[cm]?ts$/.test(file)) return null;
-        const code = readFileSync(file, 'utf8');
+        // TypeScript reads a file without its byte-order mark; the comparison and the edits need the same text.
+        const code = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
         const known = program.get(file);
         const current = known && known.sourceFile.text === code ? known : undefined;
         if (isMacroModuleId(file)) {

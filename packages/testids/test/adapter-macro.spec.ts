@@ -160,6 +160,18 @@ test('a production build removes the attribute and the codec', async () => {
   expect(text).not.toContain('pe1.');
 });
 
+test('a module saved with a byte-order mark is the module the program read: its keyed stamp is proven, and both lanes build', async () => {
+  const app = fixture();
+  const file = join(app.dir, 'src', 'App.tsx');
+  writeFileSync(file, `\uFEFF${readFileSync(file, 'utf8')}`);
+  const stripped = build(app.dir);
+  expect(stripped.status, stripped.stderr).toBe(0);
+  expect(chunks(app.dir)).not.toContain('pe1.');
+  const kept = build(app.dir, { PE_TESTIDS: 'on' });
+  expect(kept.status, kept.stderr).toBe(0);
+  expect(await domOf(app.dir)).toContain('header|pe1.board.header');
+});
+
 /**
  * The same fixture, built through Vite's JS API with the plugin as an object
  * and no config file. The config-driven builds above run the plugin inside

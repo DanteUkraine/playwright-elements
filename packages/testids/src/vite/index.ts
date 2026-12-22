@@ -1241,8 +1241,10 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   };
 
   /** transform() body for macro mode: validate + inject (dev/E2E) or strip (production). */
-  const macroTransform = (ctx: HookContext, code: string, id: string): TransformResult | null => {
+  const macroTransform = (ctx: HookContext, text: string, id: string): TransformResult | null => {
     if (!tsModule) return null;
+    // TypeScript reads a file without its byte-order mark; the comparison and the edits need the same text.
+    const code = text.replace(/^\uFEFF/, '');
     const jsx = isMacroModuleId(id);
     if (!jsx && !isMacroScriptId(id)) return null;
     const file = pathKey(id.split('?')[0]);

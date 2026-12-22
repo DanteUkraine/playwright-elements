@@ -119,6 +119,16 @@ test('a stripping build removes both stamps and leaves JSX for the bundler', asy
   expect(result?.contents).toContain('<header>Board</header>');
 });
 
+test('a module saved with a byte-order mark is the module the program read: its keyed stamp is proven and stripped', async () => {
+  const app = harness();
+  const view = join(app.dir, 'src', 'view.tsx');
+  writeFileSync(view, `\uFEFF${readFileSync(view, 'utf8')}`);
+  await app.start();
+  const result = await app.load(view);
+  expect(result?.contents).not.toContain('testIdProps');
+  expect(result?.contents).toContain('<header>Board</header>');
+});
+
 test('PE_TESTIDS=on keeps the stamps and imports the runtime', async () => {
   // The lane is read once, when the build starts: the environment has to be in
   // place before the plugin is constructed, as it is in a real build.

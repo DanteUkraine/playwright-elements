@@ -52,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   added in the keeping lane, a multi-line stamp removed in the stripping one), and esbuild has no
   source map for it, so a location it reported there was off by a line or more. Every line now
   keeps its number.
+- The Vite and esbuild adapters judged a module saved with a byte-order mark by text other than
+  the one the TypeScript program read, so they judged it as one no tsconfig includes: its stamps
+  were `MACRO_OUT_OF_PROJECT`, and a keyed one `MACRO_ANALYSIS`. Both now drop the mark first;
+  Next.js hands the loader the text without it.
 - `generate-registry` answered an argument error in text whatever `--format` said, with the usage
   after it: an unknown command or option, and a malformed `--forward` entry. Under `--format json`
   it is now one `ARGUMENTS` entry in the JSON array on stderr, as every other diagnostic is; text
