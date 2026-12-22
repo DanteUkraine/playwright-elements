@@ -107,11 +107,14 @@ the package never imports `esbuild` and never depends on it. On this lane the pl
   that also re-exports it is refused at the re-export, as 2.0.1 refused it. A module with no such
   `import`, which reaches it only by a re-export, `import()`, `require()`, a `paths` alias, a glob
   or a `.js` specifier, is not refused on this lane, as 2.0.1 did not refuse it; the Next.js
-  adapter refuses the module whatever brought it in.
+  adapter refuses the module whatever brought it in. esbuild resolves paths only while it
+  bundles, and asks a plugin only when no plugin before it answered: in a build with `bundle`
+  off, or with another plugin before `testIdsPlugin()`, the module is refused when it loads, at
+  its `import`, as 2.0.1 refused it, whether esbuild keeps that import or not.
 
-The plugin judges what esbuild hands it, and esbuild hands a module, or a path to resolve, to the
-first plugin that answers for it: put `testIdsPlugin()` before a plugin that loads the project's
-modules or resolves relative paths.
+The plugin judges what esbuild hands it, and esbuild hands a module to load to the first plugin
+that answers for it: put `testIdsPlugin()` before a plugin that loads the project's modules, and
+first of all to have the registry judged by the paths esbuild follows.
 
 Two checks stop at this boundary. The first is the artifact scan, which inspects Rollup's emitted
 chunks and HTML - esbuild does not hand them over in the same shape. If you need the same verdict,

@@ -46,8 +46,10 @@ const harness = (options: EsbuildPluginOptions = {}): Harness => {
   // plugin registered them; the harness has to do the same or the filters stop
   // being part of the contract under test.
   const resolveHooks: { filter: RegExp; callback: (args: { path: string; importer: string }) => EsbuildResolveResult | null }[] = [];
+  const plugin = testIdsPlugin(options);
+  // A bundling build with this plugin first: the one where esbuild hands it the paths to resolve.
   const build: EsbuildBuild = {
-    initialOptions: { absWorkingDir: dir },
+    initialOptions: { absWorkingDir: dir, bundle: true, plugins: [plugin] },
     onStart: (callback) => {
       startHook = callback;
     },
@@ -58,7 +60,7 @@ const harness = (options: EsbuildPluginOptions = {}): Harness => {
       resolveHooks.push({ filter: options.filter, callback });
     },
   };
-  testIdsPlugin(options).setup(build);
+  plugin.setup(build);
   if (!startHook || !loadHook || !resolveHooks.length) throw new Error('the plugin did not register its hooks');
   return {
     dir,
@@ -548,6 +550,49 @@ test('a real esbuild build places the refusal at the path esbuild followed, neve
   }
   const followed = { shipped: true, at: ['src/entry.ts:2'] };
   expect(seen).toEqual({ 'another spelling': followed, 'the same spelling': followed, 're-export': followed, 'import type, then a re-export': followed });
+});
+
+test('where esbuild may not hand the plugin the path, a module that imports the registry is refused when it loads, as 2.0.1 refused it', async () => {
+  const { build } = await import('esbuild');
+  // Resolves every relative path itself, so esbuild never asks a later plugin.
+  const resolver = {
+    name: 'relative-resolver',
+    setup(on: import('esbuild').PluginBuild) {
+      on.onResolve({ filter: /^\./ }, (args) => ({ path: resolve(args.resolveDir, /\.ts$/.test(args.path) ? args.path : `${args.path}.ts`) }));
+    },
+  };
+  const inert = { name: 'inert', setup() {} };
+  const settings: Record<string, (app: Harness) => Promise<unknown>> = {
+    'not bundling': (app) => build({ absWorkingDir: app.dir, entryPoints: ['src/entry.ts'], bundle: false, write: false, logLevel: 'silent', plugins: [testIdsPlugin()] }),
+    'a resolver first': (app) => bundleEntry(app, [resolver, testIdsPlugin()]),
+    'another plugin first': (app) => bundleEntry(app, [inert, testIdsPlugin()]),
+  };
+  const sources: Record<string, string> = {
+    value: "import { ids } from './testIds/registry.generated';\nexport const read = ids;\n",
+    'import type': "import type { ids } from './testIds/registry.generated';\nexport type Ids = typeof ids;\nexport const read = 1;\n",
+    none: 'export const read = 1;\n',
+  };
+  const seen: Record<string, string> = {};
+  for (const [setting, run] of Object.entries(settings)) {
+    for (const [form, source] of Object.entries(sources)) {
+      const app = harness();
+      writeRegistry(app, "export const ids = { marker: 'REGISTRY_MARKER' };\n");
+      writeFileSync(join(app.dir, 'src', 'entry.ts'), source);
+      seen[`${setting}: ${form}`] = await run(app).then(
+        () => 'built',
+        (failure: import('esbuild').BuildFailure) => {
+          const [error] = failure.errors;
+          const at = /([\w.]+:\d+:\d+) \[MACRO_REGISTRY_IMPORT\] the generated registry is a test artifact/.exec(error.text);
+          if (!at) throw failure;
+          return `refused at ${at[1]}`;
+        },
+      );
+    }
+  }
+  const asIn201 = { value: 'refused at entry.ts:1:1', 'import type': 'refused at entry.ts:1:1', none: 'built' };
+  expect(seen).toEqual(
+    Object.fromEntries(Object.keys(settings).flatMap((setting) => Object.entries(asIn201).map(([form, outcome]) => [`${setting}: ${form}`, outcome]))),
+  );
 });
 
 test('the registry module loads like any other when no relative import brought it in (a computed import(), a glob), as in 2.0.1', async () => {

@@ -44,7 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value import used only as a type). It now refuses such a module only when esbuild resolves that
   path from it, which esbuild does not do for an import it drops, and esbuild places the error at
   the import, re-export or other path it followed: every build 2.0.1 accepted still builds, and a
-  module whose only path to the registry is an import esbuild drops no longer fails one.
+  module whose only path to the registry is an import esbuild drops no longer fails one. esbuild
+  asks a plugin to resolve a path only while it bundles and no plugin before it answered, so in a
+  build with `bundle` off, or with another plugin first, the module is refused when it loads, as
+  2.0.1 refused it.
 - `generate-registry` answered an argument error in text whatever `--format` said, with the usage
   after it: an unknown command or option, and a malformed `--forward` entry. Under `--format json`
   it is now one `ARGUMENTS` entry in the JSON array on stderr, as every other diagnostic is; text

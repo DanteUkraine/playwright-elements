@@ -61,6 +61,8 @@ export interface EsbuildBuild {
   readonly initialOptions: {
     readonly absWorkingDir?: string;
     readonly tsconfig?: string;
+    readonly bundle?: boolean;
+    readonly plugins?: readonly unknown[];
   };
   onStart(callback: () => Promise<void> | void): void;
   onResolve(
@@ -133,15 +135,25 @@ const namesRegistry = (importer: string, specifier: string, registry: string): b
 };
 
 /**
- * True when the module has a relative `import` of the generated registry, as
- * 2.0.1 matched it, `import type` included. Whether a path to it is bundled is
- * esbuild's call, made when it resolves the path: an import it erases never is.
+ * The module's first relative `import` of the generated registry, as 2.0.1
+ * matched it, `import type` included, with 2.0.1's diagnostic. Whether a path
+ * to it is bundled is esbuild's call, made when it resolves the path: an import
+ * it erases never is.
  */
-const importsRegistry = (ts: Ts, sourceFile: import('typescript').SourceFile, file: string, registry: string): boolean =>
-  sourceFile.statements.some(
-    (statement) =>
-      ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier) && namesRegistry(file, statement.moduleSpecifier.text, registry),
-  );
+const registryImportOf = (ts: Ts, sourceFile: import('typescript').SourceFile, file: string, registry: string): Diagnostic | undefined => {
+  for (const statement of sourceFile.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    if (!namesRegistry(file, statement.moduleSpecifier.text, registry)) continue;
+    const pos = sourceFile.getLineAndCharacterOfPosition(statement.getStart(sourceFile));
+    return {
+      code: 'MACRO_REGISTRY_IMPORT',
+      location: `${file}:${pos.line + 1}:${pos.character + 1}`,
+      message:
+        'the generated registry is a test artifact: app code must not import it, or the module that reads test IDs ships to production. Import it from your tests instead',
+    };
+  }
+  return undefined;
+};
 
 const REGISTRY_REFUSAL =
   '[playwright-elements/testids] macro build failed: [MACRO_REGISTRY_IMPORT] esbuild bundles the generated registry through this import, from a module that imports it: it is a test artifact, and app code that imports it ships the module that reads test IDs to production. Import it from your tests instead';
@@ -168,11 +180,20 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
    * only the imports it keeps.
    */
   let importers = new Set<string>();
-  const noteRegistryImport = (sourceFile: import('typescript').SourceFile, file: string): void => {
-    if (ts && importsRegistry(ts, sourceFile, file, registry)) importers.add(file);
+  /**
+   * esbuild hands this plugin a path only while it bundles and no plugin before
+   * this one answers it first. Otherwise a module that imports the registry is
+   * refused when it loads, as 2.0.1 refused it.
+   */
+  let resolving = false;
+  const judgeRegistryImport = (sourceFile: import('typescript').SourceFile, file: string): void => {
+    const found = ts && registryImportOf(ts, sourceFile, file, registry);
+    if (!found) return;
+    if (!resolving) throw new Error(`[playwright-elements/testids] macro build failed:\n${format([found])}`);
+    importers.add(file);
   };
 
-  return {
+  const plugin: EsbuildPlugin = {
     name: 'playwright-elements-testids',
     setup(build) {
       // Read once per build: the environment cannot change mid-build, and both
@@ -184,6 +205,7 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
         ts = await loadTypescript();
         program = new Map();
         importers = new Set();
+        resolving = build.initialOptions.bundle === true && build.initialOptions.plugins?.[0] === plugin;
         const diagnostics = analyzeProject();
         if (diagnostics.length) {
           throw new Error(`[playwright-elements/testids] macro build failed:\n${format(diagnostics)}`);
@@ -217,7 +239,7 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
         const current = known && known.sourceFile.text === code ? known : undefined;
         if (isMacroModuleId(file)) {
           const sourceFile = current ? current.sourceFile : parseJsxModule(ts, file, code);
-          noteRegistryImport(sourceFile, file);
+          judgeRegistryImport(sourceFile, file);
           const result = transformMacroModule(
             ts,
             code,
@@ -236,11 +258,12 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
           return { contents: result.code, loader: /\.jsx$/.test(file) ? 'jsx' : 'tsx' };
         }
         if (!isMacroScriptId(file)) return null;
-        noteRegistryImport(current ? current.sourceFile : parseModule(ts, file, code), file);
+        judgeRegistryImport(current ? current.sourceFile : parseModule(ts, file, code), file);
         const rewritten = forceHelperModule(ts, code, MACRO_DEFAULT_ATTRIBUTE, strip, current);
         if (rewritten === null) return null;
         return { contents: rewritten, loader: /\.js$/.test(file) ? 'js' : 'ts' };
       });
     },
   };
+  return plugin;
 }
