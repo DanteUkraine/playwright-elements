@@ -146,6 +146,8 @@ const servers = new Map<string, { readonly config: string; readonly started: Pro
 /** A module's text and path, JSON-encoded: far above any source file, far below what exhausts the process. */
 const MAX_REQUEST_CHARS = 64 * 1024 * 1024;
 const REQUEST_IDLE_MS = 60_000;
+/** Far above what judging one edited module takes: a loader that waits longer is waiting on a stuck process. */
+const ANSWER_WITHIN_MS = 120_000;
 
 /** Starts the dev process's re-analysis server, writes its address where loaders look, and resolves to its close. */
 const serveEdits = (
@@ -211,7 +213,7 @@ const serveEdits = (
       try {
         const { port } = server.address() as { port: number };
         // Only this user may read the token.
-        writeJsonAtomic(addressFile, { port, token } satisfies DevServerAddress, 0o600);
+        writeJsonAtomic(addressFile, { port, token, answerWithinMs: ANSWER_WITHIN_MS } satisfies DevServerAddress, 0o600);
         ready(() => server.close());
       } catch (error) {
         server.close();

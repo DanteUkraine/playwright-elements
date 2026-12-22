@@ -34,16 +34,25 @@ const failure = (diagnostics: readonly Diagnostic[]): Error =>
       .join('\n')}`,
   );
 
+/** A Node timer's longest delay; `socket.setTimeout` cuts a longer one to it, with a warning. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+const inRange = (value: unknown, min: number, max: number): value is number => Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
+
 const askDevProcess = (addressFile: string, file: string, code: string): Promise<DevResponse> =>
   new Promise((resolve, reject) => {
-    const address = readJson<DevServerAddress>(addressFile);
-    if (!address) {
+    const { port, token, answerWithinMs } = readJson<Partial<DevServerAddress>>(addressFile) ?? {};
+    if (!inRange(port, 1, 65_535) || typeof token !== 'string' || !inRange(answerWithinMs, 1, MAX_TIMER_MS)) {
       reject(new Error(`[playwright-elements/testids] ${file} changed after next dev started, and the process that re-analyses it left no address in ${addressFile}: restart next dev`));
       return;
     }
     let data = '';
-    const socket = connect(address.port, '127.0.0.1', () => socket.end(`${address.token}\n${JSON.stringify({ file, code })}`));
+    const socket = connect(port, '127.0.0.1', () => socket.end(`${token}\n${JSON.stringify({ file, code })}`));
     socket.setEncoding('utf8');
+    socket.setTimeout(answerWithinMs, () => {
+      socket.destroy();
+      reject(new Error(`[playwright-elements/testids] the next dev process did not answer for ${file} within ${answerWithinMs / 1000} s: restart next dev`));
+    });
     socket.on('data', (chunk: string) => {
       data += chunk;
     });

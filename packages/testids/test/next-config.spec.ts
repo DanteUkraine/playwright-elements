@@ -8,7 +8,7 @@
 import { test, expect } from '@playwright/test';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
-import { connect, type Socket } from 'node:net';
+import { connect, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import ts from 'typescript';
@@ -580,6 +580,7 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     const address = options.server as string;
     expect(statSync(address).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600);
     const { port, token } = JSON.parse(readFileSync(address, 'utf8')) as { port: number; token: string };
+    expect(JSON.parse(readFileSync(address, 'utf8'))).toEqual({ port, token: expect.stringMatching(/^[0-9a-f]{32}$/), answerWithinMs: 120_000 });
     const closedUnanswered = async (write: (socket: Socket) => Promise<void>): Promise<void> => {
       const socket = connect(port, '127.0.0.1');
       await once(socket, 'connect');
@@ -626,12 +627,44 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     expect(JSON.parse(readFileSync(blocked, 'utf8'))).toMatchObject({ port: expect.any(Number) });
   });
 
+  test('a dev process that takes the request and never answers is given up after the time its address states', async () => {
+    const { root, options } = await dev({ 'page.tsx': PAGE });
+    const silent = createServer({ allowHalfOpen: true }, (socket) => socket.resume());
+    await new Promise<void>((ready) => silent.listen(0, '127.0.0.1', ready));
+    try {
+      const { port } = silent.address() as { port: number };
+      writeFileSync(options.server as string, JSON.stringify({ port, token: 'any', answerWithinMs: 500 }));
+      const edited = PAGE.replace('x</main>', 'y</main>');
+      const started = Date.now();
+      const result = await load(join(root, 'page.tsx'), edited, options);
+      expect(result.error?.message).toMatch(/the next dev process did not answer for .*page\.tsx within 0\.5 s: restart next dev/);
+      expect(Date.now() - started).toBeLessThan(10_000);
+    } finally {
+      silent.close();
+    }
+  });
+
   test('without a reachable dev process the loader says to restart next dev', async () => {
     const { root, options } = await dev({ 'page.tsx': PAGE });
     const edited = PAGE.replace('x</main>', 'y</main>');
     const address = options.server as string;
-    writeFileSync(address, JSON.stringify({ port: (JSON.parse(readFileSync(address, 'utf8')) as { port: number }).port, token: 'not-the-token' }));
-    expect((await load(join(root, 'page.tsx'), edited, options)).error?.message).toMatch(/restart next dev/);
+    const { port } = JSON.parse(readFileSync(address, 'utf8')) as { port: number };
+    writeFileSync(address, JSON.stringify({ port, token: 'not-the-token', answerWithinMs: 120_000 }));
+    expect((await load(join(root, 'page.tsx'), edited, options)).error?.message).toMatch(/the next dev process answered "" for .*page\.tsx: restart next dev/);
+    // An address of another shape, left by an older server or edited by hand, is no address.
+    for (const shape of [
+      `{"port":${port},"token":"not-the-token"}`,
+      `{"port":${port},"token":"not-the-token","answerWithinMs":0}`,
+      `{"port":${port},"token":"not-the-token","answerWithinMs":-1}`,
+      `{"port":${port},"token":"not-the-token","answerWithinMs":1e999}`,
+      `{"port":${port},"token":"not-the-token","answerWithinMs":3000000000}`,
+      '{"port":0,"token":"not-the-token","answerWithinMs":120000}',
+      '{"port":70000,"token":"not-the-token","answerWithinMs":120000}',
+      `{"port":${port + 0.5},"token":"not-the-token","answerWithinMs":120000}`,
+    ]) {
+      writeFileSync(address, shape);
+      expect((await load(join(root, 'page.tsx'), edited, options)).error?.message, shape).toMatch(/left no address in .*keep\.server\.json: restart next dev/);
+    }
     rmSync(address);
     expect((await load(join(root, 'page.tsx'), edited, options)).error?.message).toMatch(/left no address in .*keep\.server\.json: restart next dev/);
   });

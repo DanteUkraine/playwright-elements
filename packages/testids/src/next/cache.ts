@@ -47,6 +47,8 @@ export type LoaderOptions =
 export interface DevServerAddress {
   readonly port: number;
   readonly token: string;
+  /** How long a loader waits for an answer before it says the dev process is stuck. */
+  readonly answerWithinMs: number;
 }
 
 export const hashText = (text: string): string => createHash('sha256').update(text).digest('hex');
