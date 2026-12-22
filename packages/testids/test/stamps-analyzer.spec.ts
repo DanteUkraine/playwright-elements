@@ -242,7 +242,7 @@ export const A = (rest: object) => <article {...strip(rest)}>x</article>;`)).toE
 export const A = (rest: object) => <article {...omitTestIdAttribute(rest)}>x</article>;`)).toEqual(['UNSAFE_SPREAD']);
   });
 
-test.describe('a tag typed as intrinsic element names is a DOM element', () => {
+test.describe('a tag typed as intrinsic element names takes a stamp, and with one is a DOM element', () => {
   test('a prop typed as a union of tag names takes the stamp, and the registry gets its path', () => {
     const code = `export const A = ({ headingTag: Heading }: { headingTag: 'h1' | 'h2' }) => <Heading {...testIdProps('search.heading')}>x</Heading>;`;
     const result = analyze(code);
@@ -255,14 +255,20 @@ test.describe('a tag typed as intrinsic element names is a DOM element', () => {
     expect(codes(`export const A = ({ level }: { level: 1 | 2 | 3 }) => { const Tag = \`h\${level}\` as const; return <Tag {...testIdProps('a.title')}>x</Tag>; };`)).toEqual([]);
   });
 
-  test('an opaque spread on it is refused, as on every DOM element', () => {
-    expect(codes(`export const A = ({ headingTag: Heading, ...rest }: { headingTag: 'h1' | 'h2' } & Record<string, unknown>) => <Heading {...rest}>x</Heading>;`)).toEqual(['UNSAFE_SPREAD']);
+  test('with a stamp, an opaque spread on it is refused as on every DOM element; without one it is judged as 2.0.1 judged it', () => {
+    const heading = (body: string) =>
+      `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nexport const A = ({ headingTag: Heading, ...rest }: { headingTag: 'h1' | 'h2' } & Record<string, unknown>) => ${body};`;
+    expect(codes(heading(`<Heading {...rest} {...testIdProps('a.title')}>x</Heading>`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(heading(`<Heading {...omitTestIdAttribute(rest)} {...testIdProps('a.title')}>x</Heading>`))).toEqual([]);
+    // 2.0.1 read the tag as a component and refused a stamp on it, so an unstamped one keeps that reading.
+    expect(codes(heading(`<Heading {...rest}>x</Heading>`))).toEqual([]);
   });
 
-  test('a type parameter constrained to tag names is a tag name: it takes the stamp and refuses an opaque spread', () => {
+  test('a type parameter constrained to tag names is a tag name: it takes the stamp, and with one refuses an opaque spread', () => {
     const generic = (body: string) => `export function A<T extends 'h1' | 'h2'>({ as: Tag, ...rest }: { as: T } & Record<string, unknown>) { return ${body}; }`;
     expect(codes(generic(`<Tag {...testIdProps('a.title')}>x</Tag>`))).toEqual([]);
-    expect(codes(generic(`<Tag {...rest}>x</Tag>`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(generic(`<Tag {...rest} {...testIdProps('a.title')}>x</Tag>`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(generic(`<Tag {...rest}>x</Tag>`))).toEqual([]);
     expect(codes(`export function A<T>({ as: Tag }: { as: T }) { return <Tag {...testIdProps('a.title')}>x</Tag>; }`)).toEqual(['MACRO_NON_DOM']);
     expect(codes(`export function A<T extends string>({ as: Tag }: { as: T }) { return <Tag {...testIdProps('a.title')}>x</Tag>; }`)).toEqual(['MACRO_NON_DOM']);
   });

@@ -11,12 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 💥 Breaking changes
 
-Both reject code that 2.0.1 built.
+It rejects code that 2.0.1 built.
 
-- A tag the type checker types as tag names only (`headingTag: 'h1' | 'h2'`, or a type parameter
-  constrained to them) is a DOM element: it takes a stamp, and an opaque spread on it is now
-  `UNSAFE_SPREAD`, as on any DOM element. 2.0.1 read such a tag as a component and let the spread
-  through, a `data-testid` in it included. Wrap the spread: `<Tag {...omitTestIdAttribute(rest)} />`.
 - The esbuild adapter refused a relative `import` of the generated registry at its line, whether or
   not the compiler kept it, and nothing else. It now refuses the build when esbuild loads the
   generated module, however it was reached (an import, a re-export, `import()`, `require()`, a
@@ -28,6 +24,10 @@ Both reject code that 2.0.1 built.
 
 ### ✨ Added
 
+- A tag the type checker types as tag names only (`headingTag: 'h1' | 'h2'`, or a type parameter
+  constrained to them) takes a stamp, which 2.0.1 refused as `MACRO_NON_DOM`. With the stamp, its
+  other spreads are judged as on any DOM element: an opaque one is `UNSAFE_SPREAD` until it goes
+  through `omitTestIdAttribute`. Without a stamp it is judged as 2.0.1 judged it, as a component.
 - `@playwright-elements/testids/next`: `withTestIds(config, options)` wraps a Next.js config.
   `next build` (Turbopack or webpack) and `next dev` run the shared transform, the lane flag is
   pinned in the server and the browser bundle, and the package joins `transpilePackages`. The

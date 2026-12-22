@@ -226,13 +226,17 @@ const stampSpreadOf = (ts: TsApi, call: import('typescript').CallExpression): im
   return undefined;
 };
 
+/** True when the tag is spelled as a host element: a lowercase name. */
+const isIntrinsicTag = (ts: TsApi, tagName: import('typescript').JsxTagNameExpression): boolean =>
+  ts.isIdentifier(tagName) && /^[a-z]/.test(tagName.text);
+
 /**
  * True when the tag renders a host element: a lowercase name, or a binding the
  * checker types as tag names only (`headingTag: 'h1' | 'h2'`). A union with a
  * component in it, a plain `string` or an unchecked module is not proven.
  */
 const isDomTag = (ts: TsApi, tagName: import('typescript').JsxTagNameExpression, checker: TypeChecker | undefined): boolean => {
-  if (ts.isIdentifier(tagName) && /^[a-z]/.test(tagName.text)) return true;
+  if (isIntrinsicTag(ts, tagName)) return true;
   if (!checker || !(ts.isIdentifier(tagName) || ts.isPropertyAccessExpression(tagName))) return false;
   const located = checker.getTypeAtLocation(tagName);
   // A type parameter is the tag names its constraint allows; with none, it proves nothing.
@@ -1939,7 +1943,12 @@ export function analyzeStamps(
     // element, which this rule covers when that element is reached. A declared
     // forwarder puts its props on an element the analysis may never reach (a
     // package's component), so its spreads are judged here, as that element's.
-    const dom = isDomTag(ts, opening.tagName, checker) || forward?.(opening.tagName) === true;
+    // A tag typed as tag names is judged so once it carries a stamp: 2.0.1 read
+    // it as a component and refused the stamp, and an unstamped one keeps that.
+    const dom =
+      isIntrinsicTag(ts, opening.tagName) ||
+      forward?.(opening.tagName) === true ||
+      (stampSpreads.length > 0 && isDomTag(ts, opening.tagName, checker));
     for (const property of opening.attributes.properties) {
       if (!ts.isJsxSpreadAttribute(property) || stampSpreads.includes(property)) continue;
       reportSpread(classifySpread(property.expression, dom));

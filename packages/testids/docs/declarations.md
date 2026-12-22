@@ -36,6 +36,10 @@ export function ResultsRow({ headingTag: Heading }: { headingTag: 'h1' | 'h2' })
 }
 ```
 
+With the stamp on it, such a tag is judged as a DOM element for its other spreads too: an opaque
+one is `UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`. Without a stamp it is judged
+as a component, as it was before 2.1.
+
 On a component (`<Card>`, `<ui.Card>`), on a tag whose type also admits a component, or on one
 typed as a plain `string`, the stamp is refused (`MACRO_NON_DOM`): move it to the element the
 component renders.
