@@ -21,6 +21,12 @@ The release is created on a commit, and GitHub sends `release: created` to
    the registry, so a framework released first fails instead of shipping a dependency nobody can
    install.
 
+The range is judged by npm's `semver` package under its strict grammar: `ci:check-published-surface`,
+which the job runs on every tag, refuses a commit whose library version the framework's range does
+not admit. A prerelease satisfies a caret only when the floor is a prerelease of the same version, so
+a library release candidate needs the framework's range to name one: `^2.1.0-rc1` admits
+`2.1.0-rc1`, `2.1.0-rc2` and `2.1.0`, and `^2.0.0` admits none of the candidates.
+
 ## Before the first release: the npm side
 
 Trusted publishing (OIDC) replaces the `NPM_TOKEN` secret, and it is configured per package on
