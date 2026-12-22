@@ -48,6 +48,10 @@ Both reject code that 2.0.1 built.
 
 ### 🐛 Fixed
 
+- `generate-registry` answered an argument error in text whatever `--format` said, with the usage
+  after it: an unknown command or option, and a malformed `--forward` entry. Under `--format json`
+  it is now one `ARGUMENTS` entry in the JSON array on stderr, as every other diagnostic is; text
+  keeps the usage, and an unknown command now has its `cli [ARGUMENTS]` line before it.
 - The E2E lane imported the stamp runtime at the top of a module, ahead of a `'use client'`
   directive, which turned a client component into a server one. The import now follows the
   module's directives.

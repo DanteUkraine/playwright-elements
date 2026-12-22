@@ -214,6 +214,26 @@ test('the fallback scan says what it did not scan', () => {
   expect(result.stderr).toContain('was NOT scanned');
 });
 
+test('--format json answers an argument error as one JSON array on stderr, with the usage only in text', () => {
+  const dir = project({ 'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`) });
+  const cases: [string, string[], RegExp][] = [
+    ['a malformed forward entry', ['generate', '--forward', './src/Link', '--format', 'json'], /^the forward entry "\.\/src\/Link" must name a module/],
+    ['an unknown option', ['generate', '--attribute', 'data-pw', '--format=json'], /Unknown option '--attribute'/],
+    ['an unknown command', ['migrate', '--format', 'json'], /^unknown command "migrate"/],
+  ];
+  for (const [what, args, message] of cases) {
+    const json = run(dir, args);
+    expect(json.status, what).toBe(2);
+    const diagnostics = JSON.parse(json.stderr) as { code: string; location: string; message: string }[];
+    expect(diagnostics.map((d) => [d.code, d.location]), what).toEqual([['ARGUMENTS', 'cli']]);
+    expect(diagnostics[0].message, what).toMatch(message);
+    const text = run(dir, args.filter((arg, i) => !arg.startsWith('--format') && args[i - 1] !== '--format'));
+    expect(text.status, what).toBe(2);
+    expect(text.stderr, what).toMatch(/^cli \[ARGUMENTS\] /);
+    expect(text.stderr, what).toContain('Usage: generate-registry');
+  }
+});
+
 test('arguments: unknown command and unknown flag exit 2; --version and --help exit 0', () => {
   const dir = project({ 'App.tsx': app(`    <header {...testIdProps('board.header')}>Board</header>`) });
   expect(run(dir, ['migrate']).status).toBe(2);

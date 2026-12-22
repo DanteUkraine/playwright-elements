@@ -44,7 +44,9 @@ src/components/Board.tsx:12:5 [DUPLICATE_PATH] board.header is declared in src/c
 ```
 
 With `--format json` the same diagnostics are one JSON array on stderr, with the same relative
-coordinates. Data - the version, the help text - goes to stdout.
+coordinates. An argument error is one of them: an unknown command or option, or a malformed
+`--forward` entry, is `ARGUMENTS` in that array, and the usage that follows it in text is left out.
+Data - the version, the help text - goes to stdout.
 
 ## What it refuses
 
