@@ -17,6 +17,7 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { caretFailure } from './caret.mjs';
 
 const ROOT = resolve(import.meta.dirname, '..', '..');
 const PACKAGES = [
@@ -93,21 +94,11 @@ const main = () => {
 
   // 2. The root package's dependency on testids is satisfied by what ships in
   //    the same release: publishing the root first would leave a dangling range.
-  const rootDependency = /^\^(\d+)\.(\d+)\.(\d+)(?:-.+)?$/;
   const declared = packed.get('playwright-elements').manifest.dependencies?.['@playwright-elements/testids'];
   const testidsVersion = packed.get('@playwright-elements/testids').manifest.version;
-  const floor = typeof declared === 'string' ? rootDependency.exec(declared) : null;
-  if (!floor) {
-    fail(`playwright-elements must depend on a caret version of testids, found ${JSON.stringify(declared)}`);
-  } else {
-    const [major, minor, patch] = testidsVersion.split(/[.-]/).map(Number);
-    const above = [major, minor, patch];
-    const atLeast =
-      above[0] > Number(floor[1]) ||
-      (above[0] === Number(floor[1]) && (above[1] > Number(floor[2]) || (above[1] === Number(floor[2]) && above[2] >= Number(floor[3]))));
-    if (!atLeast) fail(`testids ${testidsVersion} does not satisfy the root's ${declared}`);
-    else ok(`root depends on testids ${declared}; the release ships ${testidsVersion}`);
-  }
+  const caret = caretFailure(declared, testidsVersion);
+  if (caret) fail(caret);
+  else ok(`root depends on testids ${declared}; the release ships ${testidsVersion}`);
 
   // The registry would install the runtime dependency and link the peer. There
   // is no network here, so the copies already in this repository are borrowed:
