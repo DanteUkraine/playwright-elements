@@ -42,9 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The esbuild adapter refused a module with a relative `import` of the generated registry even
   when the compiler erased that import (`import type`, an import whose every name is a `type`, a
   value import used only as a type). It now refuses such a module only when esbuild resolves that
-  path from it, which esbuild does not do for an import it drops, and names that import's line:
-  every build 2.0.1 accepted still builds, and a module whose only path to the registry is an import
-  esbuild drops no longer fails one.
+  path from it, which esbuild does not do for an import it drops, and esbuild places the error at
+  the import, re-export or other path it followed: every build 2.0.1 accepted still builds, and a
+  module whose only path to the registry is an import esbuild drops no longer fails one.
 - `generate-registry` answered an argument error in text whatever `--format` said, with the usage
   after it: an unknown command or option, and a malformed `--forward` entry. Under `--format json`
   it is now one `ARGUMENTS` entry in the JSON array on stderr, as every other diagnostic is; text

@@ -23,9 +23,9 @@
  * - `omitTestIdAttribute(props)` is pinned to the lane's decision, because its
  *   runtime default cannot read `process.env` in a browser bundle;
  * - a module that imports the generated registry by a relative path is
- *   refused when esbuild resolves that path from it, at the import's line:
- *   the registry is a test artifact, not app code, and an import esbuild drops
- *   never fails one.
+ *   refused when esbuild resolves such a path from it, and esbuild places the
+ *   error at the path it followed: the registry is a test artifact, not app
+ *   code, and an import esbuild drops never fails one.
  *
  * What it does not do: the artifact scan (`RETAINED_ATTRIBUTE` and friends) is
  * the Vite adapter's, because it inspects Rollup's emitted chunks and HTML. An
@@ -133,24 +133,21 @@ const namesRegistry = (importer: string, specifier: string, registry: string): b
 };
 
 /**
- * The module's first relative `import` of the generated registry, as 2.0.1
- * matched it. `import type` never brings it in and does not count; whether
+ * True when the module has a relative `import` of the generated registry, as
+ * 2.0.1 matched it. `import type` never brings it in and does not count; whether
  * another import does is esbuild's call, made when it resolves the path.
  */
-const registryImportOf = (ts: Ts, sourceFile: import('typescript').SourceFile, file: string, registry: string): Diagnostic | undefined => {
-  for (const statement of sourceFile.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || statement.importClause?.isTypeOnly) continue;
-    if (!namesRegistry(file, statement.moduleSpecifier.text, registry)) continue;
-    const pos = sourceFile.getLineAndCharacterOfPosition(statement.getStart(sourceFile));
-    return {
-      code: 'MACRO_REGISTRY_IMPORT',
-      location: `${file}:${pos.line + 1}:${pos.character + 1}`,
-      message:
-        'esbuild bundles the generated registry from this module, which imports it here: it is a test artifact, and app code that imports it ships the module that reads test IDs to production. Import it from your tests instead',
-    };
-  }
-  return undefined;
-};
+const importsRegistry = (ts: Ts, sourceFile: import('typescript').SourceFile, file: string, registry: string): boolean =>
+  sourceFile.statements.some(
+    (statement) =>
+      ts.isImportDeclaration(statement) &&
+      ts.isStringLiteral(statement.moduleSpecifier) &&
+      !statement.importClause?.isTypeOnly &&
+      namesRegistry(file, statement.moduleSpecifier.text, registry),
+  );
+
+const REGISTRY_REFUSAL =
+  '[playwright-elements/testids] macro build failed: [MACRO_REGISTRY_IMPORT] esbuild bundles the generated registry through this import, from a module that imports it: it is a test artifact, and app code that imports it ships the module that reads test IDs to production. Import it from your tests instead';
 
 export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin {
   const forwardEntries = parseForwardEntries(options.forward ?? []);
@@ -173,10 +170,9 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
    * path. esbuild resolves a module's imports after it loads the module, and
    * only the imports it keeps.
    */
-  let importers = new Map<string, Diagnostic>();
+  let importers = new Set<string>();
   const noteRegistryImport = (sourceFile: import('typescript').SourceFile, file: string): void => {
-    const found = ts && registryImportOf(ts, sourceFile, file, registry);
-    if (found) importers.set(file, found);
+    if (ts && importsRegistry(ts, sourceFile, file, registry)) importers.add(file);
   };
 
   return {
@@ -190,7 +186,7 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
         registry = pathKey(resolvePath(root, options.registry ?? 'src/testIds/registry.generated.ts'));
         ts = await loadTypescript();
         program = new Map();
-        importers = new Map();
+        importers = new Set();
         const diagnostics = analyzeProject();
         if (diagnostics.length) {
           throw new Error(`[playwright-elements/testids] macro build failed:\n${format(diagnostics)}`);
@@ -208,11 +204,12 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
       // a path comparison, which no filter on the text can make (case, symlinks).
       build.onResolve({ filter: /^\./ }, (args) => {
         const importer = pathKey(args.importer.split('?')[0]);
-        const found = importers.get(importer);
-        if (found && namesRegistry(importer, args.path, registry)) {
-          throw new Error(`[playwright-elements/testids] macro build failed:\n${format([found])}`);
-        }
-        return null;
+        if (!importers.has(importer) || !namesRegistry(importer, args.path, registry)) return null;
+        // With no stack frame to read a location from, esbuild places the error
+        // at the import it was resolving, which no hook argument names.
+        const refusal = new Error(REGISTRY_REFUSAL);
+        refusal.stack = `${refusal.name}: ${refusal.message}`;
+        throw refusal;
       });
       build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
         if (!ts) return null;

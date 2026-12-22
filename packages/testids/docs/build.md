@@ -98,14 +98,16 @@ the package never imports `esbuild` and never depends on it. On this lane the pl
   rewritten;
 - rewrites each stamp: removed in a stripping build, `stampProps(...)` in a keeping build;
 - pins `omitTestIdAttribute` to the lane's decision;
-- refuses a module that imports the generated module by a relative `import`
-  (`MACRO_REGISTRY_IMPORT`, at that import's line) when esbuild resolves that path from it: the
-  path as written, or with `.ts` or `.tsx`. esbuild resolves only the imports it keeps, so an import
-  the compiler erases brings nothing in (`import type`, and an import whose every name is a `type`
-  or is used only as a type, unless `verbatimModuleSyntax` keeps it): a module whose only path to
-  the generated module is such an import builds. A module that reaches it only by a re-export,
-  `import()`, `require()`, a `paths` alias, a glob or a `.js` specifier is not refused on this lane,
-  as 2.0.1 did not refuse it; the Next.js adapter refuses the module whatever brought it in.
+- refuses a module that imports the generated module by a relative `import` (the path as written,
+  or with `.ts` or `.tsx`) when esbuild resolves such a path from that module
+  (`MACRO_REGISTRY_IMPORT`, which esbuild places at the path it followed). esbuild resolves only
+  the imports it keeps, so an import the compiler erases brings nothing in (`import type`, and an
+  import whose every name is a `type` or is used only as a type, unless `verbatimModuleSyntax`
+  keeps it): a module whose only path to the generated module is such an import builds, and one
+  that also re-exports it is refused at the re-export, as 2.0.1 refused it. A module with no such
+  `import`, which reaches it only by a re-export, `import()`, `require()`, a `paths` alias, a glob
+  or a `.js` specifier, is not refused on this lane, as 2.0.1 did not refuse it; the Next.js
+  adapter refuses the module whatever brought it in.
 
 The plugin judges what esbuild hands it, and esbuild hands a module, or a path to resolve, to the
 first plugin that answers for it: put `testIdsPlugin()` before a plugin that loads the project's
