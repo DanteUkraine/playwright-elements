@@ -238,7 +238,7 @@ test('a relative entry is resolved from the tsconfig directory by the CLI and by
   const { testIdsPlugin: vitePlugin } = lib('vite/index.js') as typeof import('../lib/vite/index');
   const vite = vitePlugin({ forward: [entry] });
   const context = { error: (message: unknown): never => { throw new Error(String(message)); } } as unknown as ThisParameterType<typeof vite.buildStart>;
-  vite.apply({}, { command: 'build' });
+  vite.apply({ root: bundlerRoot, command: 'build' }, { command: 'build' });
   vite.configResolved({ root: bundlerRoot } as Parameters<typeof vite.configResolved>[0]);
   await expect(Promise.resolve(vite.buildStart.call(context))).resolves.toBeUndefined();
 
