@@ -187,11 +187,11 @@ test.describe('the analysis', () => {
     const root = project({ 'page.tsx': PAGE });
     const cache = join(root, '.next', 'cache', 'playwright-elements-testids', 'strip.json');
     await withTestIds({}, { root })(BUILD, {});
-    const first = statSync(cache).mtimeMs;
+    // Each write renames a new file over the cache, which gives it a new inode.
+    const first = statSync(cache).ino;
     const written = readFileSync(cache, 'utf8');
-    await new Promise((wait) => setTimeout(wait, 20));
     await withTestIds({}, { root })(BUILD, {});
-    expect(statSync(cache).mtimeMs).toBe(first);
+    expect(statSync(cache).ino).toBe(first);
     writeFileSync(join(root, 'page.tsx'), PAGE.replace('home.main', 'home.body'));
     await withTestIds({}, { root })(BUILD, {});
     expect(readFileSync(cache, 'utf8')).not.toBe(written);

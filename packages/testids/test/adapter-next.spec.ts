@@ -11,7 +11,6 @@
 
 import { test, expect, chromium } from '@playwright/test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createServer as createNetServer } from 'node:net';
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { prepareNextFixture, prepareNextToolchain, type FixtureApp } from './toolchain';
@@ -57,43 +56,45 @@ const build = (dir: string, bundler: 'turbopack' | 'webpack', extra: Record<stri
     env: env(extra),
   });
 
-const freePort = async (): Promise<number> => {
-  const server = createNetServer();
-  await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
-  const { port } = server.address() as { port: number };
-  await new Promise<void>((done) => server.close(() => done()));
-  return port;
-};
-
-/** Starts `next start` or `next dev` and resolves once it answers. */
+/**
+ * Starts `next start` or `next dev` and resolves once it answers. The child
+ * binds a port of its own choosing and names it, so no other worker's server
+ * can answer for it; a request before Next.js is set up waits for it.
+ */
 const serve = async (
   dir: string,
   command: 'start' | 'dev',
   extra: Record<string, string> = {},
   flags: readonly string[] = [],
 ): Promise<{ url: string; child: ChildProcess; log: () => string }> => {
-  const port = await freePort();
-  const child = spawn(process.execPath, [nextBin(), command, ...flags, '--hostname', '127.0.0.1', '--port', String(port)], {
+  const child = spawn(process.execPath, [nextBin(), command, ...flags, '--hostname', '127.0.0.1', '--port', '0'], {
     cwd: dir,
     env: env(extra),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let log = '';
-  child.stdout!.on('data', (chunk) => (log += chunk));
-  child.stderr!.on('data', (chunk) => (log += chunk));
-  const url = `http://127.0.0.1:${port}`;
-  const deadline = Date.now() + 120_000;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null) throw new Error(`next ${command} exited ${child.exitCode}:\n${log}`);
-    try {
-      await fetch(`${url}/other`);
-      return { url, child, log: () => log };
-    } catch {
-      await new Promise((wait) => setTimeout(wait, 250));
-    }
-  }
-  child.kill();
-  throw new Error(`next ${command} did not answer in 120 s:\n${log}`);
+  const url = await new Promise<string>((listening, failed) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      failed(new Error(`next ${command} named no address in 120 s:\n${log}`));
+    }, 120_000);
+    const read = (chunk: Buffer): void => {
+      log += chunk.toString();
+      const address = /- Local:\s+(http:\/\/127\.0\.0\.1:\d+)/.exec(log);
+      if (address) {
+        clearTimeout(timer);
+        listening(address[1]);
+      }
+    };
+    child.stdout!.on('data', read);
+    child.stderr!.on('data', read);
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      failed(new Error(`next ${command} exited ${code}:\n${log}`));
+    });
+  });
+  await fetch(`${url}/other`);
+  return { url, child, log: () => log };
 };
 
 const stop = async (child: ChildProcess): Promise<void> => {
