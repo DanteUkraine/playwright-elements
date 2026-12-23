@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## @playwright-elements/testids [2.2.0] - 2026-12-23
+
+### ✨ Added
+
+- `@playwright-elements/testids/webpack`: a webpack 5 loader and plugin over
+  the shared macro transform. `TestIdsWebpackPlugin` runs the whole-project
+  analysis at `beforeRun`/`watchRun` (fails with `file:line:col` on
+  diagnostics) and appends two `module.rules` entries — one for project
+  sources, one for the lane flag module — passing the analysis to the loader
+  through `options.__analysis`. The loader (`/webpack/loader`) transforms
+  each module with the shared transform, swaps `lib/flag.js` for the lane's
+  constant variant, and refuses registry imports; used standalone it runs its
+  own analysis on first load, cached at module level keyed by
+  root+registry+lane+forward. Lane detection: `lane` option, then
+  `PE_TESTIDS`, then webpack `mode` (`development` keeps, `production`
+  strips). Typed structurally — no `webpack` dependency. Rspack's
+  webpack-compatible loader API works with the same loader.
+- `@playwright-elements/testids/rsbuild`: `pluginTestIds(options)` returns an
+  Rsbuild plugin that registers two `api.transform` descriptors
+  (`enforce: 'pre'`): one swaps `lib/flag.js` for the lane's constant
+  variant, the other rewrites project modules with the shared transform and
+  refuses registry imports. `api.onBeforeBuild` runs the whole-project
+  analysis; the transform also triggers it lazily. Analysis is cached at
+  module level keyed by root+registry+lane+forward. Lane detection: `lane`
+  option, then `PE_TESTIDS`, then Rsbuild's `action` (`dev` keeps, `build`
+  strips). Typed structurally — no `@rsbuild/core` dependency.
+- `@playwright-elements/testids/nuxt`: a Nuxt module in the classic function
+  format (no `@nuxt/kit` import). For Vite builds (Nuxt 3+ default) the
+  `vite:extendConfig` hook appends the existing Vite plugin; for webpack
+  builds the `webpack:config` hook appends the webpack adapter's loader
+  rules. Options are read from inline module options, then the `testIds` key
+  of the Nuxt config, then defaults; inline wins. Typed structurally — no
+  `nuxt` dependency.
+- `@playwright-elements/testids/angular`: the esbuild plugin re-exported with
+  Angular-specific option types and setup documentation. Angular 17+ builds
+  with esbuild; the adapter forwards `lane`/`registry`/`forward` to the
+  esbuild adapter's `testIdsPlugin`. Documents the
+  `@angular-builders/custom-esbuild` wiring path and the Angular-specific
+  lane concern (`ng serve` needs `lane: 'keep'` or `PE_TESTIDS=on`). Typed
+  structurally — no `esbuild` or `@angular-devkit` dependency.
+
+---
+
 ## @playwright-elements/testids [2.1.0] - 2026-12-22
 
 ### ✨ Added

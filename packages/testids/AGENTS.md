@@ -5,7 +5,7 @@ The standalone, zero-dependency test-ID package. Read this before changing anyth
 
 ## What 2.0 is
 
-One declaration form per lane, one CLI verb pair, one transform, three adapters. 1.x's builder
+One declaration form per lane, one CLI verb pair, one transform, seven adapters. 1.x's builder
 (`sid`, `factory`, `bareFactory`, `ns`, `unsafeId`), its declarative API (`defineTestId`,
 `defineTestIdScope`), its helpers (`createStrippableAttribute`, `createTestIds`, `quote`,
 `testIdValue`, `testId*Selector`) and the `/builder`, `/registry`, `/selectors` subpaths are
@@ -22,10 +22,15 @@ One declaration form per lane, one CLI verb pair, one transform, three adapters.
 | `/vite` | `testIdsPlugin()` — macro mode; options `registry` and `forward` |
 | `/esbuild` | `testIdsPlugin()` over the same transform, typed structurally; options `lane`, `registry` and `forward` |
 | `/next` | `withTestIds(config, options)` — wraps a Next.js config: Turbopack and webpack rules, the lane flag, one analysis per build cached for the loader, the `next dev` project; options `lane`, `registry`, `forward`, `root` |
+| `/webpack` | `TestIdsWebpackPlugin` — runs the analysis at `beforeRun`/`watchRun`, appends `module.rules` entries; `/webpack/loader` — the loader for manual wiring, runs its own analysis on first load when standalone; options `lane`, `registry`, `forward`, `root` |
+| `/rsbuild` | `pluginTestIds(options)` — two `api.transform` descriptors (flag swap + module transform), `api.onBeforeBuild` analysis; options `lane`, `registry`, `forward`, `root` |
+| `/nuxt` | the Nuxt module (default export, classic function format) — `vite:extendConfig` appends the Vite plugin, `webpack:config` appends the webpack loader rules; options `lane`, `registry`, `forward` |
+| `/angular` | `testIdsPlugin(options)` — the esbuild plugin re-exported with Angular-specific option types; options `lane`, `registry`, `forward` |
 | CLI | `generate-registry generate \| check` |
 
-`peerDependencies` is `typescript` only, and it is optional. `vite`, `esbuild` and `next` must never
-appear there: the adapters are typed against the hook shapes, not the packages.
+`peerDependencies` is `typescript` only, and it is optional. `vite`, `esbuild`, `next`, `webpack`,
+`@rsbuild/core`, `nuxt` and `@angular-devkit` must never appear there: the adapters are typed
+against the hook shapes, not the packages.
 
 ## Layout
 
@@ -45,6 +50,14 @@ src/
   next/             the Next.js adapter: withTestIds (index.ts), its loader, the transform
                     cache the loader reads, the per-module transform both share, and the
                     project next dev keeps between edits (dev.ts)
+  webpack/          the webpack adapter: plugin (index.ts + plugin.ts), loader (loader.ts),
+                    options and shared types; the loader caches its own analysis at module level
+  rsbuild/          the Rsbuild adapter: pluginTestIds (index.ts), options and structural types;
+                    analysis cached at module level, as the webpack loader caches its own
+  nuxt/             the Nuxt adapter: the module function (index.ts), options and structural
+                    types; wraps the Vite plugin and the webpack loader
+  angular/          the Angular adapter: the esbuild plugin re-exported with Angular-specific
+                    option types (index.ts + options.ts)
 ```
 
 The analysis (`cli/stamps.ts`), the DOM-write scan (`cli/dom-writes.ts`) and the transform
