@@ -115,16 +115,78 @@ test.describe('a stamp on a declared forwarding component', () => {
     expect(project(files, ['./legacy#default'], { esModuleInterop: true }).codes).toEqual([]);
   });
 
+  test('matches a forwarder typed as a union or an intersection by that type, and by any member of its union', () => {
+    const forwarders = {
+      intersection: `export const Link = Object.assign((props: Record<string, unknown>) => <a {...omitTestIdAttribute(props)} />, { displayName: 'Link' });`,
+      // A function or a class, as React's ComponentType is: neither member reduces into the other.
+      union: `type Props = Record<string, unknown>;\nexport const Link: ((props: Props) => any) | (new (props: Props) => object) = (props: Props) => <a {...omitTestIdAttribute(props)} />;`,
+      // One member is a subtype of the other, so a union with another component can reduce it away.
+      reducible: `type Props = Record<string, unknown>;\nexport const Link: ((props: Props) => any) | ((props: Props, context: unknown) => any) = (props: Props) => <a {...omitTestIdAttribute(props)} />;`,
+    };
+    const consumers = {
+      letCopy: 'let Copy = Link;',
+      optionalHolder: 'const ui: { Link?: typeof Link } = { Link };\nconst Copy = ui.Link!;',
+      pickedWithAnother: 'declare const cond: boolean;\nconst Copy = cond ? Link : (props: { href: string }) => <i title={props.href} />;',
+      arrayIndex: 'const Copy = [Link, (props: { href: string }) => <i title={props.href} />][0];',
+    };
+    const seen: Record<string, string[]> = {};
+    for (const [name, link] of Object.entries(forwarders)) {
+      for (const [form, copy] of Object.entries(consumers)) {
+        seen[`${name} ${form}`] = project(
+          {
+            'Link.tsx': `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\n${link}`,
+            'App.tsx': `import { Link } from './Link';\n${copy}\nexport const A = (rest: { href: string }) => <Copy {...rest} />;`,
+          },
+          ['./Link#Link'],
+        ).codes;
+      }
+    }
+    expect(seen).toEqual(Object.fromEntries(Object.keys(seen).map((key) => [key, ['UNSAFE_SPREAD']])));
+  });
+
+  test('matches a copy of a generic forwarder made with type arguments', () => {
+    const files = {
+      'Link.tsx': `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nexport function Link<Route extends string>(props: Record<string, unknown> & { href?: Route }) { return <a {...omitTestIdAttribute(props)} />; }`,
+      'App.tsx': `import { Link } from './Link';\nconst AboutLink = Link<'/about'>;\nexport const A = (rest: { href: '/about' }) => <AboutLink {...rest} />;`,
+    };
+    expect(project(files, ['./Link#Link']).codes).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('matches by the type of the named entry itself when it copies another component under an annotation or a cast', () => {
+    const files = {
+      'Base.tsx': `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nexport const Base = (props: Record<string, unknown>) => <a {...omitTestIdAttribute(props)} />;`,
+      'ui.ts': `import { Base } from './Base';\ntype Comp = (props: Record<string, unknown> & { href?: string }) => any;\nexport const Annotated: Comp = Base;\nexport const Cast = Base as Comp;`,
+      'App.tsx': `import { Annotated, Cast } from './ui';\nlet A = Annotated;\nlet C = Cast;\nexport const X = (rest: { href: string }) => <A {...rest} />;\nexport const Y = (rest: { href: string }) => <C {...rest} />;`,
+    };
+    expect(project(files, ['./ui#Annotated', './ui#Cast']).codes).toEqual(['UNSAFE_SPREAD', 'UNSAFE_SPREAD']);
+  });
+
+  test('matches a const copy made with an angle-bracket cast, in a .ts module', () => {
+    const files = {
+      'Link.tsx': `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nexport const Link = (props: Record<string, unknown>) => <a {...omitTestIdAttribute(props)} />;`,
+      'ui.ts': `import { Link } from './Link';\nexport const NavLink = <any>Link;`,
+      'App.tsx': `import { NavLink } from './ui';\nexport const A = (rest: { href: string }) => <NavLink {...rest} />;`,
+    };
+    expect(project(files, ['./Link#Link']).codes).toEqual(['UNSAFE_SPREAD']);
+  });
+
+  test('matches a forwarder typed any by symbol only: another value typed any is another component', () => {
+    const anyLink = `export const Link: any = (props: Record<string, unknown>) => <a {...omitTestIdAttribute(props)} />;\nimport { omitTestIdAttribute } from '@playwright-elements/testids/strippable';`;
+    const app = (tag: string) => `import { Link } from './Link';\ndeclare const Other: any;\nexport const A = (rest: { href: string }) => <${tag} {...rest} />;`;
+    expect(project({ 'Link.tsx': anyLink, 'App.tsx': app('Link') }, ['./Link#Link']).codes).toEqual(['UNSAFE_SPREAD']);
+    expect(project({ 'Link.tsx': anyLink, 'App.tsx': app('Other') }, ['./Link#Link']).codes).toEqual([]);
+  });
+
   test('does not match another component that is merely spelled the same', () => {
     const app = `const Link = (props: Record<string, unknown>) => null;\nexport const A = () => <Link {...testIdProps('nav.home')} />;`;
     expect(project({ 'Link.tsx': LINK, 'App.tsx': `import './Link';\n${app}` }, ['./Link#Link']).codes).toEqual(['MACRO_NON_DOM']);
   });
 
-  test('matches a const that copies, destructures or holds the declared component; a let, an array element, a pick between two and a wrapper are other components', () => {
+  test('matches every binding that holds the declared component or has its type; a wrapper, a call\'s result, a value typed any that no binding traces and another declaration of the same shape are other components', () => {
     const files = (copy: string, tag: string) => ({
       'Link.tsx': LINK,
       'ui.ts': `export { Link } from './Link';\n`,
-      'App.tsx': `import { Link } from './Link';\nimport * as ui from './ui';\n${copy}\nexport const A = (rest: { href: string }) => <${tag} {...rest} />;\nexport const B = () => <${tag} {...testIdProps('nav.home')} />;`,
+      'App.tsx': `import { Link } from './Link';\nimport * as ui from './ui';\ninterface Components { Link: typeof Link }\n${copy}\nexport const A = (rest: { href: string }) => <${tag} {...rest} />;\nexport const B = () => <${tag} {...testIdProps('nav.home')} />;`,
     });
     const copies = {
       direct: ['const Copy = Link;', 'Copy'],
@@ -137,19 +199,56 @@ test.describe('a stamp on a declared forwarding component', () => {
       heldShorthand: ['const parts = { Link };', 'parts.Link'],
       heldAssigned: ['const parts = { nav: ui.Link };', 'parts.nav'],
       destructuredHolder: ['const parts = { nav: Link };\nconst { nav: Copy } = parts;', 'Copy'],
-    };
-    const others = {
       let: ['let Copy = Link;', 'Copy'],
       letDestructured: ['let { Link: Copy } = ui;', 'Copy'],
       arrayElement: ['const [Copy] = [Link];', 'Copy'],
-      picked: ['declare const cond: boolean;\nconst Copy = cond ? Link : ui.Link;', 'Copy'],
+      typedHolder: ['const nav: { Link: typeof Link } = { Link };', 'nav.Link'],
+      interfaceHolder: ['const nav: Components = { Link };', 'nav.Link'],
+      assertedHolder: ['const nav = { Link } as Components;', 'nav.Link'],
+      destructuredTypedHolder: ['const nav: Components = { Link };\nconst { Link: Copy } = nav;', 'Copy'],
+      nested: ['const holder = { inner: { Link } };\nconst { inner: { Link: Copy } } = holder;', 'Copy'],
+      computedKey: ["const { ['Link']: Copy } = ui;", 'Copy'],
+      elementAccess: ["const Copy = ui['Link'];", 'Copy'],
+      comma: ['declare const n: number;\nconst Copy = (n, Link);', 'Copy'],
+      staticMember: ['class Nav { static Link = Link; }', 'Nav.Link'],
+      typedAnyCopy: ['const Copy: any = Link;', 'Copy'],
+      pickedWithAnother: ['declare const cond: boolean;\nconst Copy = cond ? Link : (props: { href: string }) => <i title={props.href} />;', 'Copy'],
+    };
+    const others = {
       wrapper: ['const Copy = (props: { href: string }) => <i title={props.href} />;', 'Copy'],
+      callResult: ['declare function dynamic(load: () => Promise<unknown>): (props: { href: string }) => null;\nconst Copy = dynamic(() => import(\'./Link\'));', 'Copy'],
+      typedAnyUntraced: ['const Copy: any = [Link][0];', 'Copy'],
+      sameShape: ['function Copy(props: Record<string, unknown>) { return <a title={String(props.title)} />; }', 'Copy'],
     };
     const codes = (table: Record<string, string[]>) =>
       Object.fromEntries(Object.entries(table).map(([name, [copy, tag]]) => [name, project(files(copy, tag), ['./Link#Link']).codes]));
     // A forwarder's opaque spread is refused and its stamp accepted; another component's spread passes and its stamp is MACRO_NON_DOM.
     expect(codes(copies)).toEqual(Object.fromEntries(Object.keys(copies).map((name) => [name, ['UNSAFE_SPREAD']])));
     expect(codes(others)).toEqual(Object.fromEntries(Object.keys(others).map((name) => [name, ['MACRO_NON_DOM']])));
+  });
+
+  test('matches a default export of any expression that has the declared component\'s type', () => {
+    const forms = {
+      parenthesised: 'export default (Link);',
+      asserted: 'export default Link as typeof Link;',
+      satisfying: 'export default Link satisfies unknown;',
+      exportAssigned: 'export = (Link);',
+    };
+    const seen = Object.fromEntries(
+      Object.entries(forms).map(([name, statement]) => [
+        name,
+        project(
+          {
+            'Link.tsx': LINK,
+            'def.ts': `import { Link } from './Link';\n${statement}\n`,
+            'App.tsx': `import Copy from './def';\nexport const A = (rest: { href: string }) => <Copy {...rest} />;`,
+          },
+          ['./Link#Link'],
+          { esModuleInterop: true },
+        ).codes,
+      ]),
+    );
+    expect(seen).toEqual(Object.fromEntries(Object.keys(forms).map((name) => [name, ['UNSAFE_SPREAD']])));
   });
 
   test('is judged like a DOM element for its other spreads, stamped or not: an opaque one must go through omitTestIdAttribute', () => {

@@ -55,12 +55,27 @@ icon button. Name it in `forward` as `<module>#<export>`, in the build plugin an
 
 The entry is resolved the way an import written beside the project's `tsconfig.json` is (a
 `paths` alias works), wherever the bundler runs from, so the plugin and the generator read the
-same entries. The component is matched by symbol: through imports and re-exports, a member of a
-namespace or module that holds it, and a `const` that copies it (`const L = Link`), destructures
-it (`const { Link: L } = ui`) or holds it in an object literal (`const nav = { Link }`). A local
-`Link`, a `let` copy, an array element, a parameter, a pick between two components and a call's
-result (`next/dynamic`, a higher-order component) are other components. An entry the project
-cannot resolve is `UNRESOLVED_FORWARD`. The declaration is trusted: a component that drops its
+same entries. The component is matched by symbol, through imports, re-exports and a `const`
+that copies it (behind a cast or type arguments too, `const About = Link<'/about'>`), and by type:
+a tag whose type is, as TypeScript represents it, the type of the entry or of a `const` it copies
+(for one typed as a union, any member of it), or a union that includes one of these. A `let`
+copy, a destructuring (`const { Link: L } = ui`), a holder typed `typeof Link`, an element access,
+a class member or a default export of an expression keeps that type. Matching by type is identity,
+not assignability, so it cannot tell what a type means, only which type it is:
+- a binding typed otherwise is another component, and its spreads are judged as any component's,
+  as in 2.0.1: a wider type (`ElementType`, `ComponentType` when the forwarder's type is not one
+  of its members, a polymorphic `as` prop), another spelling of the same type (`FC<P>` and
+  `FunctionComponent<P>` are two types here), a type parameter (`C extends typeof Link`), the
+  narrower type of a type-argument copy when another binding holds it (`let L = About`), and `any`
+  that no `const` copy traces back;
+- a wrapper or higher-order component around it (`memo(Link)`, `next/dynamic`) and a class that
+  extends it are other components too;
+- a value of the very same type is matched as the component, whatever it holds: a forwarder typed
+  with a shared alias (`FC<any>`) makes every value of that type one, and one typed
+  `FunctionComponent<P>` makes a prop typed `ComponentType<P>` one.
+
+An entry the project cannot resolve is
+`UNRESOLVED_FORWARD`. The declaration is trusted: a component that drops its
 props loses the ID in the E2E lane, and the test that looks for it fails.
 
 The declaration also says where the component's props land, so every other spread on it is judged

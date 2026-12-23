@@ -89,10 +89,19 @@ export function resolveForwardEntries(
   const unaliased = (symbol: import('typescript').Symbol): import('typescript').Symbol =>
     symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
   const isConst = (declaration: import('typescript').VariableDeclaration): boolean => (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0;
-  /** The symbol an expression names: an identifier, or a member, behind parentheses, `as`, `satisfies` or `!`. */
+  /** The symbol an expression names: an identifier, or a member, behind parentheses, `as`, `satisfies`, `!` or type arguments (`Link<'/about'>`). */
   const named = (expression: import('typescript').Expression): import('typescript').Symbol | undefined => {
     let value = expression;
-    while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value)) value = value.expression;
+    while (
+      ts.isParenthesizedExpression(value) ||
+      ts.isAsExpression(value) ||
+      ts.isSatisfiesExpression(value) ||
+      ts.isNonNullExpression(value) ||
+      ts.isTypeAssertionExpression(value) ||
+      ts.isExpressionWithTypeArguments(value)
+    ) {
+      value = value.expression;
+    }
     if (ts.isIdentifier(value)) return checker.getSymbolAtLocation(value);
     return ts.isPropertyAccessExpression(value) ? checker.getSymbolAtLocation(value.name) : undefined;
   };
@@ -126,6 +135,7 @@ export function resolveForwardEntries(
     return current;
   };
   const targets = new Set<import('typescript').Symbol>();
+  const targetTypes = new Set<import('typescript').Type>();
   const outcomes = new Map<string, Outcome>();
   const containing = join(root, '__playwright_elements_forward__.ts');
   // The resolver may spell a file through a symlink the program does not (a
@@ -142,7 +152,7 @@ export function resolveForwardEntries(
     }
     const sourceFile = sourceFileOf(resolved.resolvedFileName);
     const moduleSymbol = sourceFile ? checker.getSymbolAtLocation(sourceFile) : undefined;
-    if (!moduleSymbol) {
+    if (!sourceFile || !moduleSymbol) {
       outcomes.set(entry.spelled, 'not-in-program');
       continue;
     }
@@ -154,13 +164,36 @@ export function resolveForwardEntries(
       outcomes.set(entry.spelled, 'no-export');
       continue;
     }
-    targets.add(final(exported));
+    const target = final(exported);
+    targets.add(target);
+    // The entry's own type, and that of each `const` it copies on the way (`export const Link: FC<LinkProps> = NextLink`).
+    const along = [unaliased(exported)];
+    for (let next = copied(along[along.length - 1]); next && !along.includes(unaliased(next)); next = copied(along[along.length - 1])) along.push(unaliased(next));
+    for (const symbol of new Set([...along, target])) {
+      const type = checker.getTypeOfSymbolAtLocation(symbol, symbol.valueDeclaration ?? sourceFile);
+      // `any`, `unknown` or a primitive would match unrelated tags; an object, union or intersection type is the component's.
+      if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union | ts.TypeFlags.Intersection)) targetTypes.add(type);
+      // TypeScript flattens a union that includes this one, and may reduce a member away: each member counts alone.
+      if (type.isUnion()) for (const member of type.types) if (member.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) targetTypes.add(member);
+    }
     outcomes.set(entry.spelled, 'resolved');
   }
+  /**
+   * A tag whose type is, as TypeScript represents it, a declared component's
+   * own (or, for one typed as a union, any member of it), or a union that
+   * includes it, holds that component: a `let` copy, a holder typed `typeof
+   * Link`, an element access, a class member, a default export of an
+   * expression. Another spelling of the type (`FC<P>` for `FunctionComponent<P>`),
+   * a type parameter and `any` are other types.
+   */
+  const hasTargetType = (tagName: import('typescript').Expression): boolean => {
+    const type = checker.getTypeAtLocation(tagName);
+    return targetTypes.has(type) || (type.isUnion() && type.types.some((member) => targetTypes.has(member)));
+  };
   const matches: ForwardMatcher = (tagName) => {
     if (!targets.size || !(ts.isIdentifier(tagName) || ts.isPropertyAccessExpression(tagName))) return false;
     const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(tagName) ? tagName.name : tagName);
-    return symbol !== undefined && targets.has(final(symbol));
+    return (symbol !== undefined && targets.has(final(symbol))) || hasTargetType(tagName);
   };
   return { matches, outcomes };
 }

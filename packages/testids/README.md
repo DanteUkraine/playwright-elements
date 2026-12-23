@@ -167,8 +167,8 @@ npx generate-registry generate --forward ./src/ui/NavLink#NavLink
 ```
 
 An entry is `<module>#<export>` (`next/link#default` for a default export), resolved the way an
-import at the project root is. The build matches the component by symbol, through imports and a
-`const` that copies, destructures or holds it, so another `NavLink` is still a component; the component has to pass the
+import at the project root is. The build matches the component by symbol, through imports and
+`const` copies, and by type identity, so another `NavLink` whose type neither is nor includes the forwarder's is still a component; the component has to pass the
 attribute on, as `Panel` does above.
 Because its props land on that element, every other spread on it is judged as a spread on a DOM
 element, stamp or no stamp: `<NavLink {...rest} />` is `UNSAFE_SPREAD` until `rest` goes through
@@ -402,7 +402,9 @@ Macro mode fails the build — it does not warn — when:
 2. a raw, computed or hand-written attribute can reach a DOM element;
 3. an opaque spread on a plain lowercase tag (`<div>`, not `<motion.div>`), on a tag typed as tag
    names that carries a stamp, or, in a module a tsconfig includes, on a component named in
-   `forward`, is not wrapped in `omitTestIdAttribute`, or, while `forward` names a component, sits
+   `forward` (recognized by symbol or by type identity: one held under another type, such as
+   `memo(Link)` or a prop typed `ElementType`, is judged as any component), is not wrapped in
+   `omitTestIdAttribute`, or, while `forward` names a component, sits
    on a component that a module no tsconfig includes does not declare as a function or class,
    where no tag resolves;
 4. an emitted chunk, the HTML entry, `public/` markup or a source map still carries the attribute
