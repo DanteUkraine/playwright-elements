@@ -10,7 +10,6 @@
 import { test, expect, chromium } from '@playwright/test';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { createServer as createNetServer } from 'node:net';
 import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,6 +17,13 @@ import { testIdsPlugin } from '../src/vite/index';
 import { prepareFixture, prepareToolchain } from './toolchain';
 
 const fixtures: ReturnType<typeof prepareFixture>[] = [];
+
+// A cold cache installs the toolchain on first use (a minute on a Windows runner): here, in each
+// worker, not inside the budget of whichever test happens to run first.
+test.beforeAll(() => {
+  test.setTimeout(300_000);
+  prepareToolchain();
+});
 
 const fixture = (): ReturnType<typeof prepareFixture> => {
   const app = prepareFixture('adapter-macro');
@@ -81,6 +87,8 @@ const domOf = async (dir: string): Promise<string[]> => {
   try {
     const page = await browser.newPage();
     await page.goto(`http://127.0.0.1:${port}/`);
+    // The app renders after load: read the DOM once it has, so an empty read means no IDs, not no app.
+    await page.locator('#root > *').first().waitFor({ state: 'attached', timeout: 10_000 });
     return await page.$$eval('[data-testid]', (nodes) =>
       nodes.map((node) => `${node.tagName.toLowerCase()}|${node.getAttribute('data-testid')}`).sort(),
     );
@@ -90,39 +98,37 @@ const domOf = async (dir: string): Promise<string[]> => {
   }
 };
 
-const freePort = async (): Promise<number> => {
-  const server = createNetServer();
-  await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
-  const { port } = server.address() as { port: number };
-  await new Promise<void>((done) => server.close(() => done()));
-  return port;
-};
-
+/** The dev server binds a port of its own choosing and names it, so no other worker's server can answer for it. */
 const devModule = async (dir: string): Promise<string> => {
-  const port = await freePort();
   // Pin IPv4: a runner that resolves `localhost` to ::1 first came up there
   // while the poll dialled 127.0.0.1, and the server looked dead.
-  const child = spawn(process.execPath, [viteBin(), '--host', '127.0.0.1', '--port', String(port), '--strictPort', '--logLevel', 'error'], {
+  const child = spawn(process.execPath, [viteBin(), '--host', '127.0.0.1', '--port', '0', '--strictPort'], {
     cwd: dir,
-    env: { ...process.env, PE_TESTIDS: '' },
+    env: { ...process.env, PE_TESTIDS: '', NO_COLOR: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let log = '';
-  child.stderr?.on('data', (chunk: Buffer) => {
-    log += chunk.toString();
-  });
   try {
-    const deadline = Date.now() + 90_000;
-    while (Date.now() < deadline) {
-      try {
-        const response = await fetch(`http://127.0.0.1:${port}/src/App.tsx`);
-        if (response.ok) return await response.text();
-      } catch {
-        // not up yet
-      }
-      await new Promise((wait) => setTimeout(wait, 200));
-    }
-    throw new Error(`the dev server did not answer /src/App.tsx: ${log}`);
+    const url = await new Promise<string>((listening, failed) => {
+      const timer = setTimeout(() => failed(new Error(`the dev server named no address in 90 s: ${log}`)), 90_000);
+      const read = (chunk: Buffer): void => {
+        log += chunk.toString();
+        const address = /Local:\s+(http:\/\/127\.0\.0\.1:\d+)\//.exec(log);
+        if (address) {
+          clearTimeout(timer);
+          listening(address[1]);
+        }
+      };
+      child.stdout?.on('data', read);
+      child.stderr?.on('data', read);
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        failed(new Error(`the dev server exited ${code}: ${log}`));
+      });
+    });
+    const response = await fetch(`${url}/src/App.tsx`);
+    expect(response.status, log).toBe(200);
+    return await response.text();
   } finally {
     child.kill();
     // Wait for the child to release the fixture before the test cleans up.
@@ -151,6 +157,18 @@ test('a production build removes the attribute and the codec', async () => {
   const text = chunks(app.dir);
   expect(text).not.toContain('data-testid');
   expect(text).not.toContain('pe1.');
+});
+
+test('a module saved with a byte-order mark is the module the program read: its keyed stamp is proven, and both lanes build', async () => {
+  const app = fixture();
+  const file = join(app.dir, 'src', 'App.tsx');
+  writeFileSync(file, `\uFEFF${readFileSync(file, 'utf8')}`);
+  const stripped = build(app.dir);
+  expect(stripped.status, stripped.stderr).toBe(0);
+  expect(chunks(app.dir)).not.toContain('pe1.');
+  const kept = build(app.dir, { PE_TESTIDS: 'on' });
+  expect(kept.status, kept.stderr).toBe(0);
+  expect(await domOf(app.dir)).toContain('header|pe1.board.header');
 });
 
 /**
@@ -326,4 +344,50 @@ test('a project that ran generate still builds in both lanes, wherever the regis
       expect(result.status, `${out} PE_TESTIDS=${env.PE_TESTIDS ?? ''}: ${result.stderr}`).toBe(0);
     }
   }
+});
+
+test.describe('forward: a stamp on a component that passes it on', () => {
+  const withNavLink = (dir: string, forward: string[] | undefined): void => {
+    writeFileSync(
+      join(dir, 'src', 'NavLink.tsx'),
+      "import type { ComponentProps } from 'react';\nimport { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\n\nexport function NavLink(props: ComponentProps<'a'>) {\n  return <a {...omitTestIdAttribute(props)}>home</a>;\n}\n",
+    );
+    const file = join(dir, 'src', 'App.tsx');
+    const app = readFileSync(file, 'utf8')
+      .replace("import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';", "import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nimport { NavLink } from './NavLink';")
+      .replace('      <Panel title="Panel" />', '      <Panel title="Panel" />\n      <NavLink href="/" {...testIdProps(\'nav.home\')} />');
+    writeFileSync(file, app);
+    const options = forward ? `{ forward: ${JSON.stringify(forward)} }` : '';
+    writeFileSync(
+      join(dir, 'vite.config.ts'),
+      `import { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\nimport { testIdsPlugin } from '@playwright-elements/testids/vite';\n\nexport default defineConfig({ plugins: [testIdsPlugin(${options}), react()] });\n`,
+    );
+  };
+
+  test('the forwarded ID reaches the element the component renders in E2E, and nothing ships in production', async () => {
+    const undeclared = fixture();
+    withNavLink(undeclared.dir, undefined);
+    const refused = build(undeclared.dir);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('MACRO_NON_DOM');
+
+    const app = fixture();
+    withNavLink(app.dir, ['./src/NavLink#NavLink']);
+    const kept = build(app.dir, { PE_TESTIDS: 'on' });
+    expect(kept.status, kept.stderr).toBe(0);
+    expect(await domOf(app.dir)).toContain('a|pe1.nav.home');
+    const stripped = build(app.dir);
+    expect(stripped.status, stripped.stderr).toBe(0);
+    expect(chunks(app.dir)).not.toContain('pe1.');
+    expect(await domOf(app.dir)).toEqual([]);
+  });
+
+  test('a malformed entry throws when the plugin is made; an unresolvable one fails the build', () => {
+    expect(() => testIdsPlugin({ forward: ['NavLink'] })).toThrow(/the forward entry "NavLink" must name a module and one of its exports/);
+    const app = fixture();
+    withNavLink(app.dir, ['./src/NavLnik#NavLink']);
+    const refused = build(app.dir);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('forward [UNRESOLVED_FORWARD] the forward entry "./src/NavLnik#NavLink" names the module');
+  });
 });

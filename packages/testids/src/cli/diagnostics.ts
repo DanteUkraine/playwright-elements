@@ -17,6 +17,19 @@ export interface Diagnostic {
   readonly related?: string;
 }
 
+/**
+ * The refusal when a build adapter is handed the generated registry itself:
+ * whatever brought it in - an import, a computed `import()`, a glob - it is
+ * being bundled. This is the verdict; an import the compiler erases never
+ * reaches it.
+ */
+export const registryBundled = (file: string): Diagnostic => ({
+  code: 'MACRO_REGISTRY_IMPORT',
+  location: `${file}:1:1`,
+  message:
+    'the generated registry is being bundled: a module of the build imports it, or reaches it by a computed import() or a glob. It is a test artifact; import it from your tests instead',
+});
+
 export class Failure extends Error {
   readonly diagnostics: readonly Diagnostic[];
   readonly status: number;

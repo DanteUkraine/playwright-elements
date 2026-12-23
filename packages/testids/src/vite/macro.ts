@@ -21,6 +21,7 @@
 
 import { DEFAULT_TEST_ID_ATTRIBUTE } from '../attribute';
 import type { Diagnostic } from '../cli/diagnostics';
+import type { ModuleForward } from '../cli/forward';
 import { analyzeStamps, isForwardHelperSymbol, FORWARD_HELPER_NAME, type StampRecord } from '../cli/stamps';
 import type { Ts } from '../cli/tsload';
 
@@ -160,6 +161,9 @@ export const applyEdits = (code: string, edits: readonly MacroEdit[]): string =>
  *   stamp there could not reach the typed registry (`generate-registry generate`
  *   scans the program's files), so it is refused with the coordinates and the
  *   way to include the file — the build never invents an ID the registry lacks.
+ * @param keepLines true when the caller hands the result on with no source map
+ *   (esbuild): every line keeps its number, so a line esbuild reports in the
+ *   result is the module's. A column on a line the result changed is not.
  */
 export function transformMacroModule(
   ts: Ts,
@@ -170,8 +174,10 @@ export function transformMacroModule(
   sourceFile: import('typescript').SourceFile,
   checker: import('typescript').TypeChecker | undefined,
   inProject = true,
+  forward?: ModuleForward,
+  keepLines = false,
 ): MacroTransformResult {
-  const analysis = analyzeStamps(ts, sourceFile, checker, file, attribute);
+  const analysis = analyzeStamps(ts, sourceFile, checker, file, attribute, forward);
   const errors = [...analysis.diagnostics];
   if (!inProject) {
     const stamp = analysis.stamps[0];
@@ -198,7 +204,8 @@ export function transformMacroModule(
     for (const node of analysis.nodes) {
       let start = node.spread.getStart(sourceFile);
       while (start > 0 && /\s/.test(code[start - 1])) start -= 1;
-      edits.push({ start, end: node.spread.getEnd() });
+      const end = node.spread.getEnd();
+      edits.push(keepLines ? { start, end, replacement: code.slice(start, end).replace(/[^\r\n]/g, '') } : { start, end });
     }
   } else {
     // Dev/E2E: rewrite the callee to the shared runtime helper and import it once.
@@ -211,18 +218,34 @@ export function transformMacroModule(
     for (const node of analysis.nodes) {
       edits.push({ start: node.callee.getStart(sourceFile), end: node.callee.getEnd(), replacement: alias });
     }
-    edits.push({
-      start: 0,
-      end: 0,
-      replacement: `import { stampProps as ${alias} } from '${STAMP_RUNTIME_MODULE}';\n`,
-    });
+    // A directive (`'use client'`) is only one while it opens the module: an
+    // import in front of it turns a client component into a server one.
+    const prologue = directivePrologueEnd(ts, sourceFile);
+    const runtimeImport = `import { stampProps as ${alias} } from '${STAMP_RUNTIME_MODULE}';`;
+    // With keepLines the import shares the line it joins; after a directive, a semicolon ends the directive first.
+    const separator = keepLines ? '' : '\n';
+    edits.push(
+      prologue === undefined
+        ? { start: 0, end: 0, replacement: `${runtimeImport}${separator}` }
+        : { start: prologue, end: prologue, replacement: `${keepLines && code[prologue - 1] !== ';' ? ';' : separator}${runtimeImport}` },
+    );
   }
   return { code: applyEdits(code, edits), stamps: analysis.stamps, errors: [], edits };
 }
 
+/** The end of the module's last leading directive, or undefined when it has none. */
+const directivePrologueEnd = (ts: Ts, sourceFile: import('typescript').SourceFile): number | undefined => {
+  let end: number | undefined;
+  for (const statement of sourceFile.statements) {
+    if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression)) break;
+    end = statement.getEnd();
+  }
+  return end;
+};
+
 /** Parses a module for macro analysis; returns undefined when it is not JSX. */
 export function parseJsxModule(ts: Ts, file: string, code: string): import('typescript').SourceFile {
-  const scriptKind = /\.jsx$/.test(file) ? ts.ScriptKind.JSX : ts.ScriptKind.TSX;
+  const scriptKind = /\.(?:jsx|[cm]?js)$/.test(file) ? ts.ScriptKind.JSX : ts.ScriptKind.TSX;
   return ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, scriptKind);
 }
 

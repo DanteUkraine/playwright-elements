@@ -150,6 +150,93 @@ export function prepareToolchain(): string {
   return dir;
 }
 
+/**
+ * The Next.js toolchain, kept apart from the Vite one: a Next.js bump must not
+ * reinstall Vite, and the Vite specs must not pay for a Next.js install.
+ */
+export const NEXT_TOOLCHAIN_SPEC = [
+  'next@16.4.6',
+  'react@19.3.1',
+  'react-dom@19.3.1',
+  'typescript@6.0.3',
+  '@types/react@19.3.3',
+  '@types/react-dom@19.3.0',
+  // Without it `next build` installs it into the app and prunes the package
+  // copy the app was given: Next.js runs `npm install` for missing TypeScript types.
+  '@types/node@22.20.8',
+];
+
+/**
+ * The apps are built inside this directory, and a module whose path has a
+ * `node_modules` segment is a dependency to Turbopack and to the analysis
+ * alike: the default `node_modules/.cache` would turn every fixture into one.
+ */
+const NEXT_CACHE_ROOT = process.env.PE_TESTIDS_TOOLCHAIN_CACHE
+  ? resolve(process.env.PE_TESTIDS_TOOLCHAIN_CACHE)
+  : join(tmpdir(), 'pe-testids-toolchain');
+
+let nextToolchain: string | undefined;
+
+/** Returns the Next.js toolchain directory, installing it on first use. */
+export function prepareNextToolchain(): string {
+  if (nextToolchain) return nextToolchain;
+  const key = createHash('sha256')
+    .update(JSON.stringify({ spec: NEXT_TOOLCHAIN_SPEC, node: process.versions.node.split('.')[0], platform: process.platform }))
+    .digest('hex')
+    .slice(0, 12);
+  const dir = join(NEXT_CACHE_ROOT, `next-${key}`);
+  if (!existsSync(join(dir, 'node_modules', 'next', 'package.json'))) {
+    mkdirSync(NEXT_CACHE_ROOT, { recursive: true });
+    const staging = `${dir}.staging-${process.pid}`;
+    rmSync(staging, { recursive: true, force: true });
+    mkdirSync(staging, { recursive: true });
+    writeFileSync(join(staging, 'package.json'), JSON.stringify({ name: 'pe-testids-next-toolchain', private: true }));
+    const install = spawnSync('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error', ...NEXT_TOOLCHAIN_SPEC], {
+      cwd: staging,
+      encoding: 'utf8',
+      timeout: 300_000,
+      shell: process.platform === 'win32',
+      windowsHide: true,
+    });
+    if (install.status !== 0) {
+      rmSync(staging, { recursive: true, force: true });
+      throw new Error(`[testids] Next.js toolchain install failed (exit ${install.status ?? 'null'}):\n  npm install ${NEXT_TOOLCHAIN_SPEC.join(' ')}\n${(install.stderr ?? '') + (install.stdout ?? '')}`);
+    }
+    try {
+      renameSync(staging, dir);
+    } catch {
+      rmSync(staging, { recursive: true, force: true });
+    }
+    if (!existsSync(join(dir, 'node_modules', 'next', 'package.json'))) {
+      throw new Error(`[testids] Next.js toolchain at ${dir} is incomplete after install (no node_modules/next)`);
+    }
+  }
+  nextToolchain = realDir(dir);
+  return nextToolchain;
+}
+
+/**
+ * Copies a Next.js fixture into a directory INSIDE the toolchain, so Next.js,
+ * React and Turbopack resolve from the toolchain's `node_modules` without a
+ * copy of it, and the project root (the toolchain, which has the lockfile)
+ * contains every module the build reads. The package under test is a real
+ * copy of the current build in the app's own `node_modules`.
+ */
+export function prepareNextFixture(name: string): FixtureApp {
+  const source = join(FIXTURES, name);
+  if (!existsSync(source)) throw new Error(`[testids] unknown fixture "${name}" (expected ${source})`);
+  const apps = join(prepareNextToolchain(), 'apps');
+  mkdirSync(apps, { recursive: true });
+  const dir = realDir(mkdtempSync(join(apps, `${basename(name)}-`)));
+  cpSync(source, dir, { recursive: true });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: `pe-${name}`, private: true }));
+  const link = join(dir, 'node_modules', '@playwright-elements', 'testids');
+  mkdirSync(link, { recursive: true });
+  cpSync(join(PKG_ROOT, 'package.json'), join(link, 'package.json'));
+  cpSync(join(PKG_ROOT, 'lib'), join(link, 'lib'), { recursive: true });
+  return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
 export interface FixtureApp {
   /** Absolute path of the fixture copy. */
   readonly dir: string;

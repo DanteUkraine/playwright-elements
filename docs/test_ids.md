@@ -23,7 +23,7 @@ code, the environment matrix, the generated module — is
 ## Before you start
 
 - Node ≥ 22, TypeScript ≥ 5.4.
-- A frontend app that already builds (Vite/Rollup or esbuild).
+- A frontend app that already builds (Vite/Rollup, esbuild or Next.js).
 - `npm install -D @playwright-elements/testids`.
 
 You do not need to change how you write tests, and you do not need a registry file by hand.
@@ -62,6 +62,16 @@ export default defineConfig({ plugins: [testIdsPlugin(), react()] })
 ```
 
 Nothing else to configure. `testIdProps` needs no import — it is a reserved macro.
+
+**Next.js** takes no plugin: wrap the config, and `next build` (Turbopack or webpack) and
+`next dev` all run the transform. The `tsconfig` line is the same.
+
+```js
+// next.config.mjs
+import { withTestIds } from '@playwright-elements/testids/next'
+
+export default withTestIds({ /* your config */ }, { forward: ['next/link#default'] })
+```
 
 ### 2. Your first ID
 
@@ -116,6 +126,21 @@ attribute in production, compared case-insensitively. It must be an import: the 
 "this is the package's helper" from the import, so your own `omitTestIdAttribute` from
 `./utils` is not mistaken for it. The stamp goes **last**, so a caller's spread cannot overwrite
 it in the E2E lane (`MACRO_NOT_LAST` otherwise).
+
+A component that passes its props on to the one element it renders - a link, an icon button - can
+take the stamp at the call site once the project names it in `forward`, with the same entries in
+the plugin and in `generate-registry --forward`:
+
+```tsx
+// testIdsPlugin({ forward: ['./src/ui/NavLink#NavLink'] })
+<NavLink href="/" {...testIdProps('nav.home')} />
+```
+
+An entry is `<module>#<export>`, resolved as an import at the project root, and the component is
+matched by symbol, through imports and `const` copies, and by type identity (a wrapper, or a binding typed otherwise, is not). An entry the project cannot resolve is `UNRESOLVED_FORWARD`. Its props land on
+that element, so in a module a tsconfig includes every other spread on it is judged as one on a DOM element: an opaque spread is
+`UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`, stamped or not. A module no tsconfig includes resolves no tag, so
+there, while `forward` names a component, an opaque spread on any component the module does not declare and name only as a JSX tag or in a type is `UNSAFE_SPREAD`, helper or not.
 
 ### 5. Generate the test module
 
@@ -239,9 +264,10 @@ turns into the static value: it throws. U+0000 throws too (it has no CSS spellin
 | Code | Meaning |
 |---|---|
 | `MACRO_NON_DOM`, `MACRO_NOT_LAST`, `MACRO_ALIAS`, `MACRO_SHADOWED`, `MACRO_MULTIPLE`, `MACRO_CALL_POSITION` | the stamp is in an unsupported position |
+| `UNRESOLVED_FORWARD` | a `forward` entry names a module or an export the project cannot resolve |
 | `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS` | the path is not a well-formed literal |
 | `MACRO_KEY_FORM`, `MACRO_KEY_TYPE`, `MACRO_KEY_BINDING` | the key is not a string-typed binding live at the stamp |
-| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT` | app code pulled the package runtime or the registry into the browser graph |
+| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT` | app code pulled the package runtime or the registry into a bundle |
 | `RAW_ATTRIBUTE`, `UNSAFE_SPREAD` | a hand-written attribute (JSX, `setAttribute`, `dataset`, a markup string), or an unwrapped opaque spread |
 | `SIDE_EFFECT`, `TESTID_IN_BUSINESS_CODE` | an argument with side effects, or an ID read as application state |
 | `RETAINED_ATTRIBUTE`, `RETAINED_TEST_ID`, `UNANALYZED_MODULE` | a production artifact still carries the attribute, a value, or a module the scan could not read |
@@ -254,7 +280,13 @@ Macro mode fails the build — it does not warn — when:
 
 1. a declaration is malformed, or one path has two declaration sites;
 2. a raw, computed or hand-written attribute can reach a DOM element;
-3. an opaque spread on a DOM element is not wrapped in `omitTestIdAttribute`;
+3. an opaque spread on a plain lowercase tag (`<div>`, not `<motion.div>`), on a tag typed as tag
+   names that carries a stamp, or, in a module a tsconfig includes, on a component named in
+   `forward` (recognized by symbol or by type identity: one held under another type, such as
+   `memo(Link)` or a `let` typed `any`, is judged as any component), is not wrapped in
+   `omitTestIdAttribute`, or, while `forward` names a component, sits
+   on a component that a module no tsconfig includes does not declare and name only as a JSX tag or in a type,
+   where no tag resolves;
 4. an emitted chunk, the HTML entry, `public/` markup or a source map still carries the attribute
    name or a test-ID value.
 
@@ -268,6 +300,7 @@ Macro mode fails the build — it does not warn — when:
 | `/strippable` | `omitTestIdAttribute`, `testIds`, `TEST_IDS_ENABLED` |
 | `/macro` | the ambient `testIdProps` (types only) |
 | `/vite`, `/esbuild` | `testIdsPlugin` |
+| `/next` | `withTestIds` |
 | CLI | `generate-registry generate \| check` |
 | generated | `ids`, `selectors`, `testIdAttribute` |
 

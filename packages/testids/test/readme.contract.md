@@ -17,7 +17,7 @@ needs no registry - it carries the ids as values at runtime.
 ## Before you start
 
 - Node ≥ 22, TypeScript ≥ 5.4.
-- A frontend app that already builds (Vite/Rollup or esbuild).
+- A frontend app that already builds (Vite/Rollup, esbuild or Next.js).
 - `npm install -D @playwright-elements/testids`.
 
 You do **not** need to change how you write tests, and you do not need a registry file by hand.
@@ -60,6 +60,17 @@ export default defineConfig({ plugins: [testIdsPlugin(), react()] })
 ```
 
 Nothing else to configure. `testIdProps` needs no import — it is a reserved macro.
+
+**Next.js** takes no plugin: wrap the config, and `next build` (Turbopack or webpack) and
+`next dev` all run the transform. Keep `withTestIds` the outermost wrapper: it returns a config
+function. The `tsconfig` line is the same.
+
+```js
+// next.config.mjs
+import { withTestIds } from '@playwright-elements/testids/next'
+
+export default withTestIds({ /* your config */ }, { forward: ['next/link#default'] })
+```
 
 ### Step 2. Your first ID
 
@@ -138,6 +149,34 @@ lane:
 
 You only need this in components that forward props. A component that renders its own element
 with known props never imports it — four files in the reference app have stamps and no helper.
+
+**A stamp on the component itself.** A link or a button that passes its props on to the one element
+it renders can take the stamp at the call site, once the project names it in `forward` — in the
+plugin and in the generator, with the same entries:
+
+```ts
+testIdsPlugin({ forward: ['./src/ui/NavLink#NavLink'] })
+```
+
+```bash
+npx generate-registry generate --forward ./src/ui/NavLink#NavLink
+```
+
+```tsx
+<NavLink href="/" {...testIdProps('nav.home')} />   ✅ the ID lands on the <a> NavLink renders
+```
+
+An entry is `<module>#<export>` (`next/link#default` for a default export), resolved the way an
+import at the project root is. The build matches the component by symbol, through imports and
+`const` copies, and by type identity, so another `NavLink` of an unrelated type is still a component; the component has to pass the
+attribute on, as `Panel` does above.
+Because its props land on that element, every other spread on it is judged as a spread on a DOM
+element, stamp or no stamp: `<NavLink {...rest} />` is `UNSAFE_SPREAD` until `rest` goes through
+`omitTestIdAttribute`. A module no tsconfig includes resolves no tag, so while `forward` names a
+component, an opaque spread on any component that module does not declare and name only as a
+JSX tag or in a type (a rule on names: a value handed on without its name is not seen) is `UNSAFE_SPREAD`, helper or not: add the module to a tsconfig and wrap the spread in
+`omitTestIdAttribute`, which a component named in `forward` still needs there, or enumerate the
+props it passes.
 
 ### Step 5. Generate the test module
 
@@ -249,10 +288,11 @@ produces.
 | You see | Meaning | Fix |
 |---|---|---|
 | `UNSAFE_SPREAD` on a `<div>` | an opaque spread can carry `data-testid` | wrap it: `{...omitTestIdAttribute(rest)}` |
+| `UNSAFE_SPREAD` on a component, in a module no tsconfig includes | `forward` names a component, and no tag resolves there: only a function or class the module declares around the tag and names only as a JSX tag or in a type is taken for another component. Next.js's default tsconfig includes no `.js`, so a JavaScript `pages/_app.js` spreading `pageProps` is one | add the module to a tsconfig's `include` and wrap the spread, `{...omitTestIdAttribute(rest)}`, or enumerate the props: `{...{ href: rest.href }}` |
 | `RAW_ATTRIBUTE` | you wrote `data-testid="…"` (any case) or `setAttribute` | use the stamp / `testIds.value` |
 | `MACRO_NOT_LAST` | another spread follows the stamp | move the stamp to the last spread |
 | `MACRO_KEY_TYPE` / `MACRO_KEY_FORM` | the second argument is not a `string` local | `const rowId = String(x)` first |
-| `MACRO_NON_DOM` | the stamp is on `<MyComponent>` | move it to the element the component renders |
+| `MACRO_NON_DOM` | the stamp is on `<MyComponent>` | move it to the element the component renders, or name the component in `forward`; a tag typed as tag names (`'h1' \| 'h2'`) takes it |
 | `MACRO_ALIAS` | `const s = testIdProps` | call the macro inline |
 | `LEGACY_DECLARATION` | a `defineTestId` from 1.x is still there | replace with a stamp / `stampId` |
 | Test can't find the element | the registry is stale, or the value is E2E-only | `npx generate-registry check`; build with `PE_TESTIDS=on` |
@@ -345,12 +385,14 @@ turns into the static value: it throws. U+0000 throws too (it has no CSS spellin
 | `MACRO_NON_DOM`, `MACRO_NOT_LAST`, `MACRO_ALIAS`, `MACRO_SHADOWED`, `MACRO_MULTIPLE`, `MACRO_CALL_POSITION` | the stamp is in an unsupported position |
 | `MACRO_PATH_NOT_LITERAL`, `MACRO_INVALID_PATH`, `MACRO_NO_ARGUMENTS`, `MACRO_TOO_MANY_ARGUMENTS` | the path is not a well-formed literal |
 | `MACRO_KEY_FORM`, `MACRO_KEY_TYPE`, `MACRO_KEY_BINDING` | the key is not a string-typed binding live at the stamp |
-| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT` | app code pulled the package runtime or the registry into the browser graph |
+| `MACRO_RUNTIME_IMPORT`, `MACRO_REGISTRY_IMPORT` | app code pulled the package runtime or the registry into a bundle |
 | `RAW_ATTRIBUTE`, `UNSAFE_SPREAD` | a hand-written attribute, or an unwrapped opaque spread |
 | `SIDE_EFFECT`, `TESTID_IN_BUSINESS_CODE` | an argument with side effects, or an ID read as application state |
 | `RETAINED_ATTRIBUTE`, `RETAINED_TEST_ID`, `UNANALYZED_MODULE` | a production artifact still carries the attribute, a value, or a module the scan could not read |
 | `DUPLICATE_PATH`, `DUPLICATE_VALUE`, `DUPLICATE_KIND` | the registry cannot be generated unambiguously |
 | `LEGACY_DECLARATION` | a 1.x declaration is still in the tree |
+| `UNRESOLVED_FORWARD` | a `forward` entry names a module or an export the project cannot resolve |
+| `MACRO_OUT_OF_PROJECT`, `MACRO_SCRIPT_MODULE` | the stamp is in a module the registry is not generated from: one no tsconfig includes, or, on Next.js, a `.js` module |
 
 ## Guarantees
 
@@ -358,7 +400,13 @@ Macro mode fails the build — it does not warn — when:
 
 1. a declaration is malformed, or one path has two declaration sites;
 2. a raw, computed or hand-written attribute can reach a DOM element;
-3. an opaque spread on a DOM element is not wrapped in `omitTestIdAttribute`;
+3. an opaque spread on a plain lowercase tag (`<div>`, not `<motion.div>`), on a tag typed as tag
+   names that carries a stamp, or, in a module a tsconfig includes, on a component named in
+   `forward` (recognized by symbol or by type identity: one held under another type, such as
+   `memo(Link)` or a `let` typed `any`, is judged as any component), is not wrapped in
+   `omitTestIdAttribute`, or, while `forward` names a component, sits
+   on a component that a module no tsconfig includes does not declare and name only as a JSX tag or in a type,
+   where no tag resolves;
 4. an emitted chunk, the HTML entry, `public/` markup or a source map still carries the attribute
    name or a test-ID value.
 
@@ -366,7 +414,7 @@ Macro mode fails the build — it does not warn — when:
 
 ## What survives
 
-The v2 surface is the macro lane `2.0.0` ships:
+The v2 surface, as `2.1.0` ships it:
 
 | Entry | Exports |
 |---|---|
@@ -374,6 +422,7 @@ The v2 surface is the macro lane `2.0.0` ships:
 | `/strippable` | `omitTestIdAttribute`, `testIds`, `TEST_IDS_ENABLED` |
 | `/macro` | the ambient `testIdProps` (types only) |
 | `/vite`, `/esbuild` | `testIdsPlugin` |
+| `/next` | `withTestIds` |
 | CLI | `generate-registry generate \| check` |
 | generated | `ids`, `selectors`, `testIdAttribute` |
 
@@ -396,8 +445,8 @@ Deleted, not renamed — the survivors already cover it.
 ## Deliberate non-goals
 
 - No JSON manifests, no generator config, no options you must set.
-- No framework or bundler in the core — Vite and esbuild are adapters over one transform.
-- No new public names in v2: it deletes and restructures.
+- No framework or bundler in the core — Vite, esbuild and Next.js are adapters over one transform.
+- No new public names in 2.0: it deleted and restructured. 2.1 adds the Next.js adapter and `forward`.
 - No dual lane, no `strip: 'strict'` opt-in.
 - No custom attribute names in macro mode (`data-testid` is fixed).
 - No dynamic paths: a path is a literal, a key is a value.

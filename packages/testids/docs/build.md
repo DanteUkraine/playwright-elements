@@ -14,6 +14,7 @@ Two decisions, and they are independent:
 |---|---|---|
 | Vite | 8.4.1 (the pin) and 5.x (the floor, `adapter-vite-floor.spec.ts`, both lanes) | 5 and later; 6.x and 7.x are not run separately |
 | esbuild | 0.28.x, the adapter's own devDependency | not a dependency: the plugin is typed structurally and takes whatever esbuild you build with |
+| Next.js | 16.4.6, Turbopack and webpack, both lanes, an App Router and a Pages Router page, and `next dev` (`adapter-next.spec.ts`) | not a dependency, and the installed version is not checked: the config and the bundler hooks are typed structurally; other versions are not run |
 | TypeScript | 6.0.3, plus a spec that rejects 7 | peer range `>=5.0.0 <7.0.0` |
 
 The lanes are proved in a browser, not inferred: macro mode by building a three-component fixture
@@ -42,8 +43,10 @@ is what puts the name in the type system of the modules that use it.
 { "compilerOptions": { "types": ["@playwright-elements/testids/macro"] } }
 ```
 
-`testIdsPlugin()` takes no required option. `registry` is the only one, for a generated module
-outside the default `src/testIds/registry.generated.ts`:
+`testIdsPlugin()` takes no required option. `forward` names the components that pass a stamp on
+(see [declarations](./declarations.md#put-it-on-an-element)); an entry the project cannot resolve
+fails the build with `UNRESOLVED_FORWARD`. `registry` is for a generated module outside the default
+`src/testIds/registry.generated.ts`:
 
 ```ts
 testIdsPlugin({ registry: 'src/generated/test-ids.ts' })
@@ -80,7 +83,8 @@ testIdsPlugin({ lane: 'keep' })
 | `'keep'` | keeps them, as `vite dev` does |
 
 `lane` wins over `PE_TESTIDS` in both directions. It is a build decision, not a second environment
-variable: the process that runs the dev loop passes it.
+variable: the process that runs the dev loop passes it. `registry` and `forward` mean what they mean
+for the Vite plugin.
 
 `define: { 'process.env.NODE_ENV': ... }` used to be part of this snippet and no longer decides
 anything here: the lane is a constant of the module the build compiles, so `NODE_ENV` changes what
@@ -94,7 +98,18 @@ the package never imports `esbuild` and never depends on it. On this lane the pl
   rewritten;
 - rewrites each stamp: removed in a stripping build, `stampProps(...)` in a keeping build;
 - pins `omitTestIdAttribute` to the lane's decision;
-- refuses a module that imports the generated module into the browser graph.
+- hands esbuild each module it rewrites with every line where it was, so a line esbuild reports
+  in it (a path it cannot resolve, for one) is the module's line; a column on a line the adapter
+  changed (the first, in a keeping build, which takes the runtime import) is not;
+- refuses a module that imports the generated module by a relative `import` (`import type`
+  included) whose path, as written or with `.ts` or `.tsx`, is the generated module's, when it
+  loads and at that `import` (`MACRO_REGISTRY_IMPORT`): the modules 2.0.1 refused, whether esbuild
+  keeps the import or not. Any other route to the generated module builds on this lane, as in
+  2.0.1: a re-export, `import()`, `require()`, a `paths` alias, a glob, a `.js` specifier or a
+  directory index, for example. The Next.js adapter refuses the module whatever brought it in.
+
+The plugin judges what esbuild hands it, and esbuild hands a module to load to the first plugin
+that answers for it: put `testIdsPlugin()` before a plugin that loads the project's modules.
 
 Two checks stop at this boundary. The first is the artifact scan, which inspects Rollup's emitted
 chunks and HTML - esbuild does not hand them over in the same shape. If you need the same verdict,
@@ -114,6 +129,114 @@ provably empty of the runtime, use the Vite adapter or check the bundle yourself
 ```bash
 grep -r "@playwright-elements/testids/stamp" dist/ && echo "RUNTIME_IMPORT in dist" && exit 1
 ```
+
+## Lane D: Next.js
+
+```ts
+// next.config.ts
+import type { NextConfig } from 'next'
+import { withTestIds } from '@playwright-elements/testids/next'
+
+const config: NextConfig = { reactStrictMode: true }
+
+export default withTestIds(config, { forward: ['next/link#default'] })
+```
+
+`withTestIds` returns the async config function Next.js accepts, resolving to the config it is
+given, and awaits a function config first. It adds the transform to `turbopack.rules` and to
+`webpack`, so `next build`, `next build --webpack` and `next dev` all run it. Keep it the outermost
+wrapper, `withTestIds(withBundleAnalyzer(config))`: a wrapper that spreads the config it is given
+keeps nothing of a function, so `withBundleAnalyzer(withTestIds(config))` drops the transform
+(TypeScript refuses that order in a typed `next.config.ts`).
+
+| Command | The lane |
+|---|---|
+| `next build` | strips |
+| `next dev` | keeps |
+
+`PE_TESTIDS` overrides the command and `lane` overrides `PE_TESTIDS`, as on Lane C. `registry` and
+`forward` mean what they mean for the Vite plugin, except that `registry` may omit the extension
+(`src/gen/ids` names `src/gen/ids.ts`, or `.tsx`): when the config is evaluated, the option is
+keyed by the real path of the module it names, so a symlinked directory or another letter case
+names it too. Spell it as the module's path, not as an import of it (`src/gen/ids.js` names
+another file); a registry written after the config is evaluated is matched by the path as written.
+`root` names the project directory when Next.js runs from another one: `next build app/` does not
+change into `app/`.
+
+On this lane the adapter:
+
+- analyses the whole project once per `next build` or `next dev`, when Next.js evaluates the
+  config, and fails it with `file:line:col` before a module compiles. Next.js runs loaders in a
+  pool of worker processes, so the loader applies the result cached under
+  `<distDir>/cache/playwright-elements-testids/` instead of building a TypeScript program in each.
+  The other processes of one build reuse that result, and the next build analyses again. A process
+  that builds twice in itself reuses it while the project's source files, the compiler options and
+  the lockfiles are unchanged, so an edit to a `.d.ts` or to a linked package between those two
+  builds is read by the next process that builds;
+- in `next dev`, holds the project in the process that evaluated the config. Loaders reach it over
+  a localhost connection that answers only the holder of a token, kept in a file only the user can
+  read on POSIX (on Windows the file takes its directory's permissions). An edited module is
+  analysed alone with the text the loader hands over; the other modules count as they are on disk,
+  read again when their file changed and dropped when it is gone, and the project-wide rules (a
+  duplicate path) run over all of them. An edit is held to the same rules before it renders
+  (measured once, outside Next.js, by judging edits of one module through this analysis alone on
+  one project of about 2,000 modules, with and without `forward`: 3.2-3.6 s for the first edit
+  and 0.6-1.0 s for each later one; that process held about 3.8 GB). The process that evaluated
+  the config does that work, and answers nothing else meanwhile; the first edit after many
+  files changed on disk (a branch switch) reads each of them again, up to a whole-project pass.
+  Each module handed over is judged on a program of its own (with its text on disk, on the same
+  project in several runs: a median of 0.25-0.6 s, up to 1.4 s). A loader waits up to 120 s for its
+  answer, the requests ahead of it included, and webpack hands over up to 100 modules at once, so
+  after a branch switch the last of them can outlast that wait even on a project of that size; the
+  loader then says to restart `next dev`, and the process started again reads the project afresh.
+  What is not judged in `next dev` is left to the next build: an edit back to the text the
+  project started with is served from the cache, so a clash only that revert creates is not
+  reported, and a module whose own file did not change is not judged again (changing a key's type
+  in `types.ts` does not re-judge `Row.tsx`). An import that did not resolve in such a module can
+  stay unresolved for the modules that read it until its file changes (`types.ts` re-exporting from
+  a file created later). A tsconfig edit takes full effect when `next dev` restarts;
+- swaps the package's lane flag for the lane's constant in the server and the browser bundle, and
+  adds the package to `transpilePackages`: a Pages Router server would otherwise load it from
+  `node_modules` and read the flag at run time;
+- refuses a build that bundles the generated module (`MACRO_REGISTRY_IMPORT`) when the bundler hands
+  it to the loader under its own name or with extensions added to it (see below), and Next.js's
+  import trace names the module that brought it in; an inline request that turns the configured
+  loaders off (webpack's `!!raw-loader!…`) does not hand it over. Whether an import brings it in
+  is the bundler's call, not a rule the adapter guesses: under `verbatimModuleSyntax` Turbopack
+  keeps `import { type x }` and webpack drops it;
+- judges a module no tsconfig includes as `MACRO_OUT_OF_PROJECT`, except one under `node_modules`,
+  which it passes through unjudged as the Vite plugin does: a stamp in a package listed in
+  `transpilePackages` is neither stripped nor refused;
+- holds the JSX of a `.js`, `.mjs` or `.cjs` module, which Next.js compiles, to a `.jsx` module's
+  rules, and refuses a stamp there (`MACRO_SCRIPT_MODULE`): `generate-registry` reads stamps from
+  `.tsx` and `.jsx` modules only. The Vite and esbuild adapters read JSX in `.tsx` and `.jsx`
+  modules only, as in 2.0.1.
+
+Its loader has to be the first to read a module: it applies the result for the text it analysed,
+and refuses a module another loader already rewrote. `withTestIds` puts its Turbopack rule first
+under each glob and appends its webpack rules, since webpack runs the pre-loaders it matched from
+the last rule to the first. Turbopack runs every rule that matches a module, in the order of the
+globs, so the project's rules under the adapter's globs now run before its rules under any other
+glob (`*.tsx` before `**/*.tsx`), whatever their order in the config. A rule that names its output
+anew (`as: '*.js'` makes `icon.svg` the module `icon.svg.js`) hands that output to the rules of the
+new name, the adapter's among them. The adapter knows a rename by its path, one that names no file
+and is a file's path with extensions added. A project module it reads, renamed so (`'*.tsx'` with
+`as: '*.js'`, or `turbopackAs: '*.js'` or `'*.gen.js'` on an import), is refused in either lane,
+since the adapter reads each module of the project once, as it is on disk; leave those modules to
+Turbopack's own compiler. The generated registry renamed so is refused as the registry. Any other
+output its rules match is judged as a module no tsconfig includes: an svg made a component builds
+when its loader emits calls (svgr's default Babel step), and is refused when it emits JSX that
+spreads its props on the element or writes the attribute. So is a module renamed another way
+(`turbopackAs: 'gen-*.js'` or `'*-gen.js'`), which the adapter does not know as renamed: a stamp
+in it is refused, so is a project module's output from the adapter's first pass where it spreads
+a stamp (the keep lane) or the forwarding helper's call (either lane) on an element, and the
+registry is not refused. An output none of its rules match is not seen,
+the registry included: an import with `turbopackLoader` and `turbopackModuleType: 'raw'`, or a rule
+under another glob that sets `type` (`'*.svg'` with `type: 'ecmascript'`). An import's own loader
+(`turbopackLoader`) runs before the adapter's: `next build` refuses a project module whose text it
+changes as text the adapter did not analyse, while `next dev` judges that text as an edit. The
+artifact scan and the runtime import audit are Vite's alone, as on Lane C: check the build output
+the way that section shows.
 
 ## Environment variables
 
@@ -149,7 +272,12 @@ to `stampProps(...)` before it reaches the browser and no variable is involved.
 
 Macro mode fails the build - it does not warn - when a declaration is malformed, when one path has
 two declaration sites, when a raw or hand-written attribute can reach a DOM element, when an opaque
-spread on an element with a stamp is not wrapped in `omitTestIdAttribute`, or when an emitted
+spread on a plain lowercase tag (`<div>`, not `<motion.div>`), a stamped tag typed as tag names or,
+in a module a tsconfig includes, a component named in `forward` is not wrapped in
+`omitTestIdAttribute`, when, while `forward` names a component, an opaque spread sits on a
+component that a module no tsconfig includes does not declare and name only as a JSX tag or in a type, when a
+`forward` entry names a
+module or an export the project cannot resolve, or when an emitted
 chunk, the HTML entry, `public/` markup or a source map still carries the attribute name or a
 test-ID value.
 

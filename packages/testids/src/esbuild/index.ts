@@ -1,12 +1,12 @@
 /**
  * The esbuild adapter (node-only).
  *
- * Vite and esbuild are the two build tools the README names, and both are
- * *build tools*, not frameworks: this file contains no JSX runtime, no
- * component model and no framework import. The macro analysis and the rewrite
- * live in `../vite/macro` and `../cli/*`, which know nothing about either
- * bundler; this adapter only translates esbuild's hook protocol into calls on
- * that shared transform, exactly as `../vite/index.ts` does for Rollup.
+ * esbuild is a build tool, not a framework, and this file treats it as one: it
+ * contains no JSX runtime, no component model and no framework import. The
+ * macro analysis and the rewrite live in `../vite/macro` and `../cli/*`, which
+ * know nothing about any bundler; this adapter only translates esbuild's hook
+ * protocol into calls on that shared transform, exactly as `../vite/index.ts`
+ * does for Rollup and `../next/index.ts` for Turbopack and webpack.
  *
  * The protocol is typed structurally on purpose: importing `esbuild` would make
  * it a peer dependency of the package, and the package declares none beyond
@@ -32,15 +32,12 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { resolve as resolvePath, dirname } from 'node:path';
-import { analyzeDomWrites } from '../cli/dom-writes';
-import { resolveProject } from '../cli/scan';
-import { analyzeStamps, dedupeStamps, validateStamps, type StampRecord } from '../cli/stamps';
-import { GENERATOR_HEADER } from '../cli/header';
-import { analyzeStampCalls } from '../cli/stamp-calls';
+import { dirname, resolve as resolvePath } from 'node:path';
+import { parseForwardEntries } from '../cli/forward';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import type { Diagnostic } from '../cli/diagnostics';
 import { flagVariant, isOwnStrippable, pathKey } from '../vite/paths';
+import { analyzeMacroProject, formatDiagnostics, type ProjectModule } from '../vite/project';
 import {
   forceHelperModule,
   isMacroModuleId,
@@ -98,6 +95,12 @@ export interface EsbuildPluginOptions {
    * default in both directions (the same order the Vite adapter uses).
    */
   readonly lane?: 'strip' | 'keep';
+  /**
+   * Components that pass a stamp on to the one DOM element they render, as
+   * `<module>#<export>`. Give `generate-registry` the same entries
+   * (`--forward`), or the registry refuses the stamps this build accepts.
+   */
+  readonly forward?: readonly string[];
 }
 
 /** The stamp lane: the explicit option, then `PE_TESTIDS`, then "a build strips". */
@@ -118,92 +121,54 @@ const stripLane = (options: EsbuildPluginOptions): boolean => {
  * it.
  */
 
-const format = (diagnostics: readonly Diagnostic[]): string =>
-  diagnostics
-    // `related` is the other declaration site of a duplicate, or the second
-    // half of a conflict: without it the reader sees one of the two coordinates
-    // the diagnostic exists to give them.
-    .map((d) => `  ${d.location ?? 'build'} [${d.code}] ${d.message}${d.related ? ` (see ${d.related})` : ''}`)
-    .join('\n');
+const format = formatDiagnostics;
+
+/** True when the module imports the generated registry into the browser graph. */
+const importsRegistry = (ts: Ts, sourceFile: import('typescript').SourceFile, file: string, registry: string): Diagnostic | undefined => {
+  for (const statement of sourceFile.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const specifier = statement.moduleSpecifier.text;
+    if (!specifier.startsWith('.')) continue;
+    const target = pathKey(resolvePath(dirname(file), specifier));
+    // The specifier may or may not carry the extension (esbuild resolves both).
+    if (target !== registry && `${target}.ts` !== registry && `${target}.tsx` !== registry) continue;
+    const pos = sourceFile.getLineAndCharacterOfPosition(statement.getStart(sourceFile));
+    return {
+      code: 'MACRO_REGISTRY_IMPORT',
+      location: `${file}:${pos.line + 1}:${pos.character + 1}`,
+      message: 'the generated registry is a test artifact: app code must not import it, or the module that reads test IDs ships to production. Import it from your tests instead',
+    };
+  }
+  return undefined;
+};
 
 export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin {
-  /** Per-file program data: the checker is what makes a keyed stamp provable. */
-  const program = new Map<string, { sourceFile: import('typescript').SourceFile; checker: import('typescript').TypeChecker }>();
-  let ts: Ts | undefined;
-  let root = process.cwd();
-  let registry = '';
-  let projectStamps: StampRecord[] = [];
-
-  const analyzeProject = (): Diagnostic[] => {
-    const diagnostics: Diagnostic[] = [];
-    if (!ts) return diagnostics;
-    const spec = resolveProject(ts, root, undefined, registry || undefined);
-    const stamps: StampRecord[] = [];
-    for (const sub of spec.projects) {
-      if (!sub.files.length) continue;
-      const created = ts.createProgram({ rootNames: [...sub.files], options: sub.options as never });
-      const checker = created.getTypeChecker();
-      for (const file of sub.files) {
-        const sourceFile = created.getSourceFile(file);
-        if (!sourceFile) continue;
-        program.set(pathKey(file), { sourceFile, checker });
-        diagnostics.push(...analyzeDomWrites(ts, sourceFile, file, MACRO_DEFAULT_ATTRIBUTE));
-        if (isMacroModuleId(file)) {
-          const result = analyzeStamps(ts, sourceFile, checker, file, MACRO_DEFAULT_ATTRIBUTE);
-          diagnostics.push(...result.diagnostics);
-          stamps.push(...result.stamps);
-        }
-        // The generated registry mirrors these declarations; it is not one of them.
-        if (sourceFile.text.startsWith(GENERATOR_HEADER)) continue;
-        // A `stampId` call in a plain module declares a path exactly like a JSX
-        // stamp does; the registry is built from both. The CLI always ran this
-        // pass, the adapter did not, so a duplicate across the two forms built.
-        const calls = analyzeStampCalls(ts, sourceFile, checker, file);
-        diagnostics.push(...calls.diagnostics);
-        stamps.push(...calls.stamps);
-      }
-    }
-    projectStamps = dedupeStamps(stamps);
-    diagnostics.push(...validateStamps(projectStamps));
-    return diagnostics;
-  };
-
-  /** True when the module imports the generated registry into the browser graph. */
-  const importsRegistry = (sourceFile: import('typescript').SourceFile, file: string): Diagnostic | undefined => {
-    if (!ts) return undefined;
-    for (const statement of sourceFile.statements) {
-      if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
-      const specifier = statement.moduleSpecifier.text;
-      if (!specifier.startsWith('.')) continue;
-      const target = pathKey(resolvePath(dirname(file), specifier));
-      const expected = pathKey(resolvePath(root, options.registry ?? 'src/testIds/registry.generated.ts'));
-      // The specifier may or may not carry the extension (esbuild resolves both).
-      if (target !== expected && `${target}.ts` !== expected && `${target}.tsx` !== expected) continue;
-      const pos = sourceFile.getLineAndCharacterOfPosition(statement.getStart(sourceFile));
-      return {
-        code: 'MACRO_REGISTRY_IMPORT',
-        location: `${file}:${pos.line + 1}:${pos.character + 1}`,
-        message: 'the generated registry is a test artifact: app code must not import it, or the module that reads test IDs ships to production. Import it from your tests instead',
-      };
-    }
-    return undefined;
-  };
-
+  const forwardEntries = parseForwardEntries(options.forward ?? []);
+  if (forwardEntries.errors.length) throw new Error(`[playwright-elements/testids] ${forwardEntries.errors.join('; ')}`);
   return {
     name: 'playwright-elements-testids',
+    // esbuild calls setup once per build or context, so a plugin shared by two builds keeps their state apart.
     setup(build) {
       // Read once per build: the environment cannot change mid-build, and both
       // hooks must answer with the same lane.
       const strip = stripLane(options);
+      /** Per-file program data: the checker is what makes a keyed stamp provable. */
+      let program = new Map<string, ProjectModule>();
+      let ts: Ts | undefined;
+      let root = process.cwd();
+      let registry = '';
+      const refuseRegistryImport = (sourceFile: import('typescript').SourceFile, file: string): void => {
+        const registryImport = ts && importsRegistry(ts, sourceFile, file, registry);
+        if (registryImport) throw new Error(`[playwright-elements/testids] macro build failed:\n${format([registryImport])}`);
+      };
       build.onStart(async () => {
         root = pathKey(build.initialOptions.absWorkingDir ?? process.cwd());
         registry = pathKey(resolvePath(root, options.registry ?? 'src/testIds/registry.generated.ts'));
         ts = await loadTypescript();
-        program.clear();
-        projectStamps = [];
-        const diagnostics = analyzeProject();
-        if (diagnostics.length) {
-          throw new Error(`[playwright-elements/testids] macro build failed:\n${format(diagnostics)}`);
+        const analysis = analyzeMacroProject(ts, root, registry, forwardEntries.entries);
+        program = analysis.modules;
+        if (analysis.diagnostics.length) {
+          throw new Error(`[playwright-elements/testids] macro build failed:\n${format(analysis.diagnostics)}`);
         }
       });
       // Go regexps have no non-capturing groups, so this filter is what
@@ -218,14 +183,25 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
         if (!ts) return null;
         const file = pathKey(args.path);
         if (file.includes('node_modules') || /\.d\.[cm]?ts$/.test(file)) return null;
-        const code = readFileSync(file, 'utf8');
+        // TypeScript reads a file without its byte-order mark; the comparison and the edits need the same text.
+        const code = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
         const known = program.get(file);
         const current = known && known.sourceFile.text === code ? known : undefined;
         if (isMacroModuleId(file)) {
           const sourceFile = current ? current.sourceFile : parseJsxModule(ts, file, code);
-          const registryImport = importsRegistry(sourceFile, file);
-          if (registryImport) throw new Error(`[playwright-elements/testids] macro build failed:\n${format([registryImport])}`);
-          const result = transformMacroModule(ts, code, file, MACRO_DEFAULT_ATTRIBUTE, strip, sourceFile, current?.checker, current !== undefined);
+          refuseRegistryImport(sourceFile, file);
+          const result = transformMacroModule(
+            ts,
+            code,
+            file,
+            MACRO_DEFAULT_ATTRIBUTE,
+            strip,
+            sourceFile,
+            current?.checker,
+            current !== undefined,
+            current?.forward ?? (forwardEntries.entries.length ? 'unread' : undefined),
+            true,
+          );
           if (result.errors.length) {
             throw new Error(`[playwright-elements/testids] macro build failed:\n${format(result.errors)}`);
           }
@@ -233,8 +209,7 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
           return { contents: result.code, loader: /\.jsx$/.test(file) ? 'jsx' : 'tsx' };
         }
         if (!isMacroScriptId(file)) return null;
-        const scriptImport = importsRegistry(current ? current.sourceFile : parseModule(ts, file, code), file);
-        if (scriptImport) throw new Error(`[playwright-elements/testids] macro build failed:\n${format([scriptImport])}`);
+        refuseRegistryImport(current ? current.sourceFile : parseModule(ts, file, code), file);
         const rewritten = forceHelperModule(ts, code, MACRO_DEFAULT_ATTRIBUTE, strip, current);
         if (rewritten === null) return null;
         return { contents: rewritten, loader: /\.js$/.test(file) ? 'js' : 'ts' };

@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { printDiagnostics } from './diagnostics';
+import { parseForwardEntries } from './forward';
 
 const COMMANDS = ['generate', 'check'] as const;
 type Command = (typeof COMMANDS)[number];
@@ -41,6 +42,8 @@ Options:
   --project <tsconfig>   TS project to scan (default: nearest tsconfig.json, else src/ scan).
   --out <file>           Output module (default: src/testIds/registry.generated.ts).
   --format <text|json>   Diagnostic format (default: text).
+  --forward <entry>      A component that passes a stamp on to its element, as
+                         "<module>#<export>" (repeatable), e.g. next/link#default.
   --version, -v          Print the version and exit.
   --help, -h             Print this help.
 
@@ -57,6 +60,32 @@ interface CliOptions {
   format: 'text' | 'json';
   project?: string;
   out?: string;
+  forward: string[];
+}
+
+/**
+ * The format the arguments ask for, read before they are parsed: an argument
+ * error answers in it too, so a `--format json` consumer always gets one JSON
+ * array. The last spelling wins, as it does for the parser.
+ */
+const requestedFormat = (argv: readonly string[]): 'text' | 'json' => {
+  let format: string | undefined;
+  argv.forEach((arg, index) => {
+    if (arg === '--format') format = argv[index + 1];
+    else if (arg.startsWith('--format=')) format = arg.slice('--format='.length);
+  });
+  return format === 'json' ? 'json' : 'text';
+};
+
+/** Exit 2 with the argument errors as diagnostics, and the usage after them in text. */
+function refuseArguments(messages: readonly string[], format: 'text' | 'json'): never {
+  printDiagnostics(
+    messages.map((message) => ({ code: 'ARGUMENTS', location: 'cli', message })),
+    format,
+    process.cwd(),
+  );
+  if (format === 'text') process.stderr.write(`\n${help}`);
+  process.exit(2);
 }
 
 function parseCli(argv: string[]): CliOptions {
@@ -82,8 +111,7 @@ function parseCli(argv: string[]): CliOptions {
     command = 'generate';
     args = argv;
   } else {
-    process.stderr.write(help);
-    process.exit(2);
+    refuseArguments([`unknown command ${JSON.stringify(commandArg)}: expected ${COMMANDS.join(' or ')}`], requestedFormat(argv));
   }
   let values;
   try {
@@ -93,6 +121,7 @@ function parseCli(argv: string[]): CliOptions {
         project: { type: 'string' },
         out: { type: 'string' },
         format: { type: 'string' },
+        forward: { type: 'string', multiple: true },
         version: { type: 'boolean', short: 'v' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -101,13 +130,7 @@ function parseCli(argv: string[]): CliOptions {
   } catch (error) {
     // Same shape as every other diagnostic: `cli [ARGUMENTS] message`. A bare
     // prefix here was the one place the CLI broke its own output contract.
-    printDiagnostics(
-      [{ code: 'ARGUMENTS', location: 'cli', message: error instanceof Error ? error.message : String(error) }],
-      'text',
-      process.cwd(),
-    );
-    process.stderr.write(`\n${help}`);
-    process.exit(2);
+    refuseArguments([error instanceof Error ? error.message : String(error)], requestedFormat(args));
   }
   if (values.help) {
     process.stdout.write(help);
@@ -118,20 +141,16 @@ function parseCli(argv: string[]): CliOptions {
     process.exit(0);
   }
   const format = values.format ?? 'text';
-  if (format !== 'text' && format !== 'json') {
-    printDiagnostics(
-      [{ code: 'ARGUMENTS', location: 'cli', message: '--format must be text or json' }],
-      'text',
-      process.cwd(),
-    );
-    process.stderr.write(`\n${help}`);
-    process.exit(2);
-  }
+  if (format !== 'text' && format !== 'json') refuseArguments(['--format must be text or json'], 'text');
+  const forward = values.forward ?? [];
+  const malformed = parseForwardEntries(forward).errors;
+  if (malformed.length) refuseArguments(malformed, format);
   return {
     command,
-    format: format as 'text' | 'json',
+    format,
     project: values.project,
     out: values.out,
+    forward,
   };
 }
 

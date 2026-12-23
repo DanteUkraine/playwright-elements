@@ -242,6 +242,52 @@ export const A = (rest: object) => <article {...strip(rest)}>x</article>;`)).toE
 export const A = (rest: object) => <article {...omitTestIdAttribute(rest)}>x</article>;`)).toEqual(['UNSAFE_SPREAD']);
   });
 
+test.describe('a tag typed as intrinsic element names takes a stamp, and with one is a DOM element', () => {
+  test('a prop typed as a union of tag names takes the stamp, and the registry gets its path', () => {
+    const code = `export const A = ({ headingTag: Heading }: { headingTag: 'h1' | 'h2' }) => <Heading {...testIdProps('search.heading')}>x</Heading>;`;
+    const result = analyze(code);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.stamps.map((s) => s.path)).toEqual(['search.heading']);
+  });
+
+  test('a single literal and a template literal over literals are tag names too', () => {
+    expect(codes(`const Tag = 'section' as const;\nexport const A = () => <Tag {...testIdProps('a.root')}>x</Tag>;`)).toEqual([]);
+    expect(codes(`export const A = ({ level }: { level: 1 | 2 | 3 }) => { const Tag = \`h\${level}\` as const; return <Tag {...testIdProps('a.title')}>x</Tag>; };`)).toEqual([]);
+  });
+
+  test('with a stamp, an opaque spread on it is refused as on every DOM element; without one it is judged as 2.0.1 judged it', () => {
+    const heading = (body: string) =>
+      `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nexport const A = ({ headingTag: Heading, ...rest }: { headingTag: 'h1' | 'h2' } & Record<string, unknown>) => ${body};`;
+    expect(codes(heading(`<Heading {...rest} {...testIdProps('a.title')}>x</Heading>`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(heading(`<Heading {...omitTestIdAttribute(rest)} {...testIdProps('a.title')}>x</Heading>`))).toEqual([]);
+    // 2.0.1 read the tag as a component and refused a stamp on it, so an unstamped one keeps that reading.
+    expect(codes(heading(`<Heading {...rest}>x</Heading>`))).toEqual([]);
+  });
+
+  test('a type parameter constrained to tag names is a tag name: it takes the stamp, and with one refuses an opaque spread', () => {
+    const generic = (body: string) => `export function A<T extends 'h1' | 'h2'>({ as: Tag, ...rest }: { as: T } & Record<string, unknown>) { return ${body}; }`;
+    expect(codes(generic(`<Tag {...testIdProps('a.title')}>x</Tag>`))).toEqual([]);
+    expect(codes(generic(`<Tag {...rest} {...testIdProps('a.title')}>x</Tag>`))).toEqual(['UNSAFE_SPREAD']);
+    expect(codes(generic(`<Tag {...rest}>x</Tag>`))).toEqual([]);
+    expect(codes(`export function A<T>({ as: Tag }: { as: T }) { return <Tag {...testIdProps('a.title')}>x</Tag>; }`)).toEqual(['MACRO_NON_DOM']);
+    expect(codes(`export function A<T extends string>({ as: Tag }: { as: T }) { return <Tag {...testIdProps('a.title')}>x</Tag>; }`)).toEqual(['MACRO_NON_DOM']);
+  });
+
+  test('a union with a component in it, a plain string or never is not a tag name', () => {
+    expect(codes(`const Card = (p: object) => null;\nexport const A = ({ plain }: { plain: boolean }) => { const Tag = plain ? 'div' : Card; return <Tag {...testIdProps('a.root')} />; };`)).toEqual(['MACRO_NON_DOM']);
+    expect(codes(`export const A = ({ tag: Tag }: { tag: string }) => <Tag {...testIdProps('a.root')} />;`)).toEqual(['MACRO_NON_DOM']);
+    // The checker types `never` as its own intrinsic, not as a union with no members.
+    expect(codes(`export const A = ({ tag: Tag }: { tag: never }) => <Tag {...testIdProps('a.root')} />;`)).toEqual(['MACRO_NON_DOM']);
+    expect(codes(`export function A<T extends never>({ as: Tag }: { as: T }) { return <Tag {...testIdProps('a.root')} />; }`)).toEqual(['MACRO_NON_DOM']);
+  });
+
+  test('without a checker the type is unknown, so the stamp is refused', () => {
+    const code = `export const A = ({ headingTag: Heading }: { headingTag: 'h1' | 'h2' }) => <Heading {...testIdProps('search.heading')}>x</Heading>;`;
+    const sourceFile = ts.createSourceFile('/virtual/App.tsx', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    expect(analyzeStamps(ts, sourceFile, undefined, '/virtual/App.tsx', 'data-testid').diagnostics.map((d) => d.code)).toEqual(['MACRO_NON_DOM']);
+  });
+});
+
 test.describe('dedupeStamps: one declaration site, however often it is analyzed', () => {
   test('collapses identical path+location records and keeps real duplicates', () => {
     const once = stamp('watchlist.root', 'src/A.tsx:3:7');
@@ -562,6 +608,20 @@ export const A = () => <main {...omitTestIdAttribute(props)} {...testIdProps("wa
 const props: Record<string, string> = { title: "safe" };
 const spread = { ...props, [attr]: "computed" };
 export const A = () => <main {...spread}>x</main>;`)).toEqual(['RAW_ATTRIBUTE']);
+  });
+
+  test('an opaque spread is refused with the tsconfig include as its fix, never the helper the same module would refuse', () => {
+    const module = (spread: string): string => `import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';
+export const A = (props: Record<string, string>) => <main {...${spread}}>x</main>;`;
+    for (const spread of ['omitTestIdAttribute(props)', 'props']) {
+      const [refusal] = analyzeParsed(module(spread)).diagnostics;
+      expect(refusal.code, spread).toBe('UNSAFE_SPREAD');
+      expect(refusal.message, spread).toContain('add "App.tsx" to the "include" of a tsconfig in the project: the verified helper');
+      expect(refusal.message, spread).not.toContain('strip the reserved key with the verified helper');
+    }
+    // With a checker the helper is the verified form, and the refusal still offers it.
+    expect(codes(module('omitTestIdAttribute(props)'))).toEqual([]);
+    expect(analyze(module('props')).diagnostics[0].message).toContain('strip the reserved key with the verified helper');
   });
 });
 

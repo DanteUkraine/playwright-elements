@@ -18,6 +18,7 @@ npx generate-registry check      # CI gate: exit 1 when the file is missing or s
 | `--project <tsconfig>` | the TS project to scan (default: the nearest `tsconfig.json`, else a `src/` scan) |
 | `--out <file>` | the module to write (default: `src/testIds/registry.generated.ts`) |
 | `--format <text\|json>` | diagnostic format (default: `text`) |
+| `--forward <module#export>` | a component that passes a stamp on to its element (repeatable); give the build plugin the same entries |
 | `--version`, `-v` | print the version and exit 0 |
 | `--help`, `-h` | print the usage and exit 0 |
 
@@ -43,13 +44,16 @@ src/components/Board.tsx:12:5 [DUPLICATE_PATH] board.header is declared in src/c
 ```
 
 With `--format json` the same diagnostics are one JSON array on stderr, with the same relative
-coordinates. Data - the version, the help text - goes to stdout.
+coordinates. An argument error is one of them: an unknown command or option, or a malformed
+`--forward` entry, is `ARGUMENTS` in that array, and the usage that follows it in text is left out.
+Data - the version, the help text - goes to stdout.
 
 ## What it refuses
 
 | Code | When |
 |---|---|
-| `ARGUMENTS` | `--format` is neither `text` nor `json` |
+| `ARGUMENTS` | `--format` is neither `text` nor `json`, or a `--forward` entry is not `<module>#<export>` |
+| `UNRESOLVED_FORWARD` | a `--forward` entry names a module or an export the project cannot resolve |
 | `NO_SOURCES` | the project has no TypeScript sources to scan |
 | `SYNTAX` | a scanned file does not parse |
 | `TSCONFIG` | the tsconfig could not be read |

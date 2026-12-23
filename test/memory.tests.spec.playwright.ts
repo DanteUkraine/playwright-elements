@@ -6,9 +6,11 @@ import { buildPageObject, generateIndexFile } from '../src';
 
 
 test.describe('Memory Tests', () => {
-    const tempDir = join(__dirname, 'tempMemoryTest');
+    // One directory per test: the tests run in parallel, and each one empties it.
+    let tempDir: string;
 
-    test.beforeEach(async ({ page, goto }) => {
+    test.beforeEach(async ({ page, goto }, testInfo) => {
+        tempDir = testInfo.outputPath('tempMemoryTest');
 
         if (fs.existsSync(tempDir)) {
             fs.rmSync(tempDir, { recursive: true, force: true });

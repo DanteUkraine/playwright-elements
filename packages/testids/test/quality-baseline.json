@@ -5,15 +5,31 @@
   "coverage": [
     {
       "name": "vite adapter",
+      "$comment": "src/vite/project.ts is the esbuild and Next.js adapters' project analysis, not the Vite adapter's: they run it from lib, so it is gated in the next group (lib/vite/project.js, min 99), and excluding it here lowers no floor.",
       "prefix": "packages/testids/src/vite/",
       "min": 65,
-      "target": 68
+      "target": 68,
+      "exclude": [
+        "packages/testids/src/vite/project.ts"
+      ]
+    },
+    {
+      "name": "project analysis (esbuild, next)",
+      "prefix": "packages/testids/lib/vite/project.js",
+      "min": 99,
+      "target": 100
     },
     {
       "name": "esbuild adapter",
       "prefix": "packages/testids/lib/esbuild/",
       "min": 98,
       "target": 99
+    },
+    {
+      "name": "next adapter",
+      "prefix": "packages/testids/lib/next/",
+      "min": 95,
+      "target": 96
     },
     {
       "name": "cli (generate-registry)",

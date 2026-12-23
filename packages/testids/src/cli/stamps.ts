@@ -36,6 +36,7 @@
 import { DEFAULT_TEST_ID_ATTRIBUTE } from '../attribute';
 import { TEST_ID_MACRO_NAME, validateStampPath } from '../stamp';
 import type { Diagnostic } from './diagnostics';
+import type { ModuleForward } from './forward';
 import type { Ts } from './tsload';
 
 /** One valid stamp found in a TSX module. */
@@ -225,8 +226,104 @@ const stampSpreadOf = (ts: TsApi, call: import('typescript').CallExpression): im
   return undefined;
 };
 
-const isDomTag = (ts: TsApi, tagName: import('typescript').JsxTagNameExpression): boolean =>
+/** True when the tag is spelled as a host element: a lowercase name. */
+const isIntrinsicTag = (ts: TsApi, tagName: import('typescript').JsxTagNameExpression): boolean =>
   ts.isIdentifier(tagName) && /^[a-z]/.test(tagName.text);
+
+/** Each name a module declares as a component, with the scopes its declarations bind it in. */
+const DECLARED_COMPONENTS = new WeakMap<SourceFile, ReadonlyMap<string, ReadonlySet<Node>>>();
+
+/**
+ * The components a module declares and refers to only as JSX tags: by a
+ * function or class declaration that is not exported, decorated or `declare`d,
+ * or a `const` whose value is a function or undecorated class expression and is
+ * not exported. Any other use of the name as a value anywhere in the module (an
+ * export, a copy, an assignment, a call argument, `Name.displayName`, another
+ * binding of it) may hand the value on or replace it, so the name is not
+ * known. Each is known only within the scope its declaration binds it in.
+ * Read once per module.
+ */
+const declaredComponents = (ts: TsApi, sourceFile: SourceFile): ReadonlyMap<string, ReadonlySet<Node>> => {
+  const known = DECLARED_COMPONENTS.get(sourceFile);
+  if (known) return known;
+  const declared = new Map<string, Set<Node>>();
+  const names = new Set<Node>();
+  const isExported = (node: import('typescript').Declaration): boolean => (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Export) !== 0;
+  const declare = (name: import('typescript').Identifier, scope: Node): void => {
+    names.add(name);
+    const scopes = declared.get(name.text) ?? new Set<Node>();
+    scopes.add(scope);
+    declared.set(name.text, scopes);
+  };
+  const collect = (node: Node): void => {
+    if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name) {
+      const decorated = ts.isClassDeclaration(node) && (node.modifiers?.some((modifier) => ts.isDecorator(modifier)) ?? false);
+      const ambient = (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Ambient) !== 0;
+      if (!ambient && !decorated && !isExported(node)) declare(node.name, node.parent);
+    } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+      let value = node.initializer;
+      while (value && ts.isParenthesizedExpression(value)) value = value.expression;
+      const isComponent =
+        (ts.getCombinedNodeFlags(node) & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const &&
+        value !== undefined &&
+        (ts.isArrowFunction(value) || ts.isFunctionExpression(value) || (ts.isClassExpression(value) && !value.modifiers?.some((modifier) => ts.isDecorator(modifier)))) &&
+        !isExported(node);
+      const list = node.parent;
+      if (isComponent) declare(node.name, ts.isVariableStatement(list.parent) ? list.parent.parent : list.parent);
+    }
+    ts.forEachChild(node, collect);
+  };
+  collect(sourceFile);
+  /** True when the identifier names something other than a value in scope: a member, an attribute, a label, a type. */
+  const isNotAValue = (identifier: import('typescript').Identifier): boolean => {
+    const parent = identifier.parent;
+    if (ts.isPropertyAccessExpression(parent) && parent.name === identifier) return true;
+    if ((ts.isJsxOpeningElement(parent) || ts.isJsxSelfClosingElement(parent) || ts.isJsxClosingElement(parent)) && parent.tagName === identifier) return true;
+    if (ts.isJsxAttribute(parent) || ts.isLabeledStatement(parent) || ts.isBreakOrContinueStatement(parent) || ts.isTypeParameterDeclaration(parent)) return true;
+    if ((ts.isPropertyAssignment(parent) || ts.isClassElement(parent) || ts.isTypeElement(parent) || ts.isEnumMember(parent) || ts.isModuleDeclaration(parent)) && parent.name === identifier) return true;
+    for (let current: Node = parent; !ts.isSourceFile(current); current = current.parent) {
+      // A class's `extends (…)` and an instantiation expression (`Local<T>`) are values, though TypeScript types their node.
+      if (ts.isExpressionWithTypeArguments(current)) return false;
+      if (ts.isTypeNode(current) || ts.isInterfaceDeclaration(current) || ts.isTypeAliasDeclaration(current)) return true;
+    }
+    return false;
+  };
+  const escapes = (node: Node): void => {
+    if (ts.isIdentifier(node) && declared.has(node.text) && !names.has(node) && !isNotAValue(node)) declared.delete(node.text);
+    ts.forEachChild(node, escapes);
+  };
+  escapes(sourceFile);
+  DECLARED_COMPONENTS.set(sourceFile, declared);
+  return declared;
+};
+
+/**
+ * True when a module no program read cannot show the tag is not a forwarder: no
+ * symbol resolves there, so only a component the module declares in a scope
+ * around the tag (see declaredComponents) is taken for another component. A
+ * member tag never is.
+ */
+const isUnprovenTag = (ts: TsApi, sourceFile: SourceFile, tagName: import('typescript').JsxTagNameExpression): boolean => {
+  const scopes = ts.isIdentifier(tagName) ? declaredComponents(ts, sourceFile).get(tagName.text) : undefined;
+  if (!scopes) return true;
+  for (let node: Node | undefined = tagName.parent; node; node = node.parent) if (scopes.has(node)) return false;
+  return true;
+};
+
+/**
+ * True when the tag renders a host element: a lowercase name, or a binding the
+ * checker types as tag names only (`headingTag: 'h1' | 'h2'`). A union with a
+ * component in it, a plain `string` or an unchecked module is not proven.
+ */
+const isDomTag = (ts: TsApi, tagName: import('typescript').JsxTagNameExpression, checker: TypeChecker | undefined): boolean => {
+  if (isIntrinsicTag(ts, tagName)) return true;
+  if (!checker || !(ts.isIdentifier(tagName) || ts.isPropertyAccessExpression(tagName))) return false;
+  const located = checker.getTypeAtLocation(tagName);
+  // A type parameter is the tag names its constraint allows; with none, it proves nothing.
+  const type = located.flags & ts.TypeFlags.TypeParameter ? (checker.getBaseConstraintOfType(located) ?? located) : located;
+  const parts = type.isUnion() ? type.types : [type];
+  return parts.every((part) => (part.flags & ts.TypeFlags.StringLiteral) !== 0);
+};
 
 const isFunctionLike = (ts: TsApi, node: Node): boolean =>
   ts.isFunctionDeclaration(node) ||
@@ -1384,10 +1481,12 @@ export function analyzeStamps(
   checker: TypeChecker | undefined,
   fileName: string,
   attribute: string = DEFAULT_TEST_ID_ATTRIBUTE,
+  forward?: ModuleForward,
 ): StampFileResult {
   const stamps: StampRecord[] = [];
   const diagnostics: Diagnostic[] = [];
   const nodes: StampNode[] = [];
+  const matches = typeof forward === 'function' ? forward : undefined;
 
   const position = (node: Node): string => {
     const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
@@ -1486,11 +1585,11 @@ export function analyzeStamps(
     spread: import('typescript').JsxSpreadAttribute,
     opening: import('typescript').JsxOpeningElement | import('typescript').JsxSelfClosingElement,
   ): void => {
-    if (!isDomTag(ts, opening.tagName)) {
+    if (!isDomTag(ts, opening.tagName, checker) && !matches?.(opening.tagName)) {
       error(
         'MACRO_NON_DOM',
         spread,
-        `the stamp may only spread onto a DOM element; ${opening.tagName.getText(sourceFile)} is a component/member — move the stamp onto the DOM element inside it`,
+        `the stamp may only spread onto a DOM element; ${opening.tagName.getText(sourceFile)} is a component/member — move the stamp onto the DOM element inside it, or name the component in \`forward\` ("<module>#<export>") when it passes its props on to the one element it renders`,
       );
     }
     const spreads = opening.attributes.properties.filter((p) => ts.isJsxSpreadAttribute(p));
@@ -1843,7 +1942,8 @@ export function analyzeStamps(
     return { kind: 'unproven', node, why: 'opaque' };
   };
 
-  const reportSpread = (verdict: SpreadVerdict): void => {
+  /** `unread`: the imported tag a spread is judged on as a forwarder's element, in a module no program read. */
+  const reportSpread = (verdict: SpreadVerdict, unread?: import('typescript').JsxTagNameExpression): void => {
     if (verdict.kind === 'raw') {
       error(
         'RAW_ATTRIBUTE',
@@ -1883,11 +1983,14 @@ export function analyzeStamps(
             ? `${JSON.stringify(verdict.name)} is not proven here: a local const only counts when its initializer is an object literal with statically known keys AND every other use of it is a spread. Passing it to a call, assigning it to an alias, writing through a member or exporting it keeps ${JSON.stringify(attribute)} reachable at render time, and a name built at render time is invisible to the artifact scan`
             : `a spread of the name ${JSON.stringify(verdict.name)} is not proven here: this module is outside every tsconfig the build analyzed, so its symbol cannot be resolved and the object's keys cannot be read`
           : `${JSON.stringify(verdict.node.getText(sourceFile))} is not an inline object literal, so macro mode cannot read its keys`;
-      error(
-        'UNSAFE_SPREAD',
-        verdict.node,
-        `${what}. Enumerate the props the element needs ({...{ id: props.id }}), or strip the reserved key with the verified helper ({...omitTestIdAttribute(props)} from @playwright-elements/testids/strippable - the adapter forces the removal in production and keeps the stamp in E2E)`,
-      );
+      // The helper is recognized by symbol, so a module without a checker has no helper to offer.
+      const helper = checker
+        ? 'strip the reserved key with the verified helper ({...omitTestIdAttribute(props)} from @playwright-elements/testids/strippable - the adapter forces the removal in production and keeps the stamp in E2E)'
+        : `add ${JSON.stringify(fileName.split(/[\\/]/).pop() ?? 'this file')} to the "include" of a tsconfig in the project: the verified helper {...omitTestIdAttribute(props)} is recognized only in a module the build analyzed`;
+      const judged = unread
+        ? `${unread.getText(sourceFile)} is not a component this module declares and names only as a JSX tag or in a type, and the module is outside every tsconfig the build analyzed, so whether it is a component named in \`forward\` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's ${JSON.stringify(attribute)}. `
+        : '';
+      error('UNSAFE_SPREAD', verdict.node, `${judged}${what}. Enumerate the props the element needs ({...{ id: props.id }}), or ${helper}`);
     }
   };
 
@@ -1922,11 +2025,21 @@ export function analyzeStamps(
     // must be readable key by key or be the verified helper (see
     // classifySpread); on a component only a key the analysis CAN read is
     // refused, because opaque forwarding there lands on the component's own DOM
-    // element, which this rule covers when that element is reached.
-    const dom = isDomTag(ts, opening.tagName);
+    // element, which this rule covers when that element is reached. A declared
+    // forwarder puts its props on an element the analysis may never reach (a
+    // package's component), so its spreads are judged here, as that element's.
+    // A tag typed as tag names is judged so once it carries a stamp: 2.0.1 read
+    // it as a component and refused the stamp, and an unstamped one keeps that.
+    // Where no forwarder can be resolved, every component the module does not declare and name only as a tag may be one.
+    const unread = forward === 'unread' && !isIntrinsicTag(ts, opening.tagName) && isUnprovenTag(ts, sourceFile, opening.tagName);
+    const dom =
+      isIntrinsicTag(ts, opening.tagName) ||
+      matches?.(opening.tagName) === true ||
+      unread ||
+      (stampSpreads.length > 0 && isDomTag(ts, opening.tagName, checker));
     for (const property of opening.attributes.properties) {
       if (!ts.isJsxSpreadAttribute(property) || stampSpreads.includes(property)) continue;
-      reportSpread(classifySpread(property.expression, dom));
+      reportSpread(classifySpread(property.expression, dom), unread ? opening.tagName : undefined);
     }
     for (const spread of stampSpreads.slice(0, 1)) {
       const expression = unwrapParens(ts, spread.expression) as import('typescript').CallExpression;

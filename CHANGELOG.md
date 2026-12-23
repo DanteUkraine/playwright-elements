@@ -7,6 +7,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## @playwright-elements/testids [2.1.0] - 2026-12-22
+
+### ✨ Added
+
+- A tag the type checker types as tag names only (`headingTag: 'h1' | 'h2'`, or a type parameter
+  constrained to them) takes a stamp, which 2.0.1 refused as `MACRO_NON_DOM`. With the stamp, its
+  other spreads are judged as on any DOM element: an opaque one is `UNSAFE_SPREAD` until it goes
+  through `omitTestIdAttribute`. Without a stamp it is judged as 2.0.1 judged it, as a component.
+- `@playwright-elements/testids/next`: `withTestIds(config, options)` wraps a Next.js config.
+  `next build` (Turbopack or webpack) and `next dev` run the shared transform, the lane flag is
+  pinned in the server and the browser bundle, and the package joins `transpilePackages`. The
+  project is analysed once per build, when Next.js evaluates the config, and the loader its worker
+  processes run applies the cached result; in `next dev` the process that evaluated the config
+  analyses an edited module against the project it holds. Options: `lane`, `registry`, `forward`,
+  `root`; a config typed as Next.js's `NextConfig` keeps its type. Next.js compiles JSX in a `.js`,
+  `.mjs` or `.cjs` module too, so the adapter holds that JSX to a `.jsx` module's rules and refuses
+  a stamp there, the new `MACRO_SCRIPT_MODULE`: `generate-registry` reads stamps from `.tsx` and
+  `.jsx` modules only. A module a Turbopack rule names anew with `as` (svgr's `*.svg` as `*.js`) is
+  judged as one no tsconfig includes; a rename that adds extensions to the name of a project
+  module the adapter reads (a rule's `as`, or `turbopackAs` on an import) is refused, and so is
+  the generated registry renamed so. `registry` may omit the extension. Built in CI with Next.js
+  16.4.6, both bundlers and both lanes, an App Router and a Pages Router page, and `next dev`.
+- Forwarding components: `forward` on the Vite, esbuild and Next.js adapters and `--forward` on
+  `generate-registry` name, as `<module>#<export>`, the components that pass a stamp on to the
+  one element they render. A stamp on such a component is accepted; the component is matched by
+  symbol, through imports, re-exports and a `const` that copies it, and by type identity, so
+  another component with the same name and an unrelated type is still `MACRO_NON_DOM`; one held
+  under another type (`memo(Link)`, a `let` typed `any`) is judged as any component. A relative entry is
+  resolved from the tsconfig's directory everywhere, so the plugins and the generator take the
+  same entries. An entry the project cannot resolve is the new `UNRESOLVED_FORWARD`. In a module a
+  tsconfig includes, every other spread on a forwarder is judged as one on a DOM element, with or
+  without a stamp: an opaque one is `UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`,
+  because the component puts it on an element the analysis may never read. A module no tsconfig
+  includes resolves no tag, so there, while `forward` names a component, an opaque spread on any
+  component the module does not declare and name only as a JSX tag or in a type (a rule on
+  names: a value handed on without its name is not seen) is `UNSAFE_SPREAD`, and the
+  refusal says to add the module to a tsconfig, where
+  `omitTestIdAttribute` is recognized, or enumerate the props; without `forward` such a module is
+  judged as 2.0.1 judged it.
+
+### 🐛 Fixed
+
+- One esbuild plugin instance in two builds at once (or two contexts) kept one build's state for
+  both: a build could rewrite a module by the other's analysis, and judge a registry import
+  against the other build's registry path, so a module that imports its own build's registry
+  loaded. Each build now keeps its own.
+- The esbuild adapter handed esbuild a rewritten module whose lines had moved (the runtime import
+  added in the keeping lane, a multi-line stamp removed in the stripping one), and esbuild has no
+  source map for it, so a location it reported there was off by a line or more. Every line now
+  keeps its number.
+- The Vite and esbuild adapters judged a module saved with a byte-order mark by text other than
+  the one the TypeScript program read, so they judged it as one no tsconfig includes: its stamps
+  were `MACRO_OUT_OF_PROJECT`, and a keyed one `MACRO_ANALYSIS`. Both now drop the mark first;
+  Next.js hands the loader the text without it.
+- `generate-registry` answered an argument error in text whatever `--format` said, with the usage
+  after it: an unknown command or option, and a malformed `--forward` entry. Under `--format json`
+  it is now one `ARGUMENTS` entry in the JSON array on stderr, as every other diagnostic is; text
+  keeps the usage, and an unknown command now has its `cli [ARGUMENTS]` line before it.
+- The E2E lane imported the stamp runtime at the top of a module, ahead of a `'use client'`
+  directive, which turned a client component into a server one. The import now follows the
+  module's directives.
+- `docs/build.md` said an opaque spread fails only on an element with a stamp; it fails on every
+  plain lowercase tag (`<div>`, not `<motion.div>`), stamped or not, as the README says.
+- In a module no tsconfig includes, the refusal of an opaque spread offered
+  `{...omitTestIdAttribute(props)}` as the fix, which is recognized only in a module the build
+  analysed, so following it gave the same refusal. It now says to enumerate the props or add the
+  module to a tsconfig.
+
+---
+
 ## @playwright-elements/testids [2.0.1] - 2026-12-15
 
 ### 🐛 Fixed

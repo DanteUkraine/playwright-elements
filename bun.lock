@@ -28,6 +28,7 @@
         "http-server": "^14.1.1",
         "husky": "^8.0.3",
         "istanbul-lib-coverage": "^3.2.2",
+        "semver": "^7.8.6",
         "typescript": "^6.0.3",
       },
       "optionalDependencies": {
@@ -45,7 +46,7 @@
     },
     "packages/testids": {
       "name": "@playwright-elements/testids",
-      "version": "2.0.1",
+      "version": "2.1.0",
       "bin": {
         "generate-registry": "./lib/cli/generate-registry.js",
       },

@@ -21,6 +21,13 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { prepareFixture, prepareToolchain } from './toolchain';
 
+// A cold cache installs the toolchain on first use (a minute on a Windows runner): here, in each
+// worker, not inside the budget of whichever test happens to run first.
+test.beforeAll(() => {
+  test.setTimeout(300_000);
+  prepareToolchain();
+});
+
 const suites: ReturnType<typeof prepareFixture>[] = [];
 
 const fixture = (): ReturnType<typeof prepareFixture> => {

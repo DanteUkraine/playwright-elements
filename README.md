@@ -109,8 +109,8 @@ Two modes, one per project, chosen by your **build config** — never by an envi
 | In production | removed before JSX lowering — nothing ships | `undefined`; the host omits the attribute |
 
 **Zero-dependency package:** `@playwright-elements/testids` has no runtime dependencies and no
-`vite` peer; the Vite (`/vite`) and esbuild (`/esbuild`) adapters are separate subpaths over one
-framework-neutral transform.
+`vite` peer; the Vite (`/vite`), esbuild (`/esbuild`) and Next.js (`/next`, `withTestIds`) adapters
+are separate subpaths over one framework-neutral transform.
 
 ```bash
 npm install -D @playwright-elements/testids
