@@ -33,7 +33,7 @@
  */
 
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { sortedDiagnostics, type Diagnostic } from '../cli/diagnostics';
@@ -232,7 +232,9 @@ const prepare = async (
   forward: readonly ForwardEntry[],
 ): Promise<Prepared> => {
   const ts = await loadTypescript();
-  const registry = pathKey(resolvePath(root, options.registry ?? DEFAULT_REGISTRY));
+  const option = resolvePath(root, options.registry ?? DEFAULT_REGISTRY);
+  // An option may omit the extension, as an import does: key the module that exists, through its real path.
+  const registry = pathKey([option, `${option}.ts`, `${option}.tsx`].find((file) => existsSync(file) && statSync(file).isFile()) ?? option);
   // What Next.js writes under its dist directory (route types) is no source.
   const generated = `${pathKey(dirname(cacheDir), '..')}/`;
   const skip = (file: string): boolean => pathKey(file).startsWith(generated);

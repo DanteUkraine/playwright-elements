@@ -155,8 +155,13 @@ keeps nothing of a function, so `withBundleAnalyzer(withTestIds(config))` drops 
 | `next dev` | keeps |
 
 `PE_TESTIDS` overrides the command and `lane` overrides `PE_TESTIDS`, as on Lane C. `registry` and
-`forward` mean what they mean for the Vite plugin. `root` names the project directory when Next.js
-runs from another one: `next build app/` does not change into `app/`.
+`forward` mean what they mean for the Vite plugin, except that `registry` may omit the extension
+(`src/gen/ids` names `src/gen/ids.ts`, or `.tsx`): when the config is evaluated, the option is
+keyed by the real path of the module it names, so a symlinked directory or another letter case
+names it too. Spell it as the module's path, not as an import of it (`src/gen/ids.js` names
+another file); a registry written after the config is evaluated is matched by the path as written.
+`root` names the project directory when Next.js runs from another one: `next build app/` does not
+change into `app/`.
 
 On this lane the adapter:
 

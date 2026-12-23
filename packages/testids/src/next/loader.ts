@@ -93,7 +93,8 @@ function testIdsLoader(this: LoaderContext, source: string, inputMap?: unknown):
   }
   // This package's own modules (a workspace link puts them outside node_modules).
   if (isOwnPackageFile(file)) return done(null, source, inputMap);
-  if (file === options.registry) return done(failure([registryBundled(file)]));
+  // The option may name the module without its extension, as an import names it.
+  if (file === options.registry || file === `${options.registry}.ts` || file === `${options.registry}.tsx`) return done(failure([registryBundled(file)]));
   const cached = readTransformCache(options.cache)?.files[file];
   if (cached && cached.hash === hashText(source)) {
     if (cached.code === undefined) return done(null, source, inputMap);

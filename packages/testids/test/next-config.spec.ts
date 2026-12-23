@@ -416,6 +416,12 @@ test('the registry option names the module refused: a registry written elsewhere
     );
   expect((await load('src/gen/ids.ts'))?.message).toMatch(/gen[\\/]ids\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
   expect(await load('src/testIds/registry.generated.ts')).toBeNull();
+  // Named without its extension, as an import names it: the module with `.ts` is the one refused.
+  const bare = ours((await withTestIds({}, { root, registry: 'src/gen/ids' })(BUILD, {})).turbopack!.rules!, '*.ts')[0].loaders[0].options;
+  const loaded = await new Promise<Error | null>((settle) =>
+    testIdsLoader.call({ resourcePath: join(root, 'src/gen/ids.ts'), getOptions: () => bare as never, async: () => (error: Error | null) => settle(error) }, 'export const ids = {};\n'),
+  );
+  expect(loaded?.message).toMatch(/gen[\\/]ids\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
 });
 
 test('the registry guard compares canonical paths: the registry of a project opened through a symlink is refused by either path', async () => {
@@ -433,6 +439,22 @@ test('the registry guard compares canonical paths: the registry of a project ope
       ),
     );
     expect(loaded?.message, dir).toMatch(/registry\.generated\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+  }
+});
+
+test('a registry option without its extension is keyed by the real path of the module it names: through a symlinked directory it is refused by either path', async () => {
+  const root = project({ 'page.tsx': PAGE, 'src/real/ids.ts': 'export const ids = {};\n' });
+  symlinkSync(join(root, 'src', 'real'), join(root, 'src', 'gen'), 'junction');
+  const config = await withTestIds({}, { root, registry: 'src/gen/ids' })(BUILD, {});
+  const options = ours(config.turbopack!.rules!, '*.ts')[0].loaders[0].options;
+  for (const dir of ['gen', 'real']) {
+    const loaded = await new Promise<Error | null>((settle) =>
+      testIdsLoader.call(
+        { resourcePath: join(root, 'src', dir, 'ids.ts'), getOptions: () => options as never, async: () => (error: Error | null) => settle(error) },
+        'export const ids = {};\n',
+      ),
+    );
+    expect(loaded?.message, dir).toMatch(/ids\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
   }
 });
 
