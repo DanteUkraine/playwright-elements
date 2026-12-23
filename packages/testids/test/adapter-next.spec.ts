@@ -93,12 +93,17 @@ const serve = async (
       failed(new Error(`next ${command} exited ${code}:\n${log}`));
     });
   });
-  await fetch(`${url}/other`);
+  // No test holds the server yet, so one whose first request fails is stopped here.
+  await fetch(`${url}/other`).catch(async (error: unknown) => {
+    await stop(child);
+    throw error;
+  });
   return { url, child, log: () => log };
 };
 
 const stop = async (child: ChildProcess): Promise<void> => {
-  if (child.exitCode !== null) return;
+  // A process that already exited, with a code or by a signal, emits no second 'exit'.
+  if (child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise<void>((done) => child.once('exit', () => done()));
   child.kill();
   await exited;
