@@ -276,7 +276,7 @@ const prepare = async (
     }
     writeJsonAtomic(cacheFile, { version: 1, build, key, files } satisfies TransformCache);
   }
-  if (!dev) return { options: { kind: 'module', strip, cache: cacheFile, registry, forwarding } };
+  if (!dev) return { options: { kind: 'module', strip, cache: cacheFile, registry, forwarding, version: packageVersion() } };
   const addressFile = join(cacheDir, `${lane}.server.json`);
   const config = JSON.stringify({ root, registry, strip, forward: forward.map((entry) => entry.spelled) });
   const running = servers.get(addressFile);
@@ -291,7 +291,7 @@ const prepare = async (
     servers.set(addressFile, { config, started });
   }
   await servers.get(addressFile)!.started;
-  return { options: { kind: 'module', strip, cache: cacheFile, registry, forwarding, server: addressFile } };
+  return { options: { kind: 'module', strip, cache: cacheFile, registry, forwarding, server: addressFile, version: packageVersion() } };
 };
 
 /**
@@ -313,7 +313,7 @@ const asRules = (value: unknown): unknown[] => {
 };
 
 const extend = (base: NextConfigLike, options: LoaderOptions & { kind: 'module' }): NextConfigLike => {
-  const flag: LoaderOptions = { kind: 'flag', strip: options.strip };
+  const flag: LoaderOptions = { kind: 'flag', strip: options.strip, version: options.version };
   const moduleRule = { condition: { not: 'foreign' }, loaders: [{ loader: LOADER, options }] };
   const flagRule = { condition: { path: FLAG_PATH }, loaders: [{ loader: LOADER, options: flag }] };
   const existing = base.turbopack?.rules ?? {};

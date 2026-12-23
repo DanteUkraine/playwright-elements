@@ -283,12 +283,12 @@ test.describe('the loader', () => {
   test("swaps this package's lane flag for the lane's constant and leaves any other flag.js alone", async () => {
     const pkg = installed();
     const flag = join(pkg, 'lib', 'flag.js');
-    expect((await load(flag, 'original', { kind: 'flag', strip: true })).content).toBe(readFileSync(join(pkg, 'lib', 'flag.strip.js'), 'utf8'));
-    expect((await load(flag, 'original', { kind: 'flag', strip: false })).content).toBe(readFileSync(join(pkg, 'lib', 'flag.keep.js'), 'utf8'));
+    expect((await load(flag, 'original', { kind: 'flag', strip: true, version: '0.0.0' })).content).toBe(readFileSync(join(pkg, 'lib', 'flag.strip.js'), 'utf8'));
+    expect((await load(flag, 'original', { kind: 'flag', strip: false, version: '0.0.0' })).content).toBe(readFileSync(join(pkg, 'lib', 'flag.keep.js'), 'utf8'));
     const other = join(dirname(dirname(pkg)), 'other', 'lib', 'flag.js');
     mkdirSync(dirname(other), { recursive: true });
     writeFileSync(join(dirname(dirname(other)), 'package.json'), '{"name":"other"}');
-    expect(await load(other, 'original', { kind: 'flag', strip: true })).toEqual({ error: null, content: 'original', map: 'input-map' });
+    expect(await load(other, 'original', { kind: 'flag', strip: true, version: '0.0.0' })).toEqual({ error: null, content: 'original', map: 'input-map' });
   });
 
   test('applies the cached result to the analysed text, and refuses a module that changed during a build', async () => {
@@ -429,6 +429,10 @@ test('the registry option names the module refused: a registry written elsewhere
   // What Turbopack makes of it when a rule (`as`) or an import (`turbopackAs`) renames it.
   expect((await load('src/gen/ids.ts.js'))?.message).toMatch(/gen[\\/]ids\.ts\.js:1:1 \[MACRO_REGISTRY_IMPORT\]/);
   expect((await load('src/gen/ids.ts.gen.js'))?.message).toMatch(/gen[\\/]ids\.ts\.gen\.js:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+  // The package version is part of every rule's options, by which Turbopack keeps a loader's output between builds.
+  const { version } = JSON.parse(readFileSync(join(PKG_ROOT, 'package.json'), 'utf8')) as { version: string };
+  const rules = (await withTestIds({}, { root, registry: 'src/gen/ids.ts' })(BUILD, {})).turbopack!.rules!;
+  expect(ours(rules, '*.js').map((rule) => rule.loaders[0].options.version)).toEqual([version, version]);
   expect(await load('src/testIds/registry.generated.ts')).toBeNull();
   // Named without its extension, as an import names it: the module with `.ts` is the one refused.
   const bare = ours((await withTestIds({}, { root, registry: 'src/gen/ids' })(BUILD, {})).turbopack!.rules!, '*.ts')[0].loaders[0].options;

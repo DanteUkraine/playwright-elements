@@ -42,8 +42,10 @@ export type LoaderOptions =
       readonly forwarding: boolean;
       /** `next dev` only: the file that holds the address of the process that re-analyses an edit. */
       readonly server?: string;
+      /** This package's version: Turbopack keeps a loader's output between builds while its options are the same. */
+      readonly version: string;
     }
-  | { readonly kind: 'flag'; readonly strip: boolean };
+  | { readonly kind: 'flag'; readonly strip: boolean; readonly version: string };
 
 /** The address of the dev process that re-analyses an edited module. */
 export interface DevServerAddress {
