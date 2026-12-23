@@ -91,10 +91,15 @@ gone, so an opaque spread is the one thing left that could write the attribute:
 A module no tsconfig includes has no symbols to match, so it cannot tell a forwarder from
 another component. There, while `forward` names a component, every component tag is judged as a
 forwarder for its spreads, unless the module declares it as a function or a class (a function or
-class declaration, or a `const` whose value is a function or class expression) and binds that name
-no other way, in any scope: an import, a `require()`, a parameter, a copy, an ambient declaration
-(`declare function Link`), a member tag (`<ui.Link>`) and a name the module never binds are all
-judged so. An opaque spread on such a tag is `UNSAFE_SPREAD`,
+class declaration that is not exported, decorated or `declare`d, or a `const` whose value is a
+function or undecorated class expression) in a scope around the tag, and refers to that name
+nowhere else except as a JSX tag or in a type. Any other use of the name may hand the value on or
+replace it (an export, a copy, `observer(Link)`, a class's `extends (…)`, type arguments on the
+value, an assignment or loop target, `Link.displayName`, an import, a parameter), so a forward
+entry may name it. The rule reads names only: a value handed on without its name (`this` in a
+class, a function expression's own name, decorator metadata, the `type` of an element the tag
+creates) is not seen, so a forwarder that such a module hands on that way is not recognized there. A member tag (`<ui.Link>`), a declaration
+in another scope and a name the module never binds are judged so too. An opaque spread on such a tag is `UNSAFE_SPREAD`,
 wrapped or not, since `omitTestIdAttribute` is recognized by symbol as well. Add the module to a
 tsconfig and wrap the spread, or enumerate the props it passes. A stamp there is already
 `MACRO_OUT_OF_PROJECT`.

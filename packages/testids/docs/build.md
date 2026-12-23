@@ -237,7 +237,7 @@ two declaration sites, when a raw or hand-written attribute can reach a DOM elem
 spread on a plain lowercase tag (`<div>`, not `<motion.div>`), a stamped tag typed as tag names or,
 in a module a tsconfig includes, a component named in `forward` is not wrapped in
 `omitTestIdAttribute`, when, while `forward` names a component, an opaque spread sits on a
-component that a module no tsconfig includes does not declare as a function or class, when a
+component that a module no tsconfig includes does not declare and keep to itself, when a
 `forward` entry names a
 module or an export the project cannot resolve, or when an emitted
 chunk, the HTML entry, `public/` markup or a source map still carries the attribute name or a

@@ -386,7 +386,7 @@ test('an opaque spread on next/link in a module no tsconfig includes fails the b
   for (const bundler of ['turbopack', 'webpack'] as const) {
     const built = build(app.dir, bundler);
     expect(built.status, bundler).not.toBe(0);
-    expect(built.stderr + built.stdout, bundler).toMatch(/outside\/Outside\.tsx:4:\d+ \[UNSAFE_SPREAD\] Link is not a function or class this module declares/);
+    expect(built.stderr + built.stdout, bundler).toMatch(/outside\/Outside\.tsx:4:\d+ \[UNSAFE_SPREAD\] Link is not a component this module declares and keeps to itself/);
   }
   writeFileSync(outside, component('{...{ title: rest.title }}'));
   for (const bundler of ['turbopack', 'webpack'] as const) {
@@ -416,7 +416,7 @@ test("next build holds the JSX of a .js module to a .jsx module's rules with eit
   const link = (spread: string): string =>
     `import Link from 'next/link';\n\nexport function JsLink({ rest }) {\n  return <Link href="/other" ${spread}>Js</Link>;\n}\n`;
   const refused: Record<string, RegExp> = {
-    [link('{...rest}')]: /components\/JsLink\.js:4:\d+ \[UNSAFE_SPREAD\] Link is not a function or class this module declares/,
+    [link('{...rest}')]: /components\/JsLink\.js:4:\d+ \[UNSAFE_SPREAD\] Link is not a component this module declares and keeps to itself/,
     "export function JsLink() {\n  return <b {...testIdProps('home.js')}>Js</b>;\n}\n": /components\/JsLink\.js:2:\d+ \[MACRO_SCRIPT_MODULE\]/,
   };
   for (const [source, refusal] of Object.entries(refused)) {

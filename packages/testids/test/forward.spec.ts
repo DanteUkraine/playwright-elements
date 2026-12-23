@@ -344,7 +344,7 @@ test.describe('in a module no tsconfig includes, while the build names forwarder
   const codes = (body: string, forward?: 'unread'): string[] => outside(body, forward).map((diagnostic) => diagnostic.code);
   const spreadOn = (imports: string, tag: string): string => `${imports}\nexport const A = (rest: { href?: string }) => <${tag} {...rest} />;\n`;
 
-  test('an opaque spread on a tag the module does not declare as a function or class is refused, however the name is bound', () => {
+  test('an opaque spread on a tag the module does not declare in scope as a function or class, or refers to other than as a tag, is refused, however the name is bound or used', () => {
     const refused = {
       default: spreadOn("import Link from 'next/link';", 'Link'),
       named: spreadOn("import { type Props, NavLink } from '../src/ui';", 'NavLink'),
@@ -368,6 +368,35 @@ test.describe('in a module no tsconfig includes, while the build names forwarder
       shadowed: "function Local(props: object) { return <i />; }\nexport const A = (Local: any, rest: object) => <Local {...rest} />;\n",
       ambientFunction: spreadOn('declare function Local(props: object): any;', 'Local'),
       ambientClass: spreadOn('declare class Local { render(): any; }', 'Local'),
+      arrayAssign: spreadOn("function Local(props: object) { return <i />; }\n[Local] = [require('next/link').default];", 'Local'),
+      objectAssign: spreadOn("function Local(props: object) { return <i />; }\n({ default: Local } = require('next/link'));", 'Local'),
+      shorthandAssign: spreadOn("function Local(props: object) { return <i />; }\n({ Local } = require('../src/ui'));", 'Local'),
+      parenthesisedAssign: spreadOn("function Local(props: object) { return <i />; }\n(Local) = require('next/link').default;", 'Local'),
+      assertedAssign: spreadOn("function Local(props: object) { return <i />; }\n(Local as any) = require('next/link').default;", 'Local'),
+      nonNullAssign: spreadOn("function Local(props: object) { return <i />; }\nLocal! = require('next/link').default;", 'Local'),
+      forOf: spreadOn("function Local(props: object) { return <i />; }\nfor (Local of [require('next/link').default]) {}", 'Local'),
+      forIn: spreadOn('function Local(props: object) { return <i />; }\nfor (Local in {}) {}', 'Local'),
+      declareGlobal: spreadOn('declare global {\n  function Local(props: object): any;\n}', 'Local'),
+      declareNamespace: spreadOn('declare namespace Kit {\n  function Local(props: object): any;\n}', 'Local'),
+      nestedFunction: spreadOn('export function wrap() {\n  function Local(props: object) { return <i />; }\n  return Local;\n}', 'Local'),
+      block: spreadOn('{\n  function Local(props: object) { return <i />; }\n}', 'Local'),
+      decoratedExpression: spreadOn('declare function swap(target: any): any;\nconst Local = @swap class { render() { return null; } };', 'Local'),
+      decorated: spreadOn('declare function swap(target: any): any;\n@swap class Local { render() { return null; } }', 'Local'),
+      exportedFunction: spreadOn('export function Local(props: object) { return <i />; }', 'Local'),
+      exportedConst: spreadOn('export const Local = (props: object) => <i />;', 'Local'),
+      exportedLater: spreadOn('function Local(props: object) { return <i />; }\nexport { Local };', 'Local'),
+      exportedRenamed: spreadOn('function Local(props: object) { return <i />; }\nexport { Local as Link };', 'Local'),
+      exportedDefault: spreadOn('export default function Local(props: object) { return <i />; }', 'Local'),
+      exportedDefaultName: spreadOn('function Local(props: object) { return <i />; }\nexport default Local;', 'Local'),
+      exportedCopy: spreadOn('function Local(props: object) { return <i />; }\nexport const NavLink = Local;', 'Local'),
+      exportedThroughCopy: spreadOn('function Local(props: object) { return <i />; }\nconst NavLink = Local;\nexport { NavLink };', 'Local'),
+      exportedWrapped: spreadOn('declare function observer<T>(component: T): T;\nfunction Local(props: object) { return <i />; }\nexport default observer(Local);', 'Local'),
+      exportedHolder: spreadOn('function Local(props: object) { return <i />; }\nexport const ui = { Local };', 'Local'),
+      spreadAssign: spreadOn("function Local(props: object) { return <i />; }\n({ ...Local } = require('next/link').default);", 'Local'),
+      inExtendsClause: spreadOn('function Local(props: object) { return <i />; }\nexport let NavLink: typeof Local;\nexport class Holder extends ((NavLink = Local), Object) {}', 'Local'),
+      instantiationExport: spreadOn('function Local<T>(props: object) { return <i />; }\nexport const NavLink = Local<object>;', 'Local'),
+      displayName: spreadOn("function Local(props: object) { return <i />; }\nLocal.displayName = 'Local';", 'Local'),
+      awaitUsing: spreadOn('await using Local = (props: object) => <i />;', 'Local'),
       importedBesideNested: spreadOn("import Local from 'next/link';\nexport function wrap() {\n  function Local(props: object) { return <i />; }\n  return Local;\n}", 'Local'),
     };
     expect(Object.fromEntries(Object.entries(refused).map(([name, body]) => [name, codes(body, 'unread')]))).toEqual(
@@ -379,12 +408,12 @@ test.describe('in a module no tsconfig includes, while the build names forwarder
     const [refusal] = outside(spreadOn("import Link from 'next/link';", 'Link'), 'unread');
     expect(refusal.location).toBe('/virtual/outside/Outside.tsx:2:57');
     expect(refusal.message).toMatch(
-      /^Link is not a function or class this module declares, and the module is outside every tsconfig the build analyzed, so whether it is a component named in `forward` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's "data-testid"\. /,
+      /^Link is not a component this module declares and keeps to itself, and the module is outside every tsconfig the build analyzed, so whether it is a component named in `forward` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's "data-testid"\. /,
     );
     expect(refusal.message).toContain('Enumerate the props the element needs ({...{ id: props.id }}), or add "Outside.tsx" to the "include" of a tsconfig');
   });
 
-  test('a component the module declares as a function or class, bound no other way, and a spread it can read are judged as in an analysed module', () => {
+  test('a component the module declares in scope as a function or class and refers to only as a tag (or in a type), and a spread it can read, are judged as in an analysed module', () => {
     const judged = {
       functionDeclaration: spreadOn('function Local(props: object) { return <i />; }', 'Local'),
       classDeclaration: spreadOn('class Local { render() { return null; } }', 'Local'),
@@ -392,6 +421,13 @@ test.describe('in a module no tsconfig includes, while the build names forwarder
       parenthesised: spreadOn('const Local = ((props: object) => <i />);', 'Local'),
       constFunction: spreadOn('const Local = function (props: object) { return <i />; };', 'Local'),
       constClass: spreadOn('const Local = class { render() { return null; } };', 'Local'),
+      recursive: 'function Local(props: { depth: number }): any { return props.depth ? <Local depth={props.depth - 1} /> : <i />; }\nexport const A = (rest: { depth: number }) => <Local {...rest} />;\n',
+      sameNameNotAValue: spreadOn(
+        'function Local(props: object) { return <i />; }\nexport const sizes = { Local: 1 };\nexport const size = sizes.Local;\nexport class Box { Local = 1; }\nexport function loop<Local>() { Local: for (;;) { break Local; } }\nexport const T = () => <i Local="x" />;',
+        'Local',
+      ),
+      typeOnlyUse: spreadOn('function Local(props: object) { return <i />; }\nexport type LocalProps = Parameters<typeof Local>[0];', 'Local'),
+      declaredInScope: 'export const A = (rest: object) => {\n  function Local(props: object) { return <i />; }\n  return <Local {...rest} />;\n};\n',
       mergedNamespace: spreadOn('function Local(props: object) { return <i />; }\nnamespace Local { export const size = 1; }', 'Local'),
       enumerated: "import Link from 'next/link';\nexport const A = (rest: { href?: string }) => <Link {...{ href: rest.href }} />;\n",
     };
@@ -471,7 +507,7 @@ test('every adapter judges a module no tsconfig includes by its forward entries:
   });
   const outside = join(dir, 'outside', 'Outside.tsx');
   const code = readFileSync(outside, 'utf8');
-  const refusal = /outside[\\/]Outside\.tsx:2:\d+ \[UNSAFE_SPREAD\] NavLink is not a function or class this module declares/;
+  const refusal = /outside[\\/]Outside\.tsx:2:\d+ \[UNSAFE_SPREAD\] NavLink is not a component this module declares and keeps to itself/;
   const lib = (path: string) => require(join(__dirname, '..', 'lib', path));
 
   const { testIdsPlugin: esbuildPlugin } = lib('esbuild/index.js') as typeof import('../lib/esbuild/index');
