@@ -54,8 +54,9 @@ icon button. Name it in `forward` as `<module>#<export>`, in the build plugin an
 ```
 
 The entry is resolved the way an import written beside the project's `tsconfig.json` is (a
-`paths` alias works), wherever the bundler runs from, so the plugin and the generator read the
-same entries. The component is matched by symbol, through imports, re-exports and a `const`
+`paths` alias works, and the entry needs no extension), wherever the bundler runs from, so the
+plugin and the generator read the same entries. Under `node16` or `nodenext`, a package that gives
+ESM and CommonJS modules a declaration each is matched by either. The component is matched by symbol, through imports, re-exports and a `const`
 that copies it (behind a cast or type arguments too, `const About = Link<'/about'>`), and by type:
 a tag whose type is, as TypeScript represents it, the type of the entry or of a `const` it copies
 (for one typed as a union, any member of it), or a union that includes one of these. A `let`

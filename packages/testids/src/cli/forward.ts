@@ -144,26 +144,16 @@ export function resolveForwardEntries(
   const sourceFileOf = (file: string): import('typescript').SourceFile | undefined =>
     program.getSourceFile(file) ??
     (byKey ??= new Map(program.getSourceFiles().map((sourceFile) => [pathKey(sourceFile.fileName), sourceFile]))).get(pathKey(file));
-  for (const entry of entries) {
-    const resolved = ts.resolveModuleName(entry.module, containing, program.getCompilerOptions(), ts.sys).resolvedModule;
-    if (!resolved) {
-      outcomes.set(entry.spelled, 'unresolved');
-      continue;
-    }
-    const sourceFile = sourceFileOf(resolved.resolvedFileName);
+  /** Registers the entry's export of one resolved module as the component. */
+  const outcomeOf = (entry: ForwardEntry, file: string): Outcome => {
+    const sourceFile = sourceFileOf(file);
     const moduleSymbol = sourceFile ? checker.getSymbolAtLocation(sourceFile) : undefined;
-    if (!sourceFile || !moduleSymbol) {
-      outcomes.set(entry.spelled, 'not-in-program');
-      continue;
-    }
+    if (!sourceFile || !moduleSymbol) return 'not-in-program';
     const exported =
       checker.tryGetMemberInModuleExports(entry.name, moduleSymbol) ??
       // `import X from` an `export =` module binds the assigned value.
       (entry.name === 'default' ? moduleSymbol.exports?.get(ts.escapeLeadingUnderscores('export=')) : undefined);
-    if (!exported) {
-      outcomes.set(entry.spelled, 'no-export');
-      continue;
-    }
+    if (!exported) return 'no-export';
     const target = final(exported);
     targets.add(target);
     // The entry's own type, and that of each `const` it copies on the way (`export const Link: FC<LinkProps> = NextLink`).
@@ -176,7 +166,17 @@ export function resolveForwardEntries(
       // TypeScript flattens a union that includes this one, and may reduce a member away: each member counts alone.
       if (type.isUnion()) for (const member of type.types) if (member.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) targetTypes.add(member);
     }
-    outcomes.set(entry.spelled, 'resolved');
+    return 'resolved';
+  };
+  const resolve = (entry: ForwardEntry, mode: typeof ts.ModuleKind.ESNext | undefined): string | undefined =>
+    ts.resolveModuleName(entry.module, containing, program.getCompilerOptions(), ts.sys, undefined, undefined, mode).resolvedModule?.resolvedFileName;
+  for (const entry of entries) {
+    const file = resolve(entry, undefined);
+    let outcome: Outcome = file === undefined ? 'unresolved' : outcomeOf(entry, file);
+    // Under node16 and nodenext a package can give ESM modules a declaration of their own: where the program has it with the export, it is the component too.
+    const esm = resolve(entry, ts.ModuleKind.ESNext);
+    if (esm !== undefined && esm !== file && outcomeOf(entry, esm) === 'resolved') outcome = 'resolved';
+    outcomes.set(entry.spelled, outcome);
   }
   /**
    * A tag whose type is, as TypeScript represents it, a declared component's

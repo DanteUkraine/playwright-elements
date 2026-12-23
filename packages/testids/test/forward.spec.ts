@@ -293,6 +293,51 @@ test.describe('a stamp on a declared forwarding component', () => {
     const file = join(link, 'App.tsx');
     expect(analyzeStamps(ts, program.getSourceFile(file)!, program.getTypeChecker(), file, 'data-testid', resolution.matches).diagnostics).toEqual([]);
   });
+
+  test('matches a package with ESM and CommonJS types by either declaration under nodenext, and keeps the outcome an entry had without the ESM one', () => {
+    const declaration = 'export declare const Link: (props: Record<string, unknown>) => null;\n';
+    const stamp = (from: string) => `import { Link } from '${from}';\nexport const A = () => <Link {...testIdProps('nav.home')} />;`;
+    const judged = (files: Record<string, string>, roots: string[], entry: string, options: ts.CompilerOptions = { module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext }): { outcome?: string; codes: string[] } => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-forward-dual-')));
+      dirs.push(dir);
+      write(dir, {
+        'node_modules/dual/package.json': JSON.stringify({ name: 'dual', exports: { '.': { import: { types: './index.d.mts' }, require: { types: './index.d.cts' } } } }),
+        'node_modules/dual/index.d.mts': declaration,
+        'node_modules/dual/index.d.cts': declaration,
+        ...files,
+      });
+      const program = programOf(dir, Object.fromEntries(roots.map((root) => [root, files[root]])), options);
+      const resolved = resolveForwardEntries(ts, program, dir, parseForwardEntries([entry]).entries);
+      const codes = roots.flatMap((root) => {
+        const file = join(dir, root);
+        return analyzeStamps(ts, program.getSourceFile(file)!, program.getTypeChecker(), file, 'data-testid', resolved.matches).diagnostics.map((diagnostic) => diagnostic.code);
+      });
+      return { outcome: resolved.outcomes.get(entry), codes };
+    };
+    const accepted = { outcome: 'resolved', codes: [] };
+    const esm = JSON.stringify({ type: 'module' });
+    expect(judged({ 'package.json': esm, 'App.tsx': stamp('dual') }, ['App.tsx'], 'dual#Link')).toEqual(accepted);
+    expect(judged({ 'package.json': JSON.stringify({ type: 'commonjs' }), 'App.tsx': stamp('dual') }, ['App.tsx'], 'dual#Link')).toEqual(accepted);
+    // An app whose own package.json says otherwise than the root's, and modules of both kinds in one program.
+    expect(judged({ 'package.json': esm, 'web/package.json': '{}', 'web/App.tsx': stamp('dual') }, ['web/App.tsx'], 'dual#Link')).toEqual(accepted);
+    expect(judged({ 'package.json': esm, 'App.tsx': stamp('dual'), 'old/package.json': '{}', 'old/App.tsx': stamp('dual') }, ['App.tsx', 'old/App.tsx'], 'dual#Link')).toEqual(accepted);
+    // An entry spelled without the extension an ESM import needs, as the docs spell them.
+    expect(judged({ 'package.json': esm, 'ui/Link.tsx': LINK, 'App.tsx': stamp('./ui/Link.js') }, ['App.tsx'], './ui/Link#Link')).toEqual(accepted);
+    // An ESM declaration without the export, in a program that imports the package for another name: as without it, not this program's.
+    const asym = {
+      'node_modules/asym/package.json': JSON.stringify({ name: 'asym', exports: { '.': { import: { types: './index.d.mts' }, require: { types: './index.d.cts' } } } }),
+      'node_modules/asym/index.d.mts': 'export declare const Other: () => null;\n',
+      'node_modules/asym/index.d.cts': `${declaration}export declare const Other: () => null;\n`,
+    };
+    expect(judged({ 'package.json': esm, ...asym, 'App.tsx': "import { Other } from 'asym';\nexport const A = () => <Other />;" }, ['App.tsx'], 'asym#Link')).toEqual({ outcome: 'not-in-program', codes: [] });
+    // A package the project cannot import is unresolved, though an ESM resolution would reach it.
+    const esmOnly = {
+      'node_modules/eo/package.json': JSON.stringify({ name: 'eo', exports: { '.': { import: { types: './esm/index.d.ts' } } } }),
+      'node_modules/eo/esm/index.d.ts': declaration,
+    };
+    expect(judged({ ...esmOnly, 'App.tsx': 'export const A = () => null;' }, ['App.tsx'], 'eo#Lnik', { module: ts.ModuleKind.CommonJS, moduleResolution: ts.ModuleResolutionKind.Node10 }).outcome).toBe('unresolved');
+    expect(judged({ 'package.json': JSON.stringify({ type: 'commonjs' }), ...esmOnly, 'App.tsx': 'export const A = () => null;' }, ['App.tsx'], 'eo#Link').outcome).toBe('unresolved');
+  });
 });
 
 test.describe('UNRESOLVED_FORWARD', () => {
