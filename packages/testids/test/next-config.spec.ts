@@ -17,6 +17,7 @@ import testIdsLoader = require('../lib/next/loader');
 import { readTransformCache, writeJsonAtomic } from '../lib/next/cache';
 import { createDevProject } from '../lib/next/dev';
 import { analyzeMacroProject } from '../lib/vite/project';
+import { pathKey } from '../lib/vite/paths';
 
 const PKG_ROOT = resolve(__dirname, '..');
 const BUILD = 'phase-production-build';
@@ -709,7 +710,10 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     const dev = createDevProject(ts, root, '', [], () => false, seed);
     const edit = "export const B = () => <p {...testIdProps('a.saved')}>b</p>;\n";
     writeFileSync(join(root, 'b.tsx'), edit);
-    expect(dev.judge(join(root, 'b.tsx'), edit).diagnostics.map((diagnostic) => diagnostic.code)).toEqual(['DUPLICATE_PATH']);
+    // Keyed as the server keys a loader's module.
+    const judged = dev.judge(pathKey(join(root, 'b.tsx')), edit);
+    expect(judged.entry).toBeDefined();
+    expect(judged.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(['DUPLICATE_PATH']);
   });
 
   test('a module refused for an import that does not resolve is judged again with the same text, and passes once the file exists', () => {
@@ -717,10 +721,13 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     const dev = createDevProject(ts, root, '', [], () => false, analyzeMacroProject(ts, root, '', []));
     const page = "import type { RowId } from './row-id';\nexport const Row = ({ rowId }: { rowId: RowId }) => <li {...testIdProps('watchlist.row', rowId)}>x</li>;\n";
     writeFileSync(join(root, 'page.tsx'), page);
-    expect(dev.judge(join(root, 'page.tsx'), page).diagnostics.map((diagnostic) => diagnostic.code)).toEqual(['MACRO_KEY_TYPE']);
+    const file = pathKey(join(root, 'page.tsx'));
+    expect(dev.judge(file, page).diagnostics.map((diagnostic) => diagnostic.code)).toEqual(['MACRO_KEY_TYPE']);
     writeFileSync(join(root, 'row-id.ts'), 'export type RowId = string;\n');
     // webpack builds a module that failed again at each compilation, with the text it has.
-    expect(dev.judge(join(root, 'page.tsx'), page).diagnostics).toEqual([]);
+    const again = dev.judge(file, page);
+    expect(again.entry).toBeDefined();
+    expect(again.diagnostics).toEqual([]);
   });
 
   test('the dev process reads what Next.js writes under its dist directory, as the build does, and judges none of it', () => {
@@ -732,11 +739,14 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     writeFileSync(join(root, '.next', 'types', 'row.tsx'), "declare global { type RowId = string }\nexport const r = <i {...testIdProps('watchlist.row')} />;\n");
     const page = "export const Row = ({ rowId }: { rowId: RowId }) => <li {...testIdProps('watchlist.row', rowId)}>x</li>;\n";
     writeFileSync(join(root, 'page.tsx'), page);
-    const skip = (file: string): boolean => file.startsWith(`${join(root, '.next')}/`) || file.startsWith(`${join(root, '.next')}\\`);
+    const dist = `${pathKey(join(root, '.next'))}/`;
+    const skip = (file: string): boolean => pathKey(file).startsWith(dist);
     const seed = analyzeMacroProject(ts, root, '', [], skip);
     expect(seed.diagnostics).toEqual([]);
     const dev = createDevProject(ts, root, '', [], skip, seed);
-    expect(dev.judge(join(root, 'page.tsx'), page).diagnostics).toEqual([]);
+    const judged = dev.judge(pathKey(join(root, 'page.tsx')), page);
+    expect(judged.entry).toBeDefined();
+    expect(judged.diagnostics).toEqual([]);
   });
 
   test('two dist directories in one process get a server each, at the address each loader reads', async () => {
