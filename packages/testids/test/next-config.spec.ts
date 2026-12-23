@@ -316,7 +316,28 @@ test.describe('the loader', () => {
     expect(plain).toEqual({ error: null, content: 'export const A = 1;\n', map: 'input-map' });
   });
 
-  test('refuses a project module Turbopack named anew, and judges a renamed module under node_modules as before', async () => {
+  test('passes a module under node_modules that no tsconfig lists through without asking the dev process, and judges one a tsconfig lists', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    const template = join(root, 'node_modules', 'next', 'dist', 'esm', 'build', 'templates', 'app-page.js');
+    mkdirSync(dirname(template), { recursive: true });
+    writeFileSync(template, 'export const a = 1;\n');
+    // An address no dev process wrote: a module that asked would fail.
+    const options = { kind: 'module', strip: false, cache: join(root, 'none.json'), registry: '', forwarding: false, version: '0.0.0', server: join(root, 'none.server.json') };
+    expect(await load(template, 'export const a = 1;\n', options)).toEqual({ error: null, content: 'export const a = 1;\n', map: 'input-map' });
+    expect((await load(join(root, 'page.tsx'), PAGE, options)).error?.message).toMatch(/left no address in \S+none\.server\.json: restart next dev/);
+    // One a tsconfig lists by name is the project's: a text other than the analysed one is refused.
+    const listed = project({ 'page.tsx': PAGE, 'node_modules/acme/widget.ts': 'export const w = 1;\n' });
+    const tsconfig = JSON.parse(readFileSync(join(listed, 'tsconfig.json'), 'utf8')) as Record<string, unknown>;
+    writeFileSync(join(listed, 'tsconfig.json'), JSON.stringify({ ...tsconfig, files: ['node_modules/acme/widget.ts'] }));
+    const built = ours((await withTestIds({}, { root: listed })(BUILD, {})).turbopack!.rules!, '*.ts')[0].loaders[0].options;
+    const widget = join(listed, 'node_modules', 'acme', 'widget.ts');
+    expect(await load(widget, 'export const w = 1;\n', built)).toEqual({ error: null, content: 'export const w = 1;\n', map: 'input-map' });
+    expect((await load(widget, 'export const w = 2;\n', built)).error?.message).toMatch(/widget\.ts is not the text withTestIds analysed/);
+    // In next dev that text goes to the dev process, here one that left no address.
+    expect((await load(widget, 'export const w = 2;\n', { ...built, server: join(listed, 'none.server.json') })).error?.message).toMatch(/widget\.ts changed after next dev started/);
+  });
+
+  test('refuses a project module Turbopack named anew, and passes a renamed module under node_modules through as before', async () => {
     const root = project({ 'page.tsx': PAGE });
     const options = ours((await withTestIds({}, { root })(BUILD, {})).turbopack!.rules!, '*.tsx')[0].loaders[0].options;
     expect((await load(join(root, 'page.tsx.js'), PAGE, options)).error?.message).toMatch(/page\.tsx\.js is \S+page\.tsx named anew by Turbopack/);

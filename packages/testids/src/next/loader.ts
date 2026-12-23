@@ -82,9 +82,11 @@ const askDevProcess = (addressFile: string, file: string, code: string): Promise
     socket.on('error', (error) => reject(new Error(`[playwright-elements/testids] cannot reach the next dev process for ${file} (${error.message}): restart next dev`)));
   });
 
+const UNDER_NODE_MODULES = /[\\/]node_modules[\\/]/;
+
 /** A module of the project that the adapter's own rules read under its own name. */
 const isProjectModule = (path: string): boolean =>
-  MODULE_EXTENSIONS.some((extension) => path.endsWith(`.${extension}`)) && !/[\\/]node_modules[\\/]/.test(path);
+  MODULE_EXTENSIONS.some((extension) => path.endsWith(`.${extension}`)) && !UNDER_NODE_MODULES.test(path);
 
 const isFile = (path: string): boolean => {
   try {
@@ -137,6 +139,8 @@ function testIdsLoader(this: LoaderContext, source: string, inputMap?: unknown):
     if (cached.code === undefined) return done(null, source, inputMap);
     return done(null, cached.code, cached.map ?? undefined);
   }
+  // Unless the startup analysis read it, passed through unjudged, as the analysis passes it: Next.js's own templates and `transpilePackages` are not foreign to Turbopack.
+  if (!cached && UNDER_NODE_MODULES.test(file)) return done(null, source, inputMap);
   if (options.server) {
     askDevProcess(options.server, file, source).then(
       (result) => (result.errors.length ? done(failure(result.errors)) : done(null, result.code ?? source, result.code === null ? inputMap : result.map ?? undefined)),
