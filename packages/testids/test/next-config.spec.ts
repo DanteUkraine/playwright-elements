@@ -723,8 +723,8 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
         });
       }
     });
-    // The token holder is still served.
-    const edited = PAGE.replace('x</main>', 'y</main>');
+    // The token holder is still served, with an edit of 2 MiB: the cap is far above an edit's size.
+    const edited = `${PAGE.replace('x</main>', 'y</main>')}\n// ${'x'.repeat(2 * 1024 * 1024)}\n`;
     writeFileSync(join(root, 'page.tsx'), edited);
     expect((await load(join(root, 'page.tsx'), edited, options)).error).toBeNull();
   });
