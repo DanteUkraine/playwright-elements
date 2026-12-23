@@ -10,10 +10,11 @@
  */
 
 import { connect } from 'node:net';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { extname } from 'node:path';
 import { registryBundled, type Diagnostic } from '../cli/diagnostics';
 import { flagVariant, isOwnPackageFile, pathKey } from '../vite/paths';
-import { hashText, readJson, readTransformCache, type DevServerAddress, type LoaderOptions } from './cache';
+import { MODULE_EXTENSIONS, hashText, readJson, readTransformCache, type DevServerAddress, type LoaderOptions } from './cache';
 
 interface LoaderContext {
   readonly resourcePath: string;
@@ -81,6 +82,32 @@ const askDevProcess = (addressFile: string, file: string, code: string): Promise
     socket.on('error', (error) => reject(new Error(`[playwright-elements/testids] cannot reach the next dev process for ${file} (${error.message}): restart next dev`)));
   });
 
+/** A module of the project that the adapter's own rules read under its own name. */
+const isProjectModule = (path: string): boolean =>
+  MODULE_EXTENSIONS.some((extension) => path.endsWith(`.${extension}`)) && !/[\\/]node_modules[\\/]/.test(path);
+
+const isFile = (path: string): boolean => {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The file Turbopack named a module from (`as: '*.js'` on a rule, or `turbopackAs` on an import,
+ * makes `ids.ts` the module `ids.ts.js`, or `ids.ts.gen.js`): a path that names no file, made of
+ * a file's path and more extensions.
+ */
+const renamedFrom = (path: string): string | undefined => {
+  if (existsSync(path)) return undefined;
+  for (let stem = path; extname(stem) !== ''; ) {
+    stem = stem.slice(0, -extname(stem).length);
+    if (isFile(stem)) return stem;
+  }
+  return undefined;
+};
+
 function testIdsLoader(this: LoaderContext, source: string, inputMap?: unknown): void {
   const done = this.async();
   const options = this.getOptions();
@@ -94,7 +121,17 @@ function testIdsLoader(this: LoaderContext, source: string, inputMap?: unknown):
   // This package's own modules (a workspace link puts them outside node_modules).
   if (isOwnPackageFile(file)) return done(null, source, inputMap);
   // The option may name the module without its extension, as an import names it.
-  if (file === options.registry || file === `${options.registry}.ts` || file === `${options.registry}.tsx`) return done(failure([registryBundled(file)]));
+  const isRegistry = (key: string): boolean => key === options.registry || key === `${options.registry}.ts` || key === `${options.registry}.tsx`;
+  const renamed = renamedFrom(this.resourcePath);
+  if (isRegistry(file) || (renamed !== undefined && isRegistry(pathKey(renamed)))) return done(failure([registryBundled(file)]));
+  // Under a new name a module is read again (what the adapter wrote first would be opaque spreads), or read first by another loader.
+  if (renamed !== undefined && isProjectModule(renamed)) {
+    return done(
+      new Error(
+        `[playwright-elements/testids] ${file} is ${renamed} named anew by Turbopack (a rule's \`as\`, or \`turbopackAs\` on an import): withTestIds reads each module of the project once, under its own name, as it is on disk. Remove the rename`,
+      ),
+    );
+  }
   const cached = readTransformCache(options.cache)?.files[file];
   if (cached && cached.hash === hashText(source)) {
     if (cached.code === undefined) return done(null, source, inputMap);

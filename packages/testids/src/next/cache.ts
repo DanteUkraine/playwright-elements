@@ -53,6 +53,9 @@ export interface DevServerAddress {
   readonly answerWithinMs: number;
 }
 
+/** The modules the adapter's rules read under their own names. */
+export const MODULE_EXTENSIONS = ['tsx', 'ts', 'jsx', 'js', 'mts', 'cts', 'mjs', 'cjs'] as const;
+
 export const hashText = (text: string): string => createHash('sha256').update(text).digest('hex');
 
 /** Writes through a temporary file, so a reader never sees half a cache. */

@@ -42,7 +42,7 @@ import { resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { pathKey } from '../vite/paths';
 import { analyzeMacroProject, formatDiagnostics, type ProjectAnalysis } from '../vite/project';
-import { hashText, readJson, writeJsonAtomic, type CachedModule, type DevServerAddress, type LoaderOptions, type TransformCache } from './cache';
+import { MODULE_EXTENSIONS, hashText, readJson, writeJsonAtomic, type CachedModule, type DevServerAddress, type LoaderOptions, type TransformCache } from './cache';
 import { createDevProject } from './dev';
 import { transformModule } from './transform';
 
@@ -108,7 +108,7 @@ const PHASE_BUILD = 'phase-production-build';
 const PACKAGE = '@playwright-elements/testids';
 const LOADER = join(__dirname, 'loader.js');
 const DEFAULT_REGISTRY = 'src/testIds/registry.generated.ts';
-const MODULE_GLOBS = ['*.tsx', '*.ts', '*.jsx', '*.js', '*.mts', '*.cts', '*.mjs', '*.cjs'] as const;
+const MODULE_GLOBS = MODULE_EXTENSIONS.map((extension) => `*.${extension}`);
 const MODULE_TEST = /\.[cm]?[jt]sx?$/;
 const FOREIGN = /[\\/]node_modules[\\/]/;
 /** Any `lib/flag.js`: the loader keeps only this package's, by its manifest, wherever it is installed. */

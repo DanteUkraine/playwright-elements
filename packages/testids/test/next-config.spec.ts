@@ -314,6 +314,17 @@ test.describe('the loader', () => {
     expect(plain).toEqual({ error: null, content: 'export const A = 1;\n', map: 'input-map' });
   });
 
+  test('refuses a project module Turbopack named anew, and judges a renamed module under node_modules as before', async () => {
+    const root = project({ 'page.tsx': PAGE });
+    const options = ours((await withTestIds({}, { root })(BUILD, {})).turbopack!.rules!, '*.tsx')[0].loaders[0].options;
+    expect((await load(join(root, 'page.tsx.js'), PAGE, options)).error?.message).toMatch(/page\.tsx\.js is \S+page\.tsx named anew by Turbopack/);
+    // Next.js's own templates are not `foreign` to Turbopack, so a project rule can rename them too.
+    const template = join(root, 'node_modules', 'next', 'dist', 'esm', 'build', 'templates', 'app-page-runtime.js');
+    mkdirSync(dirname(template), { recursive: true });
+    writeFileSync(template, 'export const a = 1;\n');
+    expect(await load(`${template}.mjs`, 'export const a = 1;\n', options)).toEqual({ error: null, content: 'export const a = 1;\n', map: 'input-map' });
+  });
+
   test('holds the JSX of a .js module, which Next.js compiles, to a .jsx module\'s rules, and refuses a stamp there', async () => {
     const root = project({ 'page.tsx': PAGE, 'Link.tsx': 'export const Link = (props: Record<string, unknown>) => null;\n' });
     const options = ours((await withTestIds({}, { root, forward: ['./Link#Link'] })(BUILD, {})).turbopack!.rules!, '*.tsx')[0].loaders[0].options;
@@ -415,6 +426,9 @@ test('the registry option names the module refused: a registry written elsewhere
       testIdsLoader.call({ resourcePath: join(root, file), getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, 'export const ids = {};\n'),
     );
   expect((await load('src/gen/ids.ts'))?.message).toMatch(/gen[\\/]ids\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+  // What Turbopack makes of it when a rule (`as`) or an import (`turbopackAs`) renames it.
+  expect((await load('src/gen/ids.ts.js'))?.message).toMatch(/gen[\\/]ids\.ts\.js:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+  expect((await load('src/gen/ids.ts.gen.js'))?.message).toMatch(/gen[\\/]ids\.ts\.gen\.js:1:1 \[MACRO_REGISTRY_IMPORT\]/);
   expect(await load('src/testIds/registry.generated.ts')).toBeNull();
   // Named without its extension, as an import names it: the module with `.ts` is the one refused.
   const bare = ours((await withTestIds({}, { root, registry: 'src/gen/ids' })(BUILD, {})).turbopack!.rules!, '*.ts')[0].loaders[0].options;

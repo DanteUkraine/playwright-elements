@@ -205,7 +205,18 @@ On this lane the adapter:
 Its loader has to be the first to read a module: it applies the result for the text it analysed,
 and refuses a module another loader already rewrote. `withTestIds` puts its Turbopack rule first
 under each glob and appends its webpack rules, since webpack runs the pre-loaders it matched from
-the last rule to the first. The artifact scan and the runtime import
+the last rule to the first. Turbopack runs every rule that matches a module, in the order of the
+globs, so the project's rules under the adapter's globs now run before its rules under any other
+glob (`*.tsx` before `**/*.tsx`), whatever their order in the config. A rule that names its output
+anew (`as: '*.js'` makes `icon.svg` the module `icon.svg.js`) hands that output to the rules of the
+new name, the adapter's among them, which judge it as a module no tsconfig includes: an svg made a
+component builds when its loader emits calls (svgr's default Babel step), and is refused when it
+emits JSX that spreads its props on the element or writes the attribute. A rename of a module the
+adapter reads under its own name (`'*.tsx'` with `as: '*.js'`, or `turbopackAs` on an import) is
+refused in either lane, since the adapter reads each module of the project once, as it is on
+disk; leave those modules to Turbopack's own compiler. An import's own loader (`turbopackLoader`)
+runs before the adapter's, so a project module whose text it changes is refused as text the
+adapter did not analyse. The generated registry renamed either way is refused as the registry. The artifact scan and the runtime import
 audit are Vite's alone, as on Lane C: check the build output the way that section shows.
 
 ## Environment variables

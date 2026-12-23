@@ -368,6 +368,29 @@ test('a computed import that reaches the generated registry fails the build on t
   }
 });
 
+test("under Turbopack's `as`, a rule that renames the project's own modules is refused in either lane, and another rule's renamed output is judged as a module no tsconfig includes: an svg made a component with calls builds, one whose JSX spreads its props or carries the attribute is refused", () => {
+  test.setTimeout(480_000);
+  const app = prepareNextFixture('next-renamed');
+  apps.push(app);
+  const built = build(app.dir, 'turbopack');
+  expect(built.status, built.stderr + built.stdout).toBe(0);
+  const html = readFileSync(join(app.dir, '.next', 'server', 'app', 'index.html'), 'utf8');
+  expect(html).toContain('svg loader: ran');
+  expect(html).not.toContain('data-testid');
+  for (const lane of ['', 'on']) {
+    const renamed = build(app.dir, 'turbopack', { RENAME_PAGES: '1', PE_TESTIDS: lane });
+    expect(renamed.status, `PE_TESTIDS=${lane}`).not.toBe(0);
+    expect(renamed.stderr + renamed.stdout, `PE_TESTIDS=${lane}`).toMatch(/\.tsx\.js is \S+\.tsx named anew by Turbopack \(a rule's `as`/);
+  }
+  writeFileSync(join(app.dir, 'svg-loader.cjs'), 'module.exports = () => \'export default function Icon(props) { return <svg data-testid="raw" {...props} />; }\\n\';\n');
+  // Turbopack keeps a loader's output while the file it read is unchanged, whatever the loader became.
+  writeFileSync(join(app.dir, 'app', 'icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"/>\n');
+  const refused = build(app.dir, 'turbopack');
+  expect(refused.status).not.toBe(0);
+  expect(refused.stderr + refused.stdout).toMatch(/app\/icon\.svg\.js:1:\d+ \[RAW_ATTRIBUTE\]/);
+  expect(refused.stderr + refused.stdout).toMatch(/app\/icon\.svg\.js:1:\d+ \[UNSAFE_SPREAD\]/);
+});
+
 test('a stamp in a module no tsconfig includes fails the build', () => {
   const app = fixture();
   const tsconfig = join(app.dir, 'tsconfig.json');
