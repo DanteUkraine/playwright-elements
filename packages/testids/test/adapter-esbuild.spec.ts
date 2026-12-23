@@ -435,6 +435,17 @@ const outcomeOf = (bundle: Promise<unknown>): Promise<string> =>
     },
   );
 
+test('the registry option names the module whose import is refused: one written elsewhere is refused, and the default path is then an ordinary module', async () => {
+  const app = harness({ registry: 'src/gen/ids.ts' });
+  mkdirSync(join(app.dir, 'src', 'gen'), { recursive: true });
+  writeFileSync(join(app.dir, 'src', 'gen', 'ids.ts'), 'export const ids = {};\n');
+  writeFileSync(join(app.dir, 'src', 'elsewhere.ts'), "import { ids } from './gen/ids';\nexport const read = ids;\n");
+  writeFileSync(join(app.dir, 'src', 'default.ts'), "import { ids } from './testIds/registry.generated';\nexport const read = ids;\n");
+  await app.start();
+  await expect(app.load(join(app.dir, 'src', 'elsewhere.ts'))).rejects.toThrow(`${pathKey(join(app.dir, 'src', 'elsewhere.ts'))}:1:1 [MACRO_REGISTRY_IMPORT]`);
+  await expect(app.load(join(app.dir, 'src', 'default.ts'))).resolves.toBeDefined();
+});
+
 test('one plugin instance in two builds of two projects judges each module against its own build\'s registry', async () => {
   const plugin = testIdsPlugin();
   const first = harness({}, plugin);

@@ -407,6 +407,17 @@ test('the registry module is refused when the loader is handed it, however a mod
   expect(loaded?.message).toMatch(/registry\.generated\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
 });
 
+test('the registry option names the module refused: a registry written elsewhere is refused, and the default path is then an ordinary module', async () => {
+  const root = project({ 'page.tsx': PAGE, 'src/gen/ids.ts': 'export const ids = {};\n', 'src/testIds/registry.generated.ts': 'export const ids = {};\n' });
+  const options = ours((await withTestIds({}, { root, registry: 'src/gen/ids.ts' })(BUILD, {})).turbopack!.rules!, '*.ts')[0].loaders[0].options;
+  const load = (file: string) =>
+    new Promise<Error | null>((settle) =>
+      testIdsLoader.call({ resourcePath: join(root, file), getOptions: () => options as never, async: () => (error: Error | null) => settle(error) }, 'export const ids = {};\n'),
+    );
+  expect((await load('src/gen/ids.ts'))?.message).toMatch(/gen[\\/]ids\.ts:1:1 \[MACRO_REGISTRY_IMPORT\]/);
+  expect(await load('src/testIds/registry.generated.ts')).toBeNull();
+});
+
 test('the registry guard compares canonical paths: the registry of a project opened through a symlink is refused by either path', async () => {
   const real = project({ 'page.tsx': PAGE, 'src/testIds/registry.generated.ts': 'export const ids = {};\n' });
   const link = `${real}-link`;
