@@ -251,6 +251,18 @@ for (const bundler of ['turbopack', 'webpack'] as const) {
   });
 }
 
+test('a module saved with a byte-order mark builds with either bundler, its stamps stripped', () => {
+  test.setTimeout(240_000);
+  for (const bundler of ['turbopack', 'webpack'] as const) {
+    const app = fixture();
+    const lane = join(app.dir, 'components', 'Lane.tsx');
+    writeFileSync(lane, `\uFEFF${readFileSync(lane, 'utf8')}`);
+    const built = build(app.dir, bundler);
+    expect(built.status, `${bundler}\n${built.stderr}${built.stdout}`).toBe(0);
+    expect(artifacts(app.dir), bundler).not.toContain('pe1.');
+  }
+});
+
 test('a stamp that breaks a rule fails next build before a module compiles, with its coordinates', () => {
   const app = fixture();
   const page = join(app.dir, 'app', 'page.tsx');
