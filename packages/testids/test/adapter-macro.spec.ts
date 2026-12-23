@@ -87,6 +87,8 @@ const domOf = async (dir: string): Promise<string[]> => {
   try {
     const page = await browser.newPage();
     await page.goto(`http://127.0.0.1:${port}/`);
+    // The app renders after load: read the DOM once it has, so an empty read means no IDs, not no app.
+    await page.locator('#root > *').first().waitFor({ state: 'attached', timeout: 10_000 });
     return await page.$$eval('[data-testid]', (nodes) =>
       nodes.map((node) => `${node.tagName.toLowerCase()}|${node.getAttribute('data-testid')}`).sort(),
     );
