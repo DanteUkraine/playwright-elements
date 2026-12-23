@@ -1988,7 +1988,7 @@ export function analyzeStamps(
         ? 'strip the reserved key with the verified helper ({...omitTestIdAttribute(props)} from @playwright-elements/testids/strippable - the adapter forces the removal in production and keeps the stamp in E2E)'
         : `add ${JSON.stringify(fileName.split(/[\\/]/).pop() ?? 'this file')} to the "include" of a tsconfig in the project: the verified helper {...omitTestIdAttribute(props)} is recognized only in a module the build analyzed`;
       const judged = unread
-        ? `${unread.getText(sourceFile)} is not a component this module declares and keeps to itself, and the module is outside every tsconfig the build analyzed, so whether it is a component named in \`forward\` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's ${JSON.stringify(attribute)}. `
+        ? `${unread.getText(sourceFile)} is not a component this module declares and names only as a JSX tag or in a type, and the module is outside every tsconfig the build analyzed, so whether it is a component named in \`forward\` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's ${JSON.stringify(attribute)}. `
         : '';
       error('UNSAFE_SPREAD', verdict.node, `${judged}${what}. Enumerate the props the element needs ({...{ id: props.id }}), or ${helper}`);
     }

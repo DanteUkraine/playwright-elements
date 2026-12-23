@@ -408,7 +408,7 @@ test.describe('in a module no tsconfig includes, while the build names forwarder
     const [refusal] = outside(spreadOn("import Link from 'next/link';", 'Link'), 'unread');
     expect(refusal.location).toBe('/virtual/outside/Outside.tsx:2:57');
     expect(refusal.message).toMatch(
-      /^Link is not a component this module declares and keeps to itself, and the module is outside every tsconfig the build analyzed, so whether it is a component named in `forward` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's "data-testid"\. /,
+      /^Link is not a component this module declares and names only as a JSX tag or in a type, and the module is outside every tsconfig the build analyzed, so whether it is a component named in `forward` cannot be resolved: its spreads are judged as spreads on the element such a component renders, where a production build would ship a caller's "data-testid"\. /,
     );
     expect(refusal.message).toContain('Enumerate the props the element needs ({...{ id: props.id }}), or add "Outside.tsx" to the "include" of a tsconfig');
   });
@@ -507,7 +507,7 @@ test('every adapter judges a module no tsconfig includes by its forward entries:
   });
   const outside = join(dir, 'outside', 'Outside.tsx');
   const code = readFileSync(outside, 'utf8');
-  const refusal = /outside[\\/]Outside\.tsx:2:\d+ \[UNSAFE_SPREAD\] NavLink is not a component this module declares and keeps to itself/;
+  const refusal = /outside[\\/]Outside\.tsx:2:\d+ \[UNSAFE_SPREAD\] NavLink is not a component this module declares and names only as a JSX tag or in a type/;
   const lib = (path: string) => require(join(__dirname, '..', 'lib', path));
 
   const { testIdsPlugin: esbuildPlugin } = lib('esbuild/index.js') as typeof import('../lib/esbuild/index');
