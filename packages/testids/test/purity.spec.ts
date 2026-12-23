@@ -79,6 +79,7 @@ test('the manifest has no runtime dependencies and no deleted subpath', () => {
     './macro',
     './next',
     './package.json',
+    './rsbuild',
     './stamp',
     './strippable',
     './vite',
@@ -106,8 +107,12 @@ test('the webpack entry exports exactly TestIdsWebpackPlugin', () => {
   expect(lib('webpack/index.js')).toEqual(['TestIdsWebpackPlugin']);
 });
 
+test('the rsbuild entry exports exactly pluginTestIds', () => {
+  expect(lib('rsbuild/index.js')).toEqual(['pluginTestIds']);
+});
+
 test('the adapters and the loaders load alone and pull no bundler or framework module', () => {
-  for (const entry of ['vite/index.js', 'esbuild/index.js', 'next/index.js', 'next/loader.js', 'webpack/index.js', 'webpack/loader.js']) {
+  for (const entry of ['vite/index.js', 'esbuild/index.js', 'next/index.js', 'next/loader.js', 'webpack/index.js', 'webpack/loader.js', 'rsbuild/index.js']) {
     const loaded = execFileSync(
       process.execPath,
       [
@@ -115,7 +120,7 @@ test('the adapters and the loaders load alone and pull no bundler or framework m
         `const before = new Set(Object.keys(require.cache));
 require(${JSON.stringify(resolve(pkgRoot, 'lib', entry))});
 const added = Object.keys(require.cache).filter((m) => !before.has(m)).map((m) => m.replace(/\\\\/g, '/'));
-const bad = added.filter((m) => m.includes('node_modules/vite/') || m.includes('node_modules/esbuild/') || m.includes('node_modules/react/') || m.includes('node_modules/@vitejs') || m.includes('node_modules/next/') || m.includes('node_modules/webpack/'));
+const bad = added.filter((m) => m.includes('node_modules/vite/') || m.includes('node_modules/esbuild/') || m.includes('node_modules/react/') || m.includes('node_modules/@vitejs') || m.includes('node_modules/next/') || m.includes('node_modules/webpack/') || m.includes('node_modules/@rsbuild/') || m.includes('node_modules/@rspack/'));
 console.log(bad.join(','));`,
       ],
       { encoding: 'utf8', env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' } },
