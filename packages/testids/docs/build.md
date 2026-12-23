@@ -173,8 +173,11 @@ On this lane the adapter:
   read on POSIX (on Windows the file takes its directory's permissions). An edited module is
   analysed alone with the text the loader hands over; the other modules count as they are on disk,
   read again when their file changed and dropped when it is gone, and the project-wide rules (a
-  duplicate path) run over all of them. An edit is held to the same rules before it renders, in
-  0.3-0.6 s on a project of 2,000 modules after a first edit of 3-4 s; the first edit after many
+  duplicate path) run over all of them. An edit is held to the same rules before it renders
+  (measured once, outside Next.js, by judging edits of one module through this analysis alone on
+  one project of about 2,000 modules, with and without `forward`: 3.2-3.6 s for the first edit
+  and 0.6-1.0 s for each later one; that process held about 3.8 GB). The process that evaluated
+  the config does that work, and answers nothing else meanwhile; the first edit after many
   files changed on disk (a branch switch) reads each of them again, up to a whole-project pass.
   What is not judged in `next dev` is left to the next build: an edit back to the text the
   project started with is served from the cache, so a clash only that revert creates is not
