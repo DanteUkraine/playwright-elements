@@ -712,6 +712,17 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     expect(dev.judge(join(root, 'b.tsx'), edit).diagnostics.map((diagnostic) => diagnostic.code)).toEqual(['DUPLICATE_PATH']);
   });
 
+  test('a module refused for an import that does not resolve is judged again with the same text, and passes once the file exists', () => {
+    const root = project({ 'other.tsx': 'export const O = () => <p>o</p>;\n' });
+    const dev = createDevProject(ts, root, '', [], () => false, analyzeMacroProject(ts, root, '', []));
+    const page = "import type { RowId } from './row-id';\nexport const Row = ({ rowId }: { rowId: RowId }) => <li {...testIdProps('watchlist.row', rowId)}>x</li>;\n";
+    writeFileSync(join(root, 'page.tsx'), page);
+    expect(dev.judge(join(root, 'page.tsx'), page).diagnostics.map((diagnostic) => diagnostic.code)).toEqual(['MACRO_KEY_TYPE']);
+    writeFileSync(join(root, 'row-id.ts'), 'export type RowId = string;\n');
+    // webpack builds a module that failed again at each compilation, with the text it has.
+    expect(dev.judge(join(root, 'page.tsx'), page).diagnostics).toEqual([]);
+  });
+
   test('two dist directories in one process get a server each, at the address each loader reads', async () => {
     const root = project({ 'page.tsx': PAGE });
     const loaders: Record<string, unknown>[] = [];
