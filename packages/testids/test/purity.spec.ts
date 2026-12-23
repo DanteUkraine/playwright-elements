@@ -78,6 +78,7 @@ test('the manifest has no runtime dependencies and no deleted subpath', () => {
     './esbuild',
     './macro',
     './next',
+    './nuxt',
     './package.json',
     './rsbuild',
     './stamp',
@@ -111,8 +112,12 @@ test('the rsbuild entry exports exactly pluginTestIds', () => {
   expect(lib('rsbuild/index.js')).toEqual(['pluginTestIds']);
 });
 
+test('the nuxt entry exports exactly the module function (default + named)', () => {
+  expect(lib('nuxt/index.js')).toEqual(['default', 'testIdsNuxtModule']);
+});
+
 test('the adapters and the loaders load alone and pull no bundler or framework module', () => {
-  for (const entry of ['vite/index.js', 'esbuild/index.js', 'next/index.js', 'next/loader.js', 'webpack/index.js', 'webpack/loader.js', 'rsbuild/index.js']) {
+  for (const entry of ['vite/index.js', 'esbuild/index.js', 'next/index.js', 'next/loader.js', 'webpack/index.js', 'webpack/loader.js', 'rsbuild/index.js', 'nuxt/index.js']) {
     const loaded = execFileSync(
       process.execPath,
       [
@@ -120,7 +125,7 @@ test('the adapters and the loaders load alone and pull no bundler or framework m
         `const before = new Set(Object.keys(require.cache));
 require(${JSON.stringify(resolve(pkgRoot, 'lib', entry))});
 const added = Object.keys(require.cache).filter((m) => !before.has(m)).map((m) => m.replace(/\\\\/g, '/'));
-const bad = added.filter((m) => m.includes('node_modules/vite/') || m.includes('node_modules/esbuild/') || m.includes('node_modules/react/') || m.includes('node_modules/@vitejs') || m.includes('node_modules/next/') || m.includes('node_modules/webpack/') || m.includes('node_modules/@rsbuild/') || m.includes('node_modules/@rspack/'));
+const bad = added.filter((m) => m.includes('node_modules/vite/') || m.includes('node_modules/esbuild/') || m.includes('node_modules/react/') || m.includes('node_modules/@vitejs') || m.includes('node_modules/next/') || m.includes('node_modules/webpack/') || m.includes('node_modules/@rsbuild/') || m.includes('node_modules/@rspack/') || m.includes('node_modules/nuxt/') || m.includes('node_modules/@nuxt/'));
 console.log(bad.join(','));`,
       ],
       { encoding: 'utf8', env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' } },

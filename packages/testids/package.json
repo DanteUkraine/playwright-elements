@@ -45,6 +45,10 @@
       "types": "./lib/next/index.d.ts",
       "default": "./lib/next/index.js"
     },
+    "./nuxt": {
+      "types": "./lib/nuxt/index.d.ts",
+      "default": "./lib/nuxt/index.js"
+    },
     "./rsbuild": {
       "types": "./lib/rsbuild/index.d.ts",
       "default": "./lib/rsbuild/index.js"
