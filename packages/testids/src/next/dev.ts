@@ -120,7 +120,8 @@ export function createDevProject(
   const serviceOf = (entry: Held): import('typescript').LanguageService => {
     if (entry.service) return entry.service;
     const host: import('typescript').LanguageServiceHost = {
-      getScriptFileNames: () => [...entry.files.values()],
+      // The files the build's program has: what Next.js writes under its dist directory is read, not judged.
+      getScriptFileNames: () => [...entry.sub.files],
       getScriptVersion: (file) => (editing?.file === keyOf(file) ? editing.version : (versionOf(file) ?? 'missing')),
       getScriptSnapshot: (file) => {
         const text = editing?.file === keyOf(file) ? editing.text : ts.sys.readFile(file);

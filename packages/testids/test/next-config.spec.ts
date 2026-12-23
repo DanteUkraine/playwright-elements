@@ -723,6 +723,22 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     expect(dev.judge(join(root, 'page.tsx'), page).diagnostics).toEqual([]);
   });
 
+  test('the dev process reads what Next.js writes under its dist directory, as the build does, and judges none of it', () => {
+    const root = project({});
+    const tsconfig = JSON.parse(readFileSync(join(root, 'tsconfig.json'), 'utf8')) as { include: string[] };
+    writeFileSync(join(root, 'tsconfig.json'), JSON.stringify({ ...tsconfig, include: [...tsconfig.include, '.next/types/**/*.tsx'] }));
+    // A declaration only the dist directory holds, beside a stamp that would be a DUPLICATE_PATH of the edit's if it were read as a module.
+    mkdirSync(join(root, '.next', 'types'), { recursive: true });
+    writeFileSync(join(root, '.next', 'types', 'row.tsx'), "declare global { type RowId = string }\nexport const r = <i {...testIdProps('watchlist.row')} />;\n");
+    const page = "export const Row = ({ rowId }: { rowId: RowId }) => <li {...testIdProps('watchlist.row', rowId)}>x</li>;\n";
+    writeFileSync(join(root, 'page.tsx'), page);
+    const skip = (file: string): boolean => file.startsWith(`${join(root, '.next')}/`) || file.startsWith(`${join(root, '.next')}\\`);
+    const seed = analyzeMacroProject(ts, root, '', [], skip);
+    expect(seed.diagnostics).toEqual([]);
+    const dev = createDevProject(ts, root, '', [], skip, seed);
+    expect(dev.judge(join(root, 'page.tsx'), page).diagnostics).toEqual([]);
+  });
+
   test('two dist directories in one process get a server each, at the address each loader reads', async () => {
     const root = project({ 'page.tsx': PAGE });
     const loaders: Record<string, unknown>[] = [];
