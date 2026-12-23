@@ -145,7 +145,6 @@ interface Prepared {
 const servers = new Map<string, { readonly config: string; readonly started: Promise<() => void> }>();
 /** A module's text and path, JSON-encoded: far above any source file, far below what exhausts the process. */
 const MAX_REQUEST_CHARS = 64 * 1024 * 1024;
-const REQUEST_IDLE_MS = 60_000;
 /** Far above what judging one edited module takes: a loader that waits longer is waiting on a stuck process. */
 const ANSWER_WITHIN_MS = 120_000;
 
@@ -176,7 +175,8 @@ const serveEdits = (
     let data = '';
     let admitted = false;
     socket.setEncoding('utf8');
-    socket.setTimeout(REQUEST_IDLE_MS, () => socket.destroy());
+    // A request queued behind others is not read while they are judged: it is kept as long as its loader waits.
+    socket.setTimeout(ANSWER_WITHIN_MS, () => socket.destroy());
     socket.on('data', (chunk: string) => {
       data += chunk;
       if (!admitted) {

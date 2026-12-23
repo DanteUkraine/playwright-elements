@@ -730,7 +730,7 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
       socket.on('data', (chunk: Buffer) => answer.push(chunk));
       socket.on('error', () => undefined);
       await write(socket);
-      // The server's own check closes it, long before the 60 s idle close would.
+      // The server's own check closes it, long before the 120 s idle close would.
       await expect.poll(() => socket.destroyed, { timeout: 10_000 }).toBe(true);
       expect(Buffer.concat(answer).toString()).toBe('');
     };

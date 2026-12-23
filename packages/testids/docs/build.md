@@ -184,11 +184,17 @@ On this lane the adapter:
   and 0.6-1.0 s for each later one; that process held about 3.8 GB). The process that evaluated
   the config does that work, and answers nothing else meanwhile; the first edit after many
   files changed on disk (a branch switch) reads each of them again, up to a whole-project pass.
+  Each module handed over is judged on a program of its own (with its text on disk, on the same
+  project in several runs: a median of 0.25-0.6 s, up to 1.4 s). A loader waits up to 120 s for its
+  answer, the requests ahead of it included, and webpack hands over up to 100 modules at once, so
+  after a branch switch the last of them can outlast that wait even on a project of that size; the
+  loader then says to restart `next dev`, and the process started again reads the project afresh.
   What is not judged in `next dev` is left to the next build: an edit back to the text the
   project started with is served from the cache, so a clash only that revert creates is not
   reported, and a module whose own file did not change is not judged again (changing a key's type
-  in `types.ts` does not re-judge `Row.tsx`). A tsconfig edit takes full effect when `next dev`
-  restarts;
+  in `types.ts` does not re-judge `Row.tsx`). An import that did not resolve in such a module can
+  stay unresolved for the modules that read it until its file changes (`types.ts` re-exporting from
+  a file created later). A tsconfig edit takes full effect when `next dev` restarts;
 - swaps the package's lane flag for the lane's constant in the server and the browser bundle, and
   adds the package to `transpilePackages`: a Pages Router server would otherwise load it from
   `node_modules` and read the flag at run time;
