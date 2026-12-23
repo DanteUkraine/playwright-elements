@@ -20,6 +20,10 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./angular": {
+      "types": "./lib/angular/index.d.ts",
+      "default": "./lib/angular/index.js"
+    },
     "./strippable": {
       "types": "./lib/strippable.d.ts",
       "default": "./lib/strippable.js"
