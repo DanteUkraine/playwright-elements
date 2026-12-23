@@ -190,7 +190,11 @@ export function createDevProject(
     for (const stamp of seed.stamps) of(fileOf(stamp.location) ?? '').stamps.push(stamp);
     for (const diagnostic of seed.diagnostics) of(fileOf(diagnostic.location) ?? '').diagnostics.push(diagnostic);
     for (const entry of held.values()) {
-      for (const [key, file] of entry.files) of(key).version = versionOf(file);
+      for (const [key, file] of entry.files) {
+        // A file saved since the analysis read it is read again by the first edit.
+        const version = versionOf(file);
+        of(key).version = seed.modules.get(key)?.sourceFile.text === ts.sys.readFile(file) ? version : undefined;
+      }
     }
   }
   const placed = (file: string): Held | undefined => [...held.values()].find((entry) => entry.files.has(file));

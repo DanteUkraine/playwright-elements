@@ -15,6 +15,8 @@ import ts from 'typescript';
 import { withTestIds, type NextConfigLike, type WebpackConfigLike } from '../lib/next/index';
 import testIdsLoader = require('../lib/next/loader');
 import { readTransformCache, writeJsonAtomic } from '../lib/next/cache';
+import { createDevProject } from '../lib/next/dev';
+import { analyzeMacroProject } from '../lib/vite/project';
 
 const PKG_ROOT = resolve(__dirname, '..');
 const BUILD = 'phase-production-build';
@@ -677,6 +679,16 @@ test.describe('in next dev, an edited module goes to the process that evaluated 
     expect(result.error).toBeNull();
     expect(result.content).toContain("__peStampProps('nav.b')");
     await expect.poll(() => portClosed(replaced.port), { timeout: 10_000 }).toBe(true);
+  });
+
+  test('a module saved after the startup analysis read it is read again by the first edit, not judged by the stamps it had', () => {
+    const root = project({ 'a.tsx': "export const A = () => <main {...testIdProps('a.main')}>x</main>;\n", 'b.tsx': 'export const B = () => <p>b</p>;\n' });
+    const seed = analyzeMacroProject(ts, root, '', []);
+    writeFileSync(join(root, 'a.tsx'), "export const A = () => <main {...testIdProps('a.saved')}>x</main>;\n");
+    const dev = createDevProject(ts, root, '', [], () => false, seed);
+    const edit = "export const B = () => <p {...testIdProps('a.saved')}>b</p>;\n";
+    writeFileSync(join(root, 'b.tsx'), edit);
+    expect(dev.judge(join(root, 'b.tsx'), edit).diagnostics.map((diagnostic) => diagnostic.code)).toEqual(['DUPLICATE_PATH']);
   });
 
   test('two dist directories in one process get a server each, at the address each loader reads', async () => {
