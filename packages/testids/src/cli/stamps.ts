@@ -300,7 +300,7 @@ const declaredComponents = (ts: TsApi, sourceFile: SourceFile): ReadonlyMap<stri
 /**
  * True when a module no program read cannot show the tag is not a forwarder: no
  * symbol resolves there, so only a component the module declares in a scope
- * around the tag (see declaredComponents) is known to be another component. A
+ * around the tag (see declaredComponents) is taken for another component. A
  * member tag never is.
  */
 const isUnprovenTag = (ts: TsApi, sourceFile: SourceFile, tagName: import('typescript').JsxTagNameExpression): boolean => {
@@ -2030,7 +2030,7 @@ export function analyzeStamps(
     // package's component), so its spreads are judged here, as that element's.
     // A tag typed as tag names is judged so once it carries a stamp: 2.0.1 read
     // it as a component and refused the stamp, and an unstamped one keeps that.
-    // Where no forwarder can be resolved, every component the module does not declare and keep to itself may be one.
+    // Where no forwarder can be resolved, every component the module does not declare and name only as a tag may be one.
     const unread = forward === 'unread' && !isIntrinsicTag(ts, opening.tagName) && isUnprovenTag(ts, sourceFile, opening.tagName);
     const dom =
       isIntrinsicTag(ts, opening.tagName) ||

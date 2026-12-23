@@ -14,7 +14,7 @@ Two decisions, and they are independent:
 |---|---|---|
 | Vite | 8.4.1 (the pin) and 5.x (the floor, `adapter-vite-floor.spec.ts`, both lanes) | 5 and later; 6.x and 7.x are not run separately |
 | esbuild | 0.28.x, the adapter's own devDependency | not a dependency: the plugin is typed structurally and takes whatever esbuild you build with |
-| Next.js | 16.4.6, Turbopack and webpack, both lanes, an App Router and a Pages Router page, and `next dev` (`adapter-next.spec.ts`) | not a dependency: the config and the bundler hooks are typed structurally |
+| Next.js | 16.4.6, Turbopack and webpack, both lanes, an App Router and a Pages Router page, and `next dev` (`adapter-next.spec.ts`) | not a dependency, and the installed version is not checked: the config and the bundler hooks are typed structurally; other versions are not run |
 | TypeScript | 6.0.3, plus a spec that rejects 7 | peer range `>=5.0.0 <7.0.0` |
 
 The lanes are proved in a browser, not inferred: macro mode by building a three-component fixture
@@ -193,10 +193,14 @@ On this lane the adapter:
   adds the package to `transpilePackages`: a Pages Router server would otherwise load it from
   `node_modules` and read the flag at run time;
 - refuses a build that bundles the generated module (`MACRO_REGISTRY_IMPORT`) when the bundler hands
-  it to the loader, however the build reached it, and Next.js's import trace names the module that
-  brought it in. Whether an import brings it in is the bundler's call, not a rule the adapter
-  guesses: under `verbatimModuleSyntax` Turbopack keeps `import { type x }` and webpack drops it;
-- judges a module no tsconfig includes as `MACRO_OUT_OF_PROJECT`;
+  it to the loader under its own name or with extensions added to it (see below), and Next.js's
+  import trace names the module that brought it in; an inline request that turns the configured
+  loaders off (webpack's `!!raw-loader!…`) does not hand it over. Whether an import brings it in
+  is the bundler's call, not a rule the adapter guesses: under `verbatimModuleSyntax` Turbopack
+  keeps `import { type x }` and webpack drops it;
+- judges a module no tsconfig includes as `MACRO_OUT_OF_PROJECT`, except one under `node_modules`,
+  which it passes through unjudged as the Vite plugin does: a stamp in a package listed in
+  `transpilePackages` is neither stripped nor refused;
 - holds the JSX of a `.js`, `.mjs` or `.cjs` module, which Next.js compiles, to a `.jsx` module's
   rules, and refuses a stamp there (`MACRO_SCRIPT_MODULE`): `generate-registry` reads stamps from
   `.tsx` and `.jsx` modules only. The Vite and esbuild adapters read JSX in `.tsx` and `.jsx`
@@ -209,15 +213,24 @@ the last rule to the first. Turbopack runs every rule that matches a module, in 
 globs, so the project's rules under the adapter's globs now run before its rules under any other
 glob (`*.tsx` before `**/*.tsx`), whatever their order in the config. A rule that names its output
 anew (`as: '*.js'` makes `icon.svg` the module `icon.svg.js`) hands that output to the rules of the
-new name, the adapter's among them, which judge it as a module no tsconfig includes: an svg made a
-component builds when its loader emits calls (svgr's default Babel step), and is refused when it
-emits JSX that spreads its props on the element or writes the attribute. A rename of a module the
-adapter reads under its own name (`'*.tsx'` with `as: '*.js'`, or `turbopackAs` on an import) is
-refused in either lane, since the adapter reads each module of the project once, as it is on
-disk; leave those modules to Turbopack's own compiler. An import's own loader (`turbopackLoader`)
-runs before the adapter's, so a project module whose text it changes is refused as text the
-adapter did not analyse. The generated registry renamed either way is refused as the registry. The artifact scan and the runtime import
-audit are Vite's alone, as on Lane C: check the build output the way that section shows.
+new name, the adapter's among them. The adapter knows a rename by its path, one that names no file
+and is a file's path with extensions added. A project module it reads, renamed so (`'*.tsx'` with
+`as: '*.js'`, or `turbopackAs: '*.js'` or `'*.gen.js'` on an import), is refused in either lane,
+since the adapter reads each module of the project once, as it is on disk; leave those modules to
+Turbopack's own compiler. The generated registry renamed so is refused as the registry. Any other
+output its rules match is judged as a module no tsconfig includes: an svg made a component builds
+when its loader emits calls (svgr's default Babel step), and is refused when it emits JSX that
+spreads its props on the element or writes the attribute. So is a module renamed another way
+(`turbopackAs: 'gen-*.js'` or `'*-gen.js'`), which the adapter does not know as renamed: a stamp
+in it is refused, so is a project module's output from the adapter's first pass where it spreads
+a stamp (the keep lane) or the forwarding helper's call (either lane) on an element, and the
+registry is not refused. An output none of its rules match is not seen,
+the registry included: an import with `turbopackLoader` and `turbopackModuleType: 'raw'`, or a rule
+under another glob that sets `type` (`'*.svg'` with `type: 'ecmascript'`). An import's own loader
+(`turbopackLoader`) runs before the adapter's: `next build` refuses a project module whose text it
+changes as text the adapter did not analyse, while `next dev` judges that text as an edit. The
+artifact scan and the runtime import audit are Vite's alone, as on Lane C: check the build output
+the way that section shows.
 
 ## Environment variables
 
@@ -256,7 +269,7 @@ two declaration sites, when a raw or hand-written attribute can reach a DOM elem
 spread on a plain lowercase tag (`<div>`, not `<motion.div>`), a stamped tag typed as tag names or,
 in a module a tsconfig includes, a component named in `forward` is not wrapped in
 `omitTestIdAttribute`, when, while `forward` names a component, an opaque spread sits on a
-component that a module no tsconfig includes does not declare and keep to itself, when a
+component that a module no tsconfig includes does not declare and name only as a JSX tag or in a type, when a
 `forward` entry names a
 module or an export the project cannot resolve, or when an emitted
 chunk, the HTML entry, `public/` markup or a source map still carries the attribute name or a

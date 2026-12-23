@@ -25,25 +25,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.mjs` or `.cjs` module too, so the adapter holds that JSX to a `.jsx` module's rules and refuses
   a stamp there, the new `MACRO_SCRIPT_MODULE`: `generate-registry` reads stamps from `.tsx` and
   `.jsx` modules only. A module a Turbopack rule names anew with `as` (svgr's `*.svg` as `*.js`) is
-  judged as one no tsconfig includes; a rename of a module the adapter reads (a rule's `as`, or
-  `turbopackAs` on an import) is refused, and so is the generated registry renamed either way.
-  Built in CI with Next.js 16.4.6, both bundlers and both lanes, an App Router
-  and a Pages Router page, and `next dev`.
+  judged as one no tsconfig includes; a rename that adds extensions to the name of a project
+  module the adapter reads (a rule's `as`, or `turbopackAs` on an import) is refused, and so is
+  the generated registry renamed so. `registry` may omit the extension. Built in CI with Next.js
+  16.4.6, both bundlers and both lanes, an App Router and a Pages Router page, and `next dev`.
 - Forwarding components: `forward` on the Vite, esbuild and Next.js adapters and `--forward` on
   `generate-registry` name, as `<module>#<export>`, the components that pass a stamp on to the
   one element they render. A stamp on such a component is accepted; the component is matched by
   symbol, through imports, re-exports and a `const` that copies it, and by type identity, so
-  another component with the same name, whose type neither is nor includes the forwarder's, is
-  still `MACRO_NON_DOM`; one held under another type (`memo(Link)`, a prop typed `ElementType`) is
-  judged as any component. A relative entry is
+  another component with the same name and an unrelated type is still `MACRO_NON_DOM`; one held
+  under another type (`memo(Link)`, a `let` typed `any`) is judged as any component. A relative entry is
   resolved from the tsconfig's directory everywhere, so the plugins and the generator take the
   same entries. An entry the project cannot resolve is the new `UNRESOLVED_FORWARD`. In a module a
   tsconfig includes, every other spread on a forwarder is judged as one on a DOM element, with or
   without a stamp: an opaque one is `UNSAFE_SPREAD` until it goes through `omitTestIdAttribute`,
   because the component puts it on an element the analysis may never read. A module no tsconfig
   includes resolves no tag, so there, while `forward` names a component, an opaque spread on any
-  component the module does not declare and keep to itself (a function or class it refers
-  to only as a JSX tag or in a type) is `UNSAFE_SPREAD`, and the
+  component the module does not declare and name only as a JSX tag or in a type (a rule on
+  names: a value handed on without its name is not seen) is `UNSAFE_SPREAD`, and the
   refusal says to add the module to a tsconfig, where
   `omitTestIdAttribute` is recognized, or enumerate the props; without `forward` such a module is
   judged as 2.0.1 judged it.

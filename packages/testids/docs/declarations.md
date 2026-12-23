@@ -63,11 +63,12 @@ copy, a destructuring (`const { Link: L } = ui`), a holder typed `typeof Link`, 
 a class member or a default export of an expression keeps that type. Matching by type is identity,
 not assignability, so it cannot tell what a type means, only which type it is:
 - a binding typed otherwise is another component, and its spreads are judged as any component's,
-  as in 2.0.1: a wider type (`ElementType`, `ComponentType` when the forwarder's type is not one
-  of its members, a polymorphic `as` prop), another spelling of the same type (`FC<P>` and
-  `FunctionComponent<P>` are two types here), a type parameter (`C extends typeof Link`), the
-  narrower type of a type-argument copy when another binding holds it (`let L = About`), and `any`
-  that no `const` copy traces back;
+  as in 2.0.1: a wider type (`ElementType` or `ComponentType` when the forwarder's type is not one
+  of their members, a polymorphic `as` prop typed so), another spelling of the same type (`FC<P>`
+  and `FunctionComponent<P>` are two types here), a type parameter (`C extends typeof Link`), a
+  type narrowed at the tag (`'displayName' in L ? <L {...rest} /> : null`), the narrower type of a
+  type-argument copy when another binding holds it (`let L = About`), and `any` that no `const`
+  copy traces back;
 - a wrapper or higher-order component around it (`memo(Link)`, `next/dynamic`) and a class that
   extends it are other components too;
 - a value of the very same type is matched as the component, whatever it holds: a forwarder typed
