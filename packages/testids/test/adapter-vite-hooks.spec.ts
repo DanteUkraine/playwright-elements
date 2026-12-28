@@ -47,6 +47,8 @@ test.afterEach(() => {
 });
 
 const TSCONFIG = JSON.stringify({ compilerOptions: { jsx: 'preserve', strict: true, types: [] }, include: ['src'] });
+/** Resolves `@ids`, which without the mapping is no module at all. */
+const MAPPED = JSON.stringify({ compilerOptions: { jsx: 'preserve', strict: true, types: [], paths: { '@ids': ['./ids/index.ts'] } }, include: ['src'] });
 const plain = (name: string): string => `export const ${name} = () => <p />;\n`;
 const stamped = (name: string, path: string): string => `export const ${name} = () => <p {...testIdProps('${path}')} />;\n`;
 /** Only the checker of the program that owns the module can prove this key a string. */
@@ -55,6 +57,13 @@ const keyed = (name: string, path: string, type = 'string'): string =>
 
 /** A module without JSX that the plugin reads all the same, for the forwarding helper. */
 const FORWARDS = "import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nexport { omitTestIdAttribute };\n";
+
+/** What a test's mocks do on purpose: write the attribute, and forward whatever they are given. */
+const MOCKS = `import Link from 'some-router/link';
+export const Mock = (props) => <a data-testid="mock" {...props} />;
+export const Named = () => <a {...{ 'data-testid': 'named' }} />;
+export const Routed = (props) => <Link {...props} />;
+`;
 
 const write = (dir: string, files: Record<string, string>): void => {
   for (const [name, text] of Object.entries(files)) {
@@ -244,10 +253,83 @@ test('a module that arrives while the tsconfig is broken is refused for that rea
   const testFile = await app.load('src/Case.test.tsx').catch((error: Error) => error.message);
   expect(testFile).toContain('MACRO_OUT_OF_PROJECT');
   expect(testFile, 'no tsconfig, however whole, lets a test file declare a stamp').not.toContain('fix this tsconfig');
+  expect(testFile).toContain('A test file is never part of the project');
   expect(await app.load('src/Row.tsx'), 'a module the project held before').toContain('stampProps');
   expect(programs).toBe(1);
   write(app.dir, { 'tsconfig.json': TSCONFIG });
   expect(await app.load('src/Cell.tsx'), 'once the tsconfig is whole again').toContain('stampProps');
+});
+
+const CELL = "import type { Id } from './ids';\nexport const Cell = ({ id }: { id: Id }) => <p {...testIdProps('board.cell', id)} />;\n";
+const ID = (type: string): string => `export type Id = ${type};\n`;
+
+/** A module refused for what another file says, and the edit of that file alone that clears it. */
+const FIXED_ELSEWHERE: Record<string, { files: Record<string, string>; broken: Record<string, string>; code: string; fix: (dir: string) => void }> = {
+  'the type of its key is corrected where it is declared': {
+    files: { 'src/ids.ts': ID('string'), 'src/Cell.tsx': CELL },
+    broken: { 'src/ids.ts': ID('number'), 'src/Cell.tsx': `${CELL}export const two = 2;\n` },
+    code: 'MACRO_KEY_TYPE',
+    fix: (dir) => write(dir, { 'src/ids.ts': ID('string') }),
+  },
+  'the module that declared its path too is deleted': {
+    files: { 'src/Cell.tsx': stamped('Cell', 'board.cell') },
+    broken: { 'src/Copy.tsx': stamped('Copy', 'board.cell'), 'src/Cell.tsx': `${stamped('Cell', 'board.cell')}export const two = 2;\n` },
+    code: 'DUPLICATE_PATH',
+    fix: (dir) => rmSync(join(dir, 'src/Copy.tsx')),
+  },
+  'the module that declared its path too gives it up': {
+    files: { 'src/Cell.tsx': stamped('Cell', 'board.cell'), 'src/Row.tsx': stamped('Row', 'board.row') },
+    broken: { 'src/Cell.tsx': stamped('Cell', 'board.row') },
+    code: 'DUPLICATE_PATH',
+    fix: (dir) => write(dir, { 'src/Row.tsx': stamped('Row', 'board.line') }),
+  },
+  'the tsconfig maps the package its key comes from': {
+    files: { 'ids/index.ts': ID('string'), 'src/Cell.tsx': CELL.replace('./ids', '@ids'), 'tsconfig.json': MAPPED },
+    broken: { 'tsconfig.json': TSCONFIG, 'src/Cell.tsx': `${CELL.replace('./ids', '@ids')}export const two = 2;\n` },
+    code: 'MACRO_KEY_TYPE',
+    fix: (dir) => write(dir, { 'tsconfig.json': MAPPED }),
+  },
+  'an emptied tsconfig, which reads as one without options, is written again': {
+    files: { 'ids/index.ts': ID('string'), 'src/Cell.tsx': CELL.replace('./ids', '@ids'), 'src/Row.tsx': plain('Row'), 'tsconfig.json': MAPPED },
+    broken: { 'tsconfig.json': '', 'src/Cell.tsx': `${CELL.replace('./ids', '@ids')}export const two = 2;\n` },
+    code: 'MACRO_KEY_TYPE',
+    fix: (dir) => write(dir, { 'tsconfig.json': MAPPED }),
+  },
+};
+
+for (const [what, { files, broken, code, fix }] of Object.entries(FIXED_ELSEWHERE)) {
+  test(`a refused module is accepted once ${what}, its own text unchanged`, async () => {
+    const app = await start({ 'tsconfig.json': TSCONFIG, ...files });
+    write(app.dir, broken);
+    const refusal = new RegExp(`\\[${code}\\]`);
+    await expect(app.load('src/Cell.tsx')).rejects.toThrow(refusal);
+    expect(programs, 'the edit').toBe(2);
+    await expect(app.load('src/Cell.tsx'), 'asked again').rejects.toThrow(refusal);
+    expect(programs, 'nothing changed, so nothing is analysed again').toBe(2);
+    fix(app.dir);
+    expect(await app.load('src/Cell.tsx')).toContain('stampProps');
+    expect(programs).toBe(3);
+  });
+}
+
+test('a test file refused for a duplicate between two components is accepted once one of them is deleted', async () => {
+  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': stamped('Row', 'board.row'), 'src/Cell.tsx': plain('Cell'), 'src/Row.test.tsx': MOCKS });
+  expect(await app.load('src/Row.tsx')).toContain('stampProps');
+  write(app.dir, { 'src/Copy.tsx': stamped('Copy', 'board.row'), 'src/Cell.tsx': stamped('Cell', 'board.cell') });
+  expect(await app.load('src/Cell.tsx').catch((error: Error) => error.message)).toContain('DUPLICATE_PATH');
+  await expect(app.load('src/Row.test.tsx')).rejects.toThrow(/DUPLICATE_PATH/);
+  rmSync(join(app.dir, 'src/Copy.tsx'));
+  expect(await app.load('src/Row.test.tsx')).toBeUndefined();
+});
+
+test('a module a tsconfig lists but no program reads costs no analysis on each request', async () => {
+  const app = await start({
+    'tsconfig.json': JSON.stringify({ compilerOptions: { jsx: 'preserve', types: [] }, files: ['src/Row.tsx', 'src/Old.jsx'] }),
+    'src/Row.tsx': plain('Row'),
+    'src/Old.jsx': plain('Old'),
+  });
+  for (let request = 0; request < 3; request += 1) expect(await app.load('src/Old.jsx')).toBeUndefined();
+  expect(programs).toBe(1);
 });
 
 test('a build that starts on a broken tsconfig names it in the refusal', async () => {
@@ -328,13 +410,6 @@ test('a path declared behind a linked directory and outside it is still a duplic
   write(app.dir, { 'src/Row.tsx': stamped('Row', 'kit.icon') });
   expect(await app.load('src/Row.tsx'), 'the path the linked module gave up is free').toContain('kit.icon');
 });
-
-/** What a test's mocks do on purpose: write the attribute, and forward whatever they are given. */
-const MOCKS = `import Link from 'some-router/link';
-export const Mock = (props) => <a data-testid="mock" {...props} />;
-export const Named = () => <a {...{ 'data-testid': 'named' }} />;
-export const Routed = (props) => <Link {...props} />;
-`;
 
 test('a served test file may write the attribute and forward it: nothing it renders ships', async () => {
   const app = await start(

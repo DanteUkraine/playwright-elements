@@ -746,6 +746,11 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   };
 
 
+  /** What the tsconfigs said when the last analysis read them: the files of each project, and its options. */
+  let macroProjectShape = '';
+  const shapeOf = ({ projects }: ReturnType<typeof resolveProject>): string =>
+    JSON.stringify(projects.map(({ files, options }) => [files, options]));
+
   /**
    * Analyzes the whole project in macro mode: one program per referenced
    * subproject (the CLI's model), the stamps of every TSX file, and the
@@ -767,6 +772,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     macroFiles = new Map();
     macroProjectStamps = [];
     macroStampIndex = createStampIndex(macroProjectStamps);
+    macroProjectShape = shapeOf(project);
     const diagnostics: Diagnostic[] = [];
     const records: StampRecord[] = [];
     const forwardResolutions: ForwardResolution[] = [];
@@ -851,7 +857,9 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   const joinsProject = (file: string): boolean => {
     if (!tsModule || !isScannable(file, undefined)) return false;
     try {
-      return resolveProject(tsModule, root, undefined, undefined).files.some((listed) => pathKey(listed) === file);
+      const project = resolveProject(tsModule, root, undefined, undefined);
+      // A tsconfig can list what no program reads (a .jsx without allowJs): the same lists again add nothing.
+      return project.files.some((listed) => pathKey(listed) === file) && shapeOf(project) !== macroProjectShape;
     } catch {
       return false;
     }
@@ -860,6 +868,31 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   /** Whether another analysis would read a new text: not when only a plugin ahead of this one changed the module. */
   const changedOnDisk = (file: string, sourceFile: import('typescript').SourceFile): boolean =>
     tsModule?.sys.readFile(file) !== sourceFile.text;
+
+  /**
+   * Whether the project on disk is no longer the one the last analysis read: a
+   * tsconfig, or any source of its programs. Reads every source, so it is asked
+   * only before a refusal, which a change in ANOTHER file may have cleared.
+   */
+  const projectChanged = (): boolean => {
+    if (!tsModule) return false;
+    try {
+      if (shapeOf(resolveProject(tsModule, root, undefined, undefined)) !== macroProjectShape) return true;
+    } catch {
+      return false;
+    }
+    const programs = new Set([...macroFiles.values()].map(({ program }) => program));
+    return [...programs].some((program) =>
+      program
+        .getSourceFiles()
+        .some(
+          (source) =>
+            !program.isSourceFileFromExternalLibrary(source) &&
+            !program.isSourceFileDefaultLibrary(source) &&
+            changedOnDisk(source.fileName, source),
+        ),
+    );
+  };
 
   /** Why the project cannot be read as it is on disk now; empty when it can be. */
   const projectFailure = (): readonly Diagnostic[] => {
@@ -880,9 +913,10 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   const outdatedNote = (file: string, held: import('typescript').SourceFile | undefined, errors: readonly Diagnostic[]): string => {
     if (!errors.some(({ code }) => code === 'MACRO_OUT_OF_PROJECT' || code === 'UNSAFE_SPREAD')) return '';
     if (held && !changedOnDisk(file, held)) {
-      return '\n  Another plugin changed this module before testIdsPlugin() read it, so it was judged as one no tsconfig includes; list testIdsPlugin() before that plugin.';
+      return '\n  Another plugin changed this module before testIdsPlugin() read it, so it was judged as one no tsconfig includes; list testIdsPlugin() before that plugin. One that changes it in `load` always runs first and has to leave the module out.';
     }
-    const failure = isScannable(file, undefined) ? projectFailure() : [];
+    if (isTestFile(file)) return '\n  A test file is never part of the project, whatever a tsconfig includes; move the stamp into a component the test renders.';
+    const failure = projectFailure();
     if (!failure.length) return '';
     return `\n  The project cannot be read, so this module was judged as one no tsconfig includes; fix this tsconfig, or one it extends, first:\n${formatMacroDiagnostics(failure)}`;
   };
@@ -1290,7 +1324,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   };
 
   /** transform() body for macro mode: validate + inject (dev/E2E) or strip (production). */
-  const macroTransform = (ctx: HookContext, text: string, id: string): TransformResult | null => {
+  const macroTransform = (ctx: HookContext, text: string, id: string, refreshed = false): TransformResult | null => {
     if (!tsModule) return null;
     // TypeScript reads a file without its byte-order mark; the comparison and the edits need the same text.
     const code = text.replace(/^\uFEFF/, '');
@@ -1363,7 +1397,16 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     // attribute on purpose; a build that bundles one still judges it whole.
     const served = macroCommand === 'serve' && isTestFile(file);
     const errors = served ? result.errors.filter(({ code }) => code !== 'RAW_ATTRIBUTE' && code !== 'UNSAFE_SPREAD') : result.errors;
+    // A key's type, another declaration of the path or the tsconfig may have been
+    // fixed since the analysis, and nothing asks for those files again.
+    const outdated = (): boolean => {
+      if (refreshed || !projectChanged()) return false;
+      analyzeMacroProject();
+      return true;
+    };
     if (errors.length) {
+      // The analysis holds another text of the module, or none: it was asked for above.
+      if (current && outdated()) return macroTransform(ctx, text, id, true);
       ctx.error(
         '[playwright-elements/testids] macro build failed:\n' +
           formatMacroDiagnostics(errors) +
@@ -1392,6 +1435,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       const others = [...macroProjectStamps, ...macroBundledStamps.values()].filter((stamp) => !stamp.location.startsWith(own));
       const duplicates = validateStamps(dedupeStamps([...others, ...result.stamps]));
       if (duplicates.length) {
+        if (outdated()) return macroTransform(ctx, text, id, true);
         ctx.error(
           '[playwright-elements/testids] macro build failed:\n' +
             formatMacroDiagnostics(duplicates) +
