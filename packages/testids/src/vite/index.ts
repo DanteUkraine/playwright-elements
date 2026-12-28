@@ -59,7 +59,7 @@ import { parseForwardEntries, resolveForwardEntries, unresolvedForwardDiagnostic
 import { analyzeStamps, createStampIndex, dedupeStamps, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
 import { GENERATOR_HEADER } from '../cli/header';
 import { analyzeStampCalls } from '../cli/stamp-calls';
-import type { Diagnostic } from '../cli/diagnostics';
+import { Failure, type Diagnostic } from '../cli/diagnostics';
 import { applyEdits, helperEdits, isMacroModuleId, isMacroScriptId, parseJsxModule, parseModule, transformMacroModule } from './macro';
 import { tokenScanner } from './tokens';
 import { findHtmlAttribute } from './html';
@@ -202,8 +202,6 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * test runtime, and only the graph (not the tsconfig) knows what ships.
    */
   const macroImports = new Map<string, { specifier: string; line: number; column: number }[]>();
-  /** Modules already re-read once because `buildStart` had not seen them. */
-  const macroUnknownModules = new Set<string>();
   /** Stamps of modules Vite really transformed (they may live outside the tsconfig). */
   const macroBundledStamps = new Map<string, StampRecord>();
   const macroAnalyzed = new Set<string>();
@@ -754,11 +752,11 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
    * cross-file uniqueness verdict. The transform then reads the checker of the
    * program that actually owns the file, so generator and transformer judge the
    * same project with the same options.
+   *
+   * A tsconfig that cannot be read, saved half-way in dev, leaves the previous
+   * analysis in place: it still answers for every module that did not change.
    */
   const analyzeMacroProject = (): Diagnostic[] => {
-    macroFiles = new Map();
-    macroProjectStamps = [];
-    macroStampIndex = createStampIndex(macroProjectStamps);
     if (!tsModule) return [];
     let project;
     try {
@@ -766,6 +764,9 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     } catch {
       return [];
     }
+    macroFiles = new Map();
+    macroProjectStamps = [];
+    macroStampIndex = createStampIndex(macroProjectStamps);
     const diagnostics: Diagnostic[] = [];
     const records: StampRecord[] = [];
     const forwardResolutions: ForwardResolution[] = [];
@@ -859,6 +860,32 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   /** Whether another analysis would read a new text: not when only a plugin ahead of this one changed the module. */
   const changedOnDisk = (file: string, sourceFile: import('typescript').SourceFile): boolean =>
     tsModule?.sys.readFile(file) !== sourceFile.text;
+
+  /** Why the project cannot be read as it is on disk now; empty when it can be. */
+  const projectFailure = (): readonly Diagnostic[] => {
+    if (!tsModule) return [];
+    try {
+      resolveProject(tsModule, root, undefined, undefined);
+      return [];
+    } catch (error) {
+      return error instanceof Failure ? error.diagnostics : [];
+    }
+  };
+
+  /**
+   * What an author has to fix when a module was refused only because the
+   * analysis does not hold its text: the refusal itself names the tsconfig's
+   * `include`, which is not the reason in either case here.
+   */
+  const outdatedNote = (file: string, held: import('typescript').SourceFile | undefined, errors: readonly Diagnostic[]): string => {
+    if (!errors.some(({ code }) => code === 'MACRO_OUT_OF_PROJECT' || code === 'UNSAFE_SPREAD')) return '';
+    if (held && !changedOnDisk(file, held)) {
+      return '\n  Another plugin changed this module before testIdsPlugin() read it, so it was judged as one no tsconfig includes; list testIdsPlugin() before that plugin.';
+    }
+    const failure = isScannable(file, undefined) ? projectFailure() : [];
+    if (!failure.length) return '';
+    return `\n  The project cannot be read, so this module was judged as one no tsconfig includes; fix this tsconfig, or one it extends, first:\n${formatMacroDiagnostics(failure)}`;
+  };
 
   /** Cross-file uniqueness over the project plus every module Vite transformed. */
   const macroProjectDiagnostics = (): Diagnostic[] =>
@@ -1313,16 +1340,11 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       entry = macroFiles.get(file);
     } else if (!entry) {
       // A module created after `buildStart` is not in the program yet: the
-      // project has to be re-read before it can be called out-of-project. One
-      // attempt per (file, text shape), so a genuinely foreign module does not
-      // list the project on every request.
-      const attempt = `${file}|${code.length}`;
-      if (!macroUnknownModules.has(attempt)) {
-        macroUnknownModules.add(attempt);
-        if (joinsProject(file)) {
-          analyzeMacroProject();
-          entry = macroFiles.get(file);
-        }
+      // project has to be re-read before it can be called out-of-project. Asked
+      // on every request: a tsconfig edit alone can include the module.
+      if (joinsProject(file)) {
+        analyzeMacroProject();
+        entry = macroFiles.get(file);
       }
     }
     const current = entry && entry.sourceFile.text === code ? entry : undefined;
@@ -1345,9 +1367,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       ctx.error(
         '[playwright-elements/testids] macro build failed:\n' +
           formatMacroDiagnostics(errors) +
-          (entry && !current
-            ? '\n  Another plugin changed this module before testIdsPlugin() read it, so it was judged as one no tsconfig includes; list testIdsPlugin() before that plugin.'
-            : ''),
+          (current ? '' : outdatedNote(file, entry?.sourceFile, errors)),
       );
     }
     // Cross-file uniqueness has to be judged against the CURRENT text: in dev a
@@ -1522,7 +1542,6 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     },
     async buildStart() {
       lastBundles.clear();
-      macroUnknownModules.clear();
       macroAnalyzed.clear();
       macroTokensByFile.clear();
       macroBundledStamps.clear();

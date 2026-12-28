@@ -53,6 +53,9 @@ const stamped = (name: string, path: string): string => `export const ${name} = 
 const keyed = (name: string, path: string, type = 'string'): string =>
   `export const ${name} = ({ id }: { id: ${type} }) => <p {...testIdProps('${path}', id)} />;\n`;
 
+/** A module without JSX that the plugin reads all the same, for the forwarding helper. */
+const FORWARDS = "import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nexport { omitTestIdAttribute };\n";
+
 const write = (dir: string, files: Record<string, string>): void => {
   for (const [name, text] of Object.entries(files)) {
     mkdirSync(dirname(join(dir, name)), { recursive: true });
@@ -125,7 +128,7 @@ test('a module no tsconfig includes costs no analysis, and its stamp is still re
     'e2e/Stamped.tsx': stamped('Stamped', 'board.row'),
   });
   for (let request = 0; request < 3; request += 1) expect(await app.load('e2e/Harness.tsx')).toBeUndefined();
-  expect({ programs, listings }, 'listed once, not on every request').toEqual({ programs: 1, listings: 2 });
+  expect({ programs, listings }, 'each request asks the tsconfig, none reads the project').toEqual({ programs: 1, listings: 4 });
   await expect(app.load('e2e/Stamped.tsx')).rejects.toThrow(/e2e\/Stamped\.tsx:1:\d+ \[MACRO_OUT_OF_PROJECT\]/);
   expect(programs).toBe(1);
 });
@@ -152,16 +155,52 @@ test('an edited module is judged by its new text, in one analysis per edit', asy
   expect(programs).toBe(3);
 });
 
-test('a module joins when an edited tsconfig starts to include it', async () => {
-  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': plain('Row'), 'widgets/Card.tsx': plain('Card') });
-  expect(await app.load('widgets/Card.tsx')).toBeUndefined();
-  write(app.dir, {
-    'tsconfig.json': TSCONFIG.replace('["src"]', '["src","widgets"]'),
-    'widgets/Card.tsx': keyed('Card', 'widget.card'),
+const INCLUDE_WIDGETS = TSCONFIG.replace('["src"]', '["src","widgets"]');
+
+/** Where the text that decides a project's files can live: its own tsconfig, one it extends, one it references. */
+const CONFIGS: Record<string, { files: Record<string, string>; edited: string; named: string }> = {
+  'its own tsconfig': { files: { 'tsconfig.json': TSCONFIG }, edited: 'tsconfig.json', named: 'tsconfig.json' },
+  'a tsconfig it extends': {
+    files: { 'tsconfig.json': '{ "extends": "./base.json" }', 'base.json': TSCONFIG },
+    edited: 'base.json',
+    // TypeScript reports an extended file's errors on the one that extends it.
+    named: 'tsconfig.json',
+  },
+  'a tsconfig it references': {
+    files: { 'tsconfig.json': '{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }', 'tsconfig.app.json': TSCONFIG },
+    edited: 'tsconfig.app.json',
+    named: 'tsconfig.app.json',
+  },
+};
+
+for (const [where, { files, edited, named }] of Object.entries(CONFIGS)) {
+  test(`a module joins when ${where} starts to include it, its own text unchanged`, async () => {
+    const app = await start({ ...files, 'src/Row.tsx': plain('Row'), 'widgets/Card.tsx': keyed('Card', 'widget.card') });
+    await expect(app.load('widgets/Card.tsx')).rejects.toThrow(/MACRO_OUT_OF_PROJECT/);
+    write(app.dir, { [edited]: INCLUDE_WIDGETS });
+    expect(await app.load('widgets/Card.tsx')).toContain('stampProps');
+    expect(programs).toBe(2);
   });
-  expect(await app.load('widgets/Card.tsx')).toContain('stampProps');
-  expect(programs).toBe(2);
-});
+
+  test(`${where} saved half-way costs only the module edited under it, and only until it is whole`, async () => {
+    const app = await start({
+      ...files,
+      'src/Row.tsx': stamped('Row', 'board.row'),
+      'src/Cell.tsx': keyed('Cell', 'board.cell'),
+      'src/props.ts': FORWARDS,
+    });
+    write(app.dir, { [edited]: '{ "include": ', 'src/Row.tsx': stamped('Row', 'board.line'), 'src/props.ts': `${FORWARDS}export const two = 2;\n` });
+    expect(await app.load('src/props.ts'), 'an edited module without a stamp').toBeUndefined();
+    const refusal = await app.load('src/Row.tsx').catch((error: Error) => error.message);
+    expect(refusal, 'an edited module, whose new text no analysis holds').toContain('MACRO_OUT_OF_PROJECT');
+    expect(refusal, 'the file to fix').toMatch(new RegExp(`fix this tsconfig, or one it extends, first:\\n.*${named.replaceAll('.', '\\.')} \\[TSCONFIG\\]`));
+    expect(refusal, 'no plugin changed it').not.toContain('Another plugin');
+    expect(await app.load('src/Cell.tsx'), 'an untouched module keeps the verdict and the checker it had').toContain('stampProps');
+    write(app.dir, { [edited]: TSCONFIG });
+    expect(await app.load('src/Cell.tsx'), 'the untouched module, asked first once the tsconfig is whole').toContain('stampProps');
+    expect(await app.load('src/Row.tsx')).toContain('board.line');
+  });
+}
 
 test('a module created in a referenced project joins it', async () => {
   const app = await start({
@@ -198,13 +237,22 @@ test('a module created behind a linked directory is found by its real path, the 
   expect(programs).toBe(2);
 });
 
-test('a module that arrives while the tsconfig is broken does not cost the project its analysis', async () => {
+test('a module that arrives while the tsconfig is broken is refused for that reason, and costs the project nothing', async () => {
   const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': keyed('Row', 'board.row') });
-  write(app.dir, { 'tsconfig.json': '{ "include": ', 'src/Cell.tsx': plain('Cell') });
-  expect(await app.load('src/Cell.tsx')).toBeUndefined();
+  write(app.dir, { 'tsconfig.json': '{ "include": ', 'src/Cell.tsx': keyed('Cell', 'board.cell'), 'src/Case.test.tsx': stamped('Case', 'board.case') });
+  await expect(app.load('src/Cell.tsx')).rejects.toThrow(/fix this tsconfig, or one it extends, first:\n.*tsconfig\.json \[TSCONFIG\]/);
+  const testFile = await app.load('src/Case.test.tsx').catch((error: Error) => error.message);
+  expect(testFile).toContain('MACRO_OUT_OF_PROJECT');
+  expect(testFile, 'no tsconfig, however whole, lets a test file declare a stamp').not.toContain('fix this tsconfig');
   expect(await app.load('src/Row.tsx'), 'a module the project held before').toContain('stampProps');
-  write(app.dir, { 'tsconfig.json': TSCONFIG, 'src/Cell.tsx': keyed('Cell', 'board.cell') });
+  expect(programs).toBe(1);
+  write(app.dir, { 'tsconfig.json': TSCONFIG });
   expect(await app.load('src/Cell.tsx'), 'once the tsconfig is whole again').toContain('stampProps');
+});
+
+test('a build that starts on a broken tsconfig names it in the refusal', async () => {
+  const app = await start({ 'tsconfig.json': '{ "include": ', 'src/Row.tsx': stamped('Row', 'board.row') }, { command: 'build' });
+  await expect(app.load('src/Row.tsx')).rejects.toThrow(/MACRO_OUT_OF_PROJECT[\s\S]*fix this tsconfig, or one it extends, first:\n.*tsconfig\.json \[TSCONFIG\]/);
 });
 
 const banner = (text: string): string => `/* added by another plugin */\n${text}`;
@@ -213,7 +261,7 @@ test('a module another plugin changed first costs no analysis, however often it 
   const app = await start({
     'tsconfig.json': TSCONFIG,
     'src/Row.tsx': plain('Row'),
-    'src/props.ts': "import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nexport { omitTestIdAttribute };\n",
+    'src/props.ts': FORWARDS,
   });
   for (let request = 0; request < 3; request += 1) {
     expect(await app.load('src/Row.tsx', banner)).toBeUndefined();
@@ -233,6 +281,25 @@ test('a stamp in a module another plugin changed first is refused with the order
   const refusal = await app.load('e2e/Out.tsx').catch((error: Error) => error.message);
   expect(refusal).toContain('MACRO_OUT_OF_PROJECT');
   expect(refusal, 'no plugin is to blame for a module no tsconfig includes').not.toMatch(order);
+});
+
+test('the order is named for a spread only the project can clear, and not for an attribute no order allows', async () => {
+  const app = await start(
+    {
+      'tsconfig.json': TSCONFIG,
+      'src/Base.tsx': plain('Base'),
+      'src/Other.tsx': plain('Other'),
+      'src/Fwd.tsx': "import { Other } from './Other';\nexport const Fwd = (props: object) => <Other {...props} />;\n",
+    },
+    { forward: ['./src/Base#Base'] },
+  );
+  expect(await app.load('src/Fwd.tsx'), 'read as it is on disk, the project knows Other forwards nothing').toBeUndefined();
+  const spread = await app.load('src/Fwd.tsx', banner).catch((error: Error) => error.message);
+  expect(spread).toContain('UNSAFE_SPREAD');
+  expect(spread).toContain('list testIdsPlugin() before that plugin');
+  const raw = await app.load('src/Base.tsx', () => 'export const Base = () => <p data-testid="x" />;\n').catch((error: Error) => error.message);
+  expect(raw).toContain('RAW_ATTRIBUTE');
+  expect(raw).not.toContain('Another plugin');
 });
 
 for (const command of ['serve', 'build'] as const) {
