@@ -261,3 +261,47 @@ test('a path declared behind a linked directory and outside it is still a duplic
   write(app.dir, { 'src/Row.tsx': stamped('Row', 'kit.icon') });
   expect(await app.load('src/Row.tsx'), 'the path the linked module gave up is free').toContain('kit.icon');
 });
+
+/** What a test's mocks do on purpose: write the attribute, and forward whatever they are given. */
+const MOCKS = `import Link from 'some-router/link';
+export const Mock = (props) => <a data-testid="mock" {...props} />;
+export const Named = () => <a {...{ 'data-testid': 'named' }} />;
+export const Routed = (props) => <Link {...props} />;
+`;
+
+test('a served test file may write the attribute and forward it: nothing it renders ships', async () => {
+  const app = await start(
+    { 'tsconfig.json': TSCONFIG, 'src/Row.tsx': plain('Row'), 'src/Row.test.tsx': MOCKS, 'e2e/row.spec.jsx': MOCKS },
+    { forward: ['./src/Row#Row'] },
+  );
+  expect(await app.load('src/Row.test.tsx')).toBeUndefined();
+  expect(await app.load('e2e/row.spec.jsx')).toBeUndefined();
+});
+
+test('a served test file is still held to the rules on the macro', async () => {
+  const app = await start({
+    'tsconfig.json': TSCONFIG,
+    'src/Row.tsx': plain('Row'),
+    'src/Row.test.tsx': `${MOCKS}${stamped('Case', 'board.case')}`,
+    'src/Cell.test.tsx': "export const testIdProps = () => ({ 'data-testid': 'x' });\n",
+  });
+  const refusal = await app.load('src/Row.test.tsx').catch((error: Error) => error.message);
+  expect(refusal).toContain('MACRO_OUT_OF_PROJECT');
+  expect(refusal, 'its mocks are not the reason').not.toMatch(/RAW_ATTRIBUTE|UNSAFE_SPREAD/);
+  await expect(app.load('src/Cell.test.tsx')).rejects.toThrow(/MACRO_SHADOWED/);
+});
+
+test('a test file a build bundles is judged like any module', async () => {
+  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': plain('Row'), 'src/Row.test.tsx': MOCKS }, { command: 'build' });
+  const refusal = await app.load('src/Row.test.tsx').catch((error: Error) => error.message);
+  expect(refusal).toMatch(/RAW_ATTRIBUTE[\s\S]*UNSAFE_SPREAD/);
+});
+
+test('only a test file is spared: a served module that writes or forwards the attribute is refused', async () => {
+  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': plain('Row'), 'e2e/mocks.tsx': MOCKS });
+  write(app.dir, { 'src/Mocks.tsx': MOCKS });
+  for (const name of ['e2e/mocks.tsx', 'src/Mocks.tsx']) {
+    const refusal = await app.load(name).catch((error: Error) => error.message);
+    expect(refusal, name).toMatch(/RAW_ATTRIBUTE[\s\S]*UNSAFE_SPREAD/);
+  }
+});

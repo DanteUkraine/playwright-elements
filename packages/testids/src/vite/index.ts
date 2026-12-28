@@ -24,7 +24,9 @@
  *   unless wrapped in `omitTestIdAttribute(rest)`: only then can the plugin
  *   prove an attribute a caller injected cannot survive.
  * - A raw `data-testid` in JSX, `setAttribute('data-testid', ...)`,
- *   `dataset.testid` or a markup string is `RAW_ATTRIBUTE` wherever it appears.
+ *   `dataset.testid` or a markup string is `RAW_ATTRIBUTE` wherever it appears,
+ *   except in a test file a dev server or Vitest serves: it may write the
+ *   attribute and forward it, since nothing it renders ships.
  * - Flag priority matches the runtime emitter: `PE_TESTIDS=on` keeps the
  *   attributes even in a production build (E2E lane); `PE_TESTIDS=off` strips
  *   even in dev; otherwise a build strips and `vite dev` emits - in dev the
@@ -48,7 +50,7 @@ import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { DECLARATION_MODULES } from '../analyze/model';
-import { isScannable, resolveProject } from '../cli/scan';
+import { isScannable, isTestFile, resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { encodeStampValue, STAMP_VALUE_PREFIX, TEST_ID_MACRO_NAME } from '../stamp';
 import { analyzeProject } from '../analyze/declarations';
@@ -1335,10 +1337,14 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     const site = (entry?.listed ?? file).replace(/\\/g, '/');
     const result = transformMacroModule(tsModule, code, site, attribute, strip, sourceFile, checker, current !== undefined, forward);
     macroAnalyzed.add(file);
-    if (result.errors.length) {
+    // A served test file ships nowhere, and its mocks write and forward the
+    // attribute on purpose; a build that bundles one still judges it whole.
+    const served = macroCommand === 'serve' && isTestFile(file);
+    const errors = served ? result.errors.filter(({ code }) => code !== 'RAW_ATTRIBUTE' && code !== 'UNSAFE_SPREAD') : result.errors;
+    if (errors.length) {
       ctx.error(
         '[playwright-elements/testids] macro build failed:\n' +
-          formatMacroDiagnostics(result.errors) +
+          formatMacroDiagnostics(errors) +
           (entry && !current
             ? '\n  Another plugin changed this module before testIdsPlugin() read it, so it was judged as one no tsconfig includes; list testIdsPlugin() before that plugin.'
             : ''),
