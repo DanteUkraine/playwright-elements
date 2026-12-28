@@ -1,0 +1,194 @@
+/**
+ * When the Vite adapter reads the whole project again after `buildStart`.
+ *
+ * An analysis of a large project takes seconds, and Vitest hands the plugin a
+ * module the project never lists for every test file it runs. So the adapter may
+ * read the project again only when that changes the answer: these tests count the
+ * analyses and the file listings that decide on one, and hold the cases that do
+ * need an analysis to the verdict it gives.
+ */
+
+import { test, expect } from '@playwright/test';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import type { resolveForwardEntries } from '../src/cli/forward';
+import type { resolveProject } from '../src/cli/scan';
+import { pathKey } from '../src/vite/paths';
+
+const forwardModule = require(resolve(__dirname, '../lib/cli/forward.js')) as { resolveForwardEntries: typeof resolveForwardEntries };
+const scanModule = require(resolve(__dirname, '../lib/cli/scan.js')) as { resolveProject: typeof resolveProject };
+const { testIdsPlugin } = require(resolve(__dirname, '../lib/vite/index.js')) as typeof import('../lib/vite/index');
+
+const original = { ...forwardModule, ...scanModule };
+/** One per program built: an analysis builds one for each tsconfig that lists a file. */
+let programs = 0;
+/** One per reading of the tsconfigs' file lists, the one each analysis starts with included. */
+let listings = 0;
+const dirs: string[] = [];
+
+test.beforeEach(() => {
+  programs = 0;
+  listings = 0;
+  forwardModule.resolveForwardEntries = (...args) => {
+    programs += 1;
+    return original.resolveForwardEntries(...args);
+  };
+  scanModule.resolveProject = (...args) => {
+    listings += 1;
+    return original.resolveProject(...args);
+  };
+});
+
+test.afterEach(() => {
+  forwardModule.resolveForwardEntries = original.resolveForwardEntries;
+  scanModule.resolveProject = original.resolveProject;
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+const TSCONFIG = JSON.stringify({ compilerOptions: { jsx: 'preserve', strict: true, types: [] }, include: ['src'] });
+const plain = (name: string): string => `export const ${name} = () => <p />;\n`;
+const stamped = (name: string, path: string): string => `export const ${name} = () => <p {...testIdProps('${path}')} />;\n`;
+/** Only the checker of the program that owns the module can prove this key a string. */
+const keyed = (name: string, path: string, type = 'string'): string =>
+  `export const ${name} = ({ id }: { id: ${type} }) => <p {...testIdProps('${path}', id)} />;\n`;
+
+const write = (dir: string, files: Record<string, string>): void => {
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+};
+
+/** A project on disk with the plugin started on it; `load` serves a module as Vite does, from its text on disk. */
+const start = async (files: Record<string, string>) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-reanalysis-')));
+  dirs.push(dir);
+  write(dir, files);
+  const plugin = testIdsPlugin();
+  const context = {
+    error: (message: unknown): never => {
+      throw new Error(String(message));
+    },
+  } as unknown as ThisParameterType<typeof plugin.buildStart>;
+  plugin.apply({ root: dir, command: 'serve' }, { command: 'serve' });
+  plugin.configResolved({ root: dir, command: 'serve' });
+  await plugin.buildStart.call(context);
+  return {
+    dir,
+    load: async (name: string): Promise<string | undefined> => {
+      const file = join(dir, name);
+      return (await plugin.transform.call(context, readFileSync(file, 'utf8'), pathKey(file)))?.code;
+    },
+  };
+};
+
+test('a test file costs no analysis, whatever its extension and however often it is served', async () => {
+  const tests = ['Row.test.tsx', 'Row.spec.tsx', 'Row.test.jsx', 'nested/Row.test.tsx'].map((name) => `src/${name}`);
+  const app = await start({
+    'tsconfig.json': TSCONFIG,
+    'src/Row.tsx': keyed('Row', 'board.row'),
+    ...Object.fromEntries(tests.map((name) => [name, plain('Case')])),
+  });
+  expect(programs, 'the analysis buildStart runs').toBe(1);
+  for (const name of tests) expect(await app.load(name), name).toBeUndefined();
+  write(app.dir, { [tests[0]]: `${plain('Case')}${plain('Another')}` });
+  expect(await app.load(tests[0]), 'the same file, saved in watch mode').toBeUndefined();
+  expect({ programs, listings }, 'a name the scan never lists needs no listing either').toEqual({ programs: 1, listings: 1 });
+  expect(await app.load('src/Row.tsx'), 'the project is still the one buildStart read').toContain('stampProps');
+  expect(programs).toBe(1);
+});
+
+test('a stamp in a test file is still refused, without an analysis', async () => {
+  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': plain('Row'), 'src/Row.test.tsx': stamped('Case', 'board.row') });
+  await expect(app.load('src/Row.test.tsx')).rejects.toThrow(/src\/Row\.test\.tsx:1:\d+ \[MACRO_OUT_OF_PROJECT\]/);
+  expect(programs).toBe(1);
+});
+
+test('a module no tsconfig includes costs no analysis, and its stamp is still refused', async () => {
+  const app = await start({
+    'tsconfig.json': TSCONFIG,
+    'src/Row.tsx': plain('Row'),
+    'e2e/Harness.tsx': plain('Harness'),
+    'e2e/Stamped.tsx': stamped('Stamped', 'board.row'),
+  });
+  for (let request = 0; request < 3; request += 1) expect(await app.load('e2e/Harness.tsx')).toBeUndefined();
+  expect({ programs, listings }, 'listed once, not on every request').toEqual({ programs: 1, listings: 2 });
+  await expect(app.load('e2e/Stamped.tsx')).rejects.toThrow(/e2e\/Stamped\.tsx:1:\d+ \[MACRO_OUT_OF_PROJECT\]/);
+  expect(programs).toBe(1);
+});
+
+test('a module created after the start joins the project in one analysis', async () => {
+  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': stamped('Row', 'board.row') });
+  write(app.dir, { 'src/Cell.tsx': keyed('Cell', 'board.cell') });
+  expect(await app.load('src/Cell.tsx'), 'its key is proven by the program that now lists it').toContain('stampProps');
+  expect(programs).toBe(2);
+  expect(await app.load('src/Cell.tsx')).toContain('stampProps');
+  expect(programs, 'served again, unchanged').toBe(2);
+  write(app.dir, { 'src/Clash.tsx': stamped('Clash', 'board.row') });
+  await expect(app.load('src/Clash.tsx'), 'a path the project already declares').rejects.toThrow(/DUPLICATE_PATH/);
+});
+
+test('an edited module is judged by its new text, in one analysis per edit', async () => {
+  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': keyed('Row', 'board.row') });
+  write(app.dir, { 'src/Row.tsx': keyed('Row', 'board.row', 'number') });
+  await expect(app.load('src/Row.tsx')).rejects.toThrow(/MACRO_KEY_TYPE/);
+  expect(programs).toBe(2);
+  write(app.dir, { 'src/Row.tsx': keyed('Row', 'board.line') });
+  expect(await app.load('src/Row.tsx')).toContain('board.line');
+  expect(await app.load('src/Row.tsx')).toContain('board.line');
+  expect(programs).toBe(3);
+});
+
+test('a module joins when an edited tsconfig starts to include it', async () => {
+  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': plain('Row'), 'widgets/Card.tsx': plain('Card') });
+  expect(await app.load('widgets/Card.tsx')).toBeUndefined();
+  write(app.dir, {
+    'tsconfig.json': TSCONFIG.replace('["src"]', '["src","widgets"]'),
+    'widgets/Card.tsx': keyed('Card', 'widget.card'),
+  });
+  expect(await app.load('widgets/Card.tsx')).toContain('stampProps');
+  expect(programs).toBe(2);
+});
+
+test('a module created in a referenced project joins it', async () => {
+  const app = await start({
+    'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './app' }, { path: './kit' }] }),
+    'app/tsconfig.json': TSCONFIG,
+    'app/src/Row.tsx': plain('Row'),
+    'kit/tsconfig.json': TSCONFIG,
+    'kit/src/Button.tsx': plain('Button'),
+  });
+  expect(programs, 'one per referenced project').toBe(2);
+  write(app.dir, { 'kit/src/Icon.tsx': keyed('Icon', 'kit.icon'), 'kit/src/Icon.test.tsx': plain('Case') });
+  expect(await app.load('kit/src/Icon.test.tsx')).toBeUndefined();
+  expect(programs).toBe(2);
+  expect(await app.load('kit/src/Icon.tsx')).toContain('stampProps');
+  expect(programs).toBe(4);
+});
+
+test('a module created in a project without a tsconfig joins the scan of src/', async () => {
+  const app = await start({ 'src/Row.tsx': plain('Row') });
+  write(app.dir, { 'src/Cell.tsx': keyed('Cell', 'board.cell'), 'e2e/Harness.tsx': plain('Harness') });
+  expect(await app.load('e2e/Harness.tsx')).toBeUndefined();
+  expect(programs).toBe(1);
+  expect(await app.load('src/Cell.tsx')).toContain('stampProps');
+  expect(programs).toBe(2);
+});
+
+test('a module created behind a linked directory is found by its real path, the one Vite names it by', async () => {
+  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': plain('Row'), 'kit/Button.tsx': plain('Button') });
+  symlinkSync(join(app.dir, 'kit'), join(app.dir, 'src', 'kit'), 'junction');
+  write(app.dir, { 'kit/Icon.tsx': plain('Icon') });
+  expect(await app.load('kit/Icon.tsx')).toBeUndefined();
+  expect(programs).toBe(2);
+});
+
+test('a module that arrives while the tsconfig is broken does not cost the project its analysis', async () => {
+  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': keyed('Row', 'board.row') });
+  write(app.dir, { 'tsconfig.json': '{ "include": ', 'src/Cell.tsx': plain('Cell') });
+  expect(await app.load('src/Cell.tsx')).toBeUndefined();
+  expect(await app.load('src/Row.tsx'), 'a module the project held before').toContain('stampProps');
+  write(app.dir, { 'tsconfig.json': TSCONFIG, 'src/Cell.tsx': keyed('Cell', 'board.cell') });
+  expect(await app.load('src/Cell.tsx'), 'once the tsconfig is whole again').toContain('stampProps');
+});

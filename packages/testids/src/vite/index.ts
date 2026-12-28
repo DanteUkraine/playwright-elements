@@ -48,7 +48,7 @@ import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { DECLARATION_MODULES } from '../analyze/model';
-import { resolveProject } from '../cli/scan';
+import { isScannable, resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { encodeStampValue, STAMP_VALUE_PREFIX, TEST_ID_MACRO_NAME } from '../stamp';
 import { analyzeProject } from '../analyze/declarations';
@@ -838,6 +838,20 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     return diagnostics;
   };
 
+  /**
+   * Whether another analysis would hold `file`, which the last one did not.
+   * The answer costs a file listing, and a test file, which no scan lists, not
+   * even that: Vitest hands the plugin every one of them.
+   */
+  const joinsProject = (file: string): boolean => {
+    if (!tsModule || !isScannable(file, undefined)) return false;
+    try {
+      return resolveProject(tsModule, root, undefined, undefined).files.some((listed) => pathKey(listed) === file);
+    } catch {
+      return false;
+    }
+  };
+
   /** Cross-file uniqueness over the project plus every module Vite transformed. */
   const macroProjectDiagnostics = (): Diagnostic[] =>
     validateStamps(dedupeStamps([...macroProjectStamps, ...macroBundledStamps.values()]));
@@ -1293,12 +1307,14 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       // A module created after `buildStart` is not in the program yet: the
       // project has to be re-read before it can be called out-of-project. One
       // attempt per (file, text shape), so a genuinely foreign module does not
-      // rebuild the project on every request.
+      // list the project on every request.
       const attempt = `${file}|${code.length}`;
       if (!macroUnknownModules.has(attempt)) {
         macroUnknownModules.add(attempt);
-        analyzeMacroProject();
-        entry = macroFiles.get(file);
+        if (joinsProject(file)) {
+          analyzeMacroProject();
+          entry = macroFiles.get(file);
+        }
       }
     }
     const current = entry && entry.sourceFile.text === code ? entry : undefined;
