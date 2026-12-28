@@ -22,7 +22,8 @@ All of these are in the Vite adapter; the generator and the other adapters are u
   `RAW_ATTRIBUTE` or `UNSAFE_SPREAD` and did not load. A test file that is served is now spared those
   two; a stamp in it is still refused, and a build that bundles one still judges it whole.
 - A stamp in a directory linked into the project was refused as `DUPLICATE_PATH` with itself, in
-  `vite build` and `vite dev` alike.
+  `vite build` and `vite dev` alike. A file the tsconfigs list by two paths is still refused, as
+  `generate-registry` refuses it.
 - A module that another plugin changed before `testIdsPlugin()` read it cost an analysis on every
   request. A stamp in such a module is still `MACRO_OUT_OF_PROJECT`, and the refusal now gives the
   fix: list `testIdsPlugin()` before that plugin.
@@ -30,8 +31,10 @@ All of these are in the Vite adapter; the generator and the other adapters are u
   dropped the project analysis, and every stamp was refused as `MACRO_OUT_OF_PROJECT`, some of them
   even after the tsconfig was whole again. The last analysis now stays, and the refusal of the
   module that did change gives the tsconfig's own error.
-- In `vite dev`, a stamp refused as `MACRO_OUT_OF_PROJECT` was still refused after the tsconfig was
-  edited to include its module, until the module changed too or the server restarted.
+- In `vite dev`, a refused module stayed refused when the cause was fixed in another file: the
+  tsconfig that did not include it or lacked a `paths` entry, the type of its key, a second
+  declaration of its path. It took an edit of the module or a restart. The plugin now looks at the
+  project on disk before it refuses.
 
 ---
 
