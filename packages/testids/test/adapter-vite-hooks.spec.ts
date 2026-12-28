@@ -1,11 +1,11 @@
 /**
- * When the Vite adapter reads the whole project again after `buildStart`.
+ * The Vite adapter's hooks on a project on disk, called as Vite and Vitest call them.
  *
  * An analysis of a large project takes seconds, and Vitest hands the plugin a
  * module the project never lists for every test file it runs. So the adapter may
  * read the project again only when that changes the answer: these tests count the
- * analyses and the file listings that decide on one, and hold the cases that do
- * need an analysis to the verdict it gives.
+ * analyses and the file listings that decide on one, and hold every module to
+ * the verdict it is owed.
  */
 
 import { test, expect } from '@playwright/test';
@@ -60,26 +60,38 @@ const write = (dir: string, files: Record<string, string>): void => {
   }
 };
 
-/** A project on disk with the plugin started on it; `load` serves a module as Vite does, from its text on disk. */
-const start = async (files: Record<string, string>) => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-reanalysis-')));
+interface StartOptions {
+  readonly command?: 'build' | 'serve';
+  readonly forward?: readonly string[];
+  /** Directories linked into the project, as [link, target]. */
+  readonly links?: readonly (readonly [string, string])[];
+}
+
+/**
+ * A project on disk with the plugin started on it. `load` serves a module as Vite
+ * does, by its real path; `before` stands for a plugin that ran ahead of this one.
+ */
+const start = async (files: Record<string, string>, { command = 'serve', forward, links = [] }: StartOptions = {}) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pe-hooks-')));
   dirs.push(dir);
   write(dir, files);
-  const plugin = testIdsPlugin();
+  for (const [link, target] of links) symlinkSync(join(dir, target), join(dir, link), 'junction');
+  const plugin = testIdsPlugin({ forward });
   const context = {
     error: (message: unknown): never => {
       throw new Error(String(message));
     },
   } as unknown as ThisParameterType<typeof plugin.buildStart>;
-  plugin.apply({ root: dir, command: 'serve' }, { command: 'serve' });
-  plugin.configResolved({ root: dir, command: 'serve' });
+  plugin.apply({ root: dir, command }, { command });
+  plugin.configResolved({ root: dir, command });
   await plugin.buildStart.call(context);
   return {
     dir,
-    load: async (name: string): Promise<string | undefined> => {
+    load: async (name: string, before = (text: string): string => text): Promise<string | undefined> => {
       const file = join(dir, name);
-      return (await plugin.transform.call(context, readFileSync(file, 'utf8'), pathKey(file)))?.code;
+      return (await plugin.transform.call(context, before(readFileSync(file, 'utf8')), pathKey(file)))?.code;
     },
+    end: (): Promise<void> => plugin.buildEnd.call(context),
   };
 };
 
@@ -177,8 +189,10 @@ test('a module created in a project without a tsconfig joins the scan of src/', 
 });
 
 test('a module created behind a linked directory is found by its real path, the one Vite names it by', async () => {
-  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': plain('Row'), 'kit/Button.tsx': plain('Button') });
-  symlinkSync(join(app.dir, 'kit'), join(app.dir, 'src', 'kit'), 'junction');
+  const app = await start(
+    { 'tsconfig.json': TSCONFIG, 'src/Row.tsx': plain('Row'), 'kit/Button.tsx': plain('Button') },
+    { links: [['src/kit', 'kit']] },
+  );
   write(app.dir, { 'kit/Icon.tsx': plain('Icon') });
   expect(await app.load('kit/Icon.tsx')).toBeUndefined();
   expect(programs).toBe(2);
@@ -191,4 +205,32 @@ test('a module that arrives while the tsconfig is broken does not cost the proje
   expect(await app.load('src/Row.tsx'), 'a module the project held before').toContain('stampProps');
   write(app.dir, { 'tsconfig.json': TSCONFIG, 'src/Cell.tsx': keyed('Cell', 'board.cell') });
   expect(await app.load('src/Cell.tsx'), 'once the tsconfig is whole again').toContain('stampProps');
+});
+
+const banner = (text: string): string => `/* added by another plugin */\n${text}`;
+
+test('a module another plugin changed first costs no analysis, however often it is served', async () => {
+  const app = await start({
+    'tsconfig.json': TSCONFIG,
+    'src/Row.tsx': plain('Row'),
+    'src/props.ts': "import { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\nexport { omitTestIdAttribute };\n",
+  });
+  for (let request = 0; request < 3; request += 1) {
+    expect(await app.load('src/Row.tsx', banner)).toBeUndefined();
+    expect(await app.load('src/props.ts', banner)).toBeUndefined();
+  }
+  expect(programs).toBe(1);
+  write(app.dir, { 'src/Row.tsx': `${plain('Row')}${plain('Cell')}` });
+  for (let request = 0; request < 3; request += 1) expect(await app.load('src/Row.tsx', banner)).toBeUndefined();
+  expect(programs, 'an edit under it is read once').toBe(2);
+});
+
+test('a stamp in a module another plugin changed first is refused with the order that fixes it', async () => {
+  const app = await start({ 'tsconfig.json': TSCONFIG, 'src/Row.tsx': stamped('Row', 'board.row'), 'e2e/Out.tsx': stamped('Out', 'board.out') });
+  const order = /list testIdsPlugin\(\) before that plugin/;
+  await expect(app.load('src/Row.tsx', banner)).rejects.toThrow(order);
+  expect(await app.load('src/Row.tsx'), 'read as it is on disk').toContain('stampProps');
+  const refusal = await app.load('e2e/Out.tsx').catch((error: Error) => error.message);
+  expect(refusal).toContain('MACRO_OUT_OF_PROJECT');
+  expect(refusal, 'no plugin is to blame for a module no tsconfig includes').not.toMatch(order);
 });

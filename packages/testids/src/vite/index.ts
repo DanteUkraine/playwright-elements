@@ -852,6 +852,10 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     }
   };
 
+  /** Whether another analysis would read a new text: not when only a plugin ahead of this one changed the module. */
+  const changedOnDisk = (file: string, sourceFile: import('typescript').SourceFile): boolean =>
+    tsModule?.sys.readFile(file) !== sourceFile.text;
+
   /** Cross-file uniqueness over the project plus every module Vite transformed. */
   const macroProjectDiagnostics = (): Diagnostic[] =>
     validateStamps(dedupeStamps([...macroProjectStamps, ...macroBundledStamps.values()]));
@@ -1287,7 +1291,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       const sourceFile = parseModule(tsModule, file, code);
       recordMacroImports(file, sourceFile);
       let known = macroFiles.get(file);
-      if (known && known.sourceFile.text !== code) {
+      if (known && known.sourceFile.text !== code && changedOnDisk(file, known.sourceFile)) {
         analyzeMacroProject();
         known = macroFiles.get(file);
       }
@@ -1298,7 +1302,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       return { code: forced, map: lineShiftMap(code, forced, helperPlan, file) };
     }
     let entry = macroFiles.get(file);
-    if (entry && entry.sourceFile.text !== code) {
+    if (entry && entry.sourceFile.text !== code && changedOnDisk(file, entry.sourceFile)) {
       // Dev: the module changed after `buildStart`, so the project analysis (and
       // with it every checker) has to reflect the current text.
       analyzeMacroProject();
@@ -1328,7 +1332,13 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     const result = transformMacroModule(tsModule, code, file, attribute, strip, sourceFile, checker, current !== undefined, forward);
     macroAnalyzed.add(file);
     if (result.errors.length) {
-      ctx.error('[playwright-elements/testids] macro build failed:\n' + formatMacroDiagnostics(result.errors));
+      ctx.error(
+        '[playwright-elements/testids] macro build failed:\n' +
+          formatMacroDiagnostics(result.errors) +
+          (entry && !current
+            ? '\n  Another plugin changed this module before testIdsPlugin() read it, so it was judged as one no tsconfig includes; list testIdsPlugin() before that plugin.'
+            : ''),
+      );
     }
     // Cross-file uniqueness has to be judged against the CURRENT text: in dev a
     // duplicate added after `buildStart` must fail on the next request, and
