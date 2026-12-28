@@ -53,7 +53,15 @@ testIdsPlugin({ registry: 'src/generated/test-ids.ts' })
 ```
 
 The plugin runs with `enforce: 'pre'`, so the stamp is removed **before** JSX lowering: what the
-JSX transform sees is an element without the spread, not an element with a value to strip.
+JSX transform sees is an element without the spread, not an element with a value to strip. List it
+before any other plugin with `enforce: 'pre'`: it proves a stamp in the module as it is on disk, so
+one in a module another plugin changed first is refused as `MACRO_OUT_OF_PROJECT`.
+
+Vitest runs the plugin as a dev server does. A test file it serves (`*.test.*`, `*.spec.*`, the names
+`generate-registry` leaves out of its scan) may write `data-testid` and spread props on any element:
+mocks do both, and nothing a served test renders ships. The rules on the macro itself still hold
+there, so a stamp in a test file is refused. A mock in a module of another name is judged like any
+module, and so is a test file that a build bundles, whatever `PE_TESTIDS` says.
 
 ## Lane C: esbuild
 
