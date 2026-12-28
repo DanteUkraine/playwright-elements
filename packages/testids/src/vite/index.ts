@@ -186,6 +186,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       readonly checker: import('typescript').TypeChecker;
       readonly sourceFile: import('typescript').SourceFile;
       readonly forward: ForwardMatcher;
+      /** The path its tsconfig lists it by, which its records name; under a linked directory, not its real one. */
+      readonly listed: string;
     }
   >();
   /** Every stamp declared in the project, deduplicated by declaration site. */
@@ -802,7 +804,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         // Plain modules are kept too: the forwarding helper there is recognized
         // by SYMBOL, exactly like in TSX, so a local parameter that spells an
         // import alias is never rewritten.
-        if (!macroFiles.has(key)) macroFiles.set(key, { program, checker, sourceFile, forward: forwarding.matches });
+        if (!macroFiles.has(key)) macroFiles.set(key, { program, checker, sourceFile, forward: forwarding.matches, listed: file });
         // A hand-written attribute is refused in every module, JSX or not:
         // setAttribute, dataset.testid and a markup string all write the name
         // the artifact scan must not find.
@@ -1329,7 +1331,9 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     // tsconfig includes cannot be in the registry at all.
     const checker = current?.checker;
     const forward = current?.forward ?? (forwardEntries.entries.length ? 'unread' : undefined);
-    const result = transformMacroModule(tsModule, code, file, attribute, strip, sourceFile, checker, current !== undefined, forward);
+    // The module's records name it as the project's do, or its own stamps would be a second site of each path.
+    const site = (entry?.listed ?? file).replace(/\\/g, '/');
+    const result = transformMacroModule(tsModule, code, site, attribute, strip, sourceFile, checker, current !== undefined, forward);
     macroAnalyzed.add(file);
     if (result.errors.length) {
       ctx.error(
@@ -1343,7 +1347,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     // Cross-file uniqueness has to be judged against the CURRENT text: in dev a
     // duplicate added after `buildStart` must fail on the next request, and
     // removing it must clear the failure without a restart.
-    const own = `${file}:`;
+    const own = `${site}:`;
     // A module DELETED in dev is never transformed again: its records would
     // otherwise keep declaring a path that another file is now free to take.
     // A module the PROJECT analysis owns is re-read on every edit, so its
@@ -1358,7 +1362,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     // The index answers for the project's own files. A conflict, or a bundled
     // module from outside the project, takes the full pass, which also writes
     // the diagnostics.
-    if (macroBundledStamps.size > 0 || !macroStampIndex.accepts(file, result.stamps)) {
+    if (macroBundledStamps.size > 0 || !macroStampIndex.accepts(site, result.stamps)) {
       const others = [...macroProjectStamps, ...macroBundledStamps.values()].filter((stamp) => !stamp.location.startsWith(own));
       const duplicates = validateStamps(dedupeStamps([...others, ...result.stamps]));
       if (duplicates.length) {

@@ -234,3 +234,30 @@ test('a stamp in a module another plugin changed first is refused with the order
   expect(refusal).toContain('MACRO_OUT_OF_PROJECT');
   expect(refusal, 'no plugin is to blame for a module no tsconfig includes').not.toMatch(order);
 });
+
+for (const command of ['serve', 'build'] as const) {
+  test(`a stamp behind a linked directory is one declaration site (${command})`, async () => {
+    const app = await start(
+      { 'tsconfig.json': TSCONFIG, 'src/Row.tsx': stamped('Row', 'board.row'), 'kit/Icon.tsx': keyed('Icon', 'kit.icon') },
+      { command, links: [['src/kit', 'kit']] },
+    );
+    for (const name of ['kit/Icon.tsx', 'src/Row.tsx', 'kit/Icon.tsx']) {
+      expect(await app.load(name), name).not.toContain('testIdProps(');
+    }
+    await app.end();
+    expect(programs).toBe(1);
+  });
+}
+
+test('a path declared behind a linked directory and outside it is still a duplicate', async () => {
+  const app = await start(
+    { 'tsconfig.json': TSCONFIG, 'src/Row.tsx': stamped('Row', 'board.row'), 'kit/Icon.tsx': stamped('Icon', 'kit.icon') },
+    { links: [['src/kit', 'kit']] },
+  );
+  write(app.dir, { 'kit/Icon.tsx': stamped('Icon', 'board.row') });
+  await expect(app.load('kit/Icon.tsx')).rejects.toThrow(/\[DUPLICATE_PATH\] the semantic path "board\.row"/);
+  write(app.dir, { 'kit/Icon.tsx': stamped('Icon', 'kit.glyph') });
+  expect(await app.load('kit/Icon.tsx')).toContain('kit.glyph');
+  write(app.dir, { 'src/Row.tsx': stamped('Row', 'kit.icon') });
+  expect(await app.load('src/Row.tsx'), 'the path the linked module gave up is free').toContain('kit.icon');
+});

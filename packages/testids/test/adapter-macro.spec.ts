@@ -10,7 +10,7 @@
 import { test, expect, chromium } from '@playwright/test';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { testIdsPlugin } from '../src/vite/index';
@@ -222,6 +222,20 @@ test('PE_TESTIDS=on keeps the values the stamps declare', async () => {
     'li|pe1.watchlist.row@4:MSFT',
     'section|pe1.panel.root',
   ]);
+});
+
+test('components in a directory linked into the project build in both lanes', async () => {
+  const app = fixture();
+  mkdirSync(join(app.dir, 'kit'));
+  renameSync(join(app.dir, 'src', 'App.tsx'), join(app.dir, 'kit', 'App.tsx'));
+  symlinkSync(join(app.dir, 'kit'), join(app.dir, 'src', 'kit'), 'junction');
+  writeFileSync(join(app.dir, 'src', 'App.tsx'), "export { App } from './kit/App';\n");
+  const kept = build(app.dir, { PE_TESTIDS: 'on' });
+  expect(kept.status, kept.stderr).toBe(0);
+  expect(await domOf(app.dir)).toContain('header|pe1.board.header');
+  const stripped = build(app.dir);
+  expect(stripped.status, stripped.stderr).toBe(0);
+  expect(chunks(app.dir)).not.toContain('pe1.');
 });
 
 test('vite dev rewrites the stamp to stampProps before the browser sees it', async () => {
