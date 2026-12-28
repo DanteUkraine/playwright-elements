@@ -26,9 +26,12 @@ All of these are in the Vite adapter; the generator and the other adapters are u
 - A module that another plugin changed before `testIdsPlugin()` read it cost an analysis on every
   request. A stamp in such a module is still `MACRO_OUT_OF_PROJECT`, and the refusal now gives the
   fix: list `testIdsPlugin()` before that plugin.
-- In `vite dev`, a tsconfig that could not be parsed (saved half-way) while a new module arrived
-  dropped the project analysis, and every stamp was refused as `MACRO_OUT_OF_PROJECT` until the
-  tsconfig could be read again. The last analysis now stays.
+- In `vite dev`, a module saved or created while a tsconfig could not be read (saved half-way)
+  dropped the project analysis, and every stamp was refused as `MACRO_OUT_OF_PROJECT`, some of them
+  even after the tsconfig was whole again. The last analysis now stays, and the refusal of the
+  module that did change gives the tsconfig's own error.
+- In `vite dev`, a stamp refused as `MACRO_OUT_OF_PROJECT` was still refused after the tsconfig was
+  edited to include its module, until the module changed too or the server restarted.
 
 ---
 
