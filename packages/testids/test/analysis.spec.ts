@@ -13,6 +13,7 @@ import { cpSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { loadTypescript, type Ts } from '../src/cli/tsload';
+import { pathKey } from '../src/vite/paths';
 import {
   analysisCacheKey,
   cachedAnalysis,
@@ -84,8 +85,11 @@ test.describe('resolveStripLane', () => {
 test('resolveRegistryPath defaults to the generated module under the root, keyed by pathKey', () => {
   const dir = fixtureDir();
   expect(resolveRegistryPath(dir)).toBe(resolveRegistryPath(dir, DEFAULT_REGISTRY));
-  expect(resolveRegistryPath(dir)).toBe(join(dir, DEFAULT_REGISTRY).replace(/\\/g, '/'));
-  expect(resolveRegistryPath(dir, 'src/gen/ids.ts')).toBe(join(dir, 'src/gen/ids.ts').replace(/\\/g, '/'));
+  // Expectations go through pathKey too: on Windows the real path can be
+  // spelled with another drive case or 8.3 names, and comparing against a
+  // join() spelling is exactly how a lane spec went red on windows-latest.
+  expect(resolveRegistryPath(dir)).toBe(pathKey(join(dir, DEFAULT_REGISTRY)));
+  expect(resolveRegistryPath(dir, 'src/gen/ids.ts')).toBe(pathKey(join(dir, 'src/gen/ids.ts')));
 });
 
 test('the module-path tests agree with each other on every spelling', () => {
@@ -132,8 +136,8 @@ test.describe('importsRegistry', () => {
   test('a relative import of the generated registry is refused, with or without the .ts extension', async () => {
     const ts: Ts = await loadTypescript();
     const dir = fixtureDir();
-    const registry = join(dir, 'src/testIds/registry.generated.ts').replace(/\\/g, '/');
-    const file = join(dir, 'src/reads.ts').replace(/\\/g, '/');
+    const registry = pathKey(join(dir, 'src/testIds/registry.generated.ts'));
+    const file = pathKey(join(dir, 'src/reads.ts'));
     for (const specifier of ['./testIds/registry.generated', './testIds/registry.generated.ts']) {
       const sourceFile = await parse(ts, file, `import { ids } from '${specifier}';\nexport const read = ids;\n`);
       const hit = importsRegistry(ts, sourceFile, file, registry);
@@ -145,8 +149,8 @@ test.describe('importsRegistry', () => {
   test('a registry with a .tsx name is refused through the extension the specifier omits', async () => {
     const ts: Ts = await loadTypescript();
     const dir = fixtureDir();
-    const registry = join(dir, 'src/gen/ids.tsx').replace(/\\/g, '/');
-    const file = join(dir, 'src/reads.ts').replace(/\\/g, '/');
+    const registry = pathKey(join(dir, 'src/gen/ids.tsx'));
+    const file = pathKey(join(dir, 'src/reads.ts'));
     const sourceFile = await parse(ts, file, "import { ids } from './gen/ids';\nexport const read = ids;\n");
     expect(importsRegistry(ts, sourceFile, file, registry)?.code).toBe('MACRO_REGISTRY_IMPORT');
   });
@@ -154,8 +158,8 @@ test.describe('importsRegistry', () => {
   test('a package import, a relative import of another module, and a non-literal specifier pass', async () => {
     const ts: Ts = await loadTypescript();
     const dir = fixtureDir();
-    const registry = join(dir, 'src/testIds/registry.generated.ts').replace(/\\/g, '/');
-    const file = join(dir, 'src/other.ts').replace(/\\/g, '/');
+    const registry = pathKey(join(dir, 'src/testIds/registry.generated.ts'));
+    const file = pathKey(join(dir, 'src/other.ts'));
     const code = [
       "import { stampId } from '@playwright-elements/testids/stamp';",
       "import { helper } from './helper';",
@@ -185,7 +189,9 @@ test('cachedAnalysis analyses a project once and reuses the result for the same 
   const first = await cachedAnalysis(dir, registry, true, []);
   expect(first.modules.size).toBeGreaterThan(0);
   expect(first.strip).toBe(true);
-  expect(first.root).toBe(dir.replace(/\\/g, '/'));
+  // The root is stored as the caller passed it; the adapters pass a pathKey.
+  expect(first.root).toBe(dir);
+  expect(first.registry).toBe(registry);
   const second = await cachedAnalysis(dir, registry, true, []);
   expect(second).toBe(first);
   // A different lane is a different key: re-analysed, not reused.
