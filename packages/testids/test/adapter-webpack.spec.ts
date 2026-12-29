@@ -315,6 +315,30 @@ test('the loader pins omitTestIdAttribute to the lane in a keeping build', async
   expect(content).toContain('omitTestIdAttribute(rest, void 0, false)');
 });
 
+test('a script module that calls the helper is rewritten, not passed through', async () => {
+  // A `.ts` module has no JSX, so it takes the script path rather than the macro
+  // one. The helper still has to be pinned: a non-JSX view that builds props is
+  // the shape that shipped the attribute when only the JSX path was rewritten.
+  const app = loaderHarness({}, 'production');
+  const file = join(app.dir, 'src', 'panel.ts');
+  writeFileSync(
+    file,
+    "import { h } from './h';\nimport { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\n\nexport const panel = (rest: Record<string, string>) => h('section', omitTestIdAttribute(rest));\n",
+  );
+  const content = await app.load(file);
+  expect(content).toContain('omitTestIdAttribute(rest, void 0, true)');
+});
+
+test('a loader wired by hand with a malformed forward entry fails on the entry', async () => {
+  // The plugin validates its options in the constructor; a hand-wired loader has
+  // no constructor, so the whole-project analysis is the first thing to see the
+  // entry and the only thing that can refuse it.
+  const app = loaderHarness({ forward: ['./src/link'] });
+  await expect(app.load(join(app.dir, 'src', 'view.tsx'))).rejects.toThrow(
+    /must name a module and one of its exports/,
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Loader tests — analysis caching
 // ---------------------------------------------------------------------------
@@ -418,6 +442,19 @@ test('the plugin cache is shared with the loader through options.__analysis', as
   expect(analysis?.modules.size).toBeGreaterThan(0);
   expect(analysis?.root).toBe(pathKey(app.dir));
   expect(analysis?.strip).toBe(true);
+});
+
+test('the loader rule reads the analysis lazily, so a rule built early still has it', async () => {
+  // `apply` runs before `beforeRun`, so the rule options cannot hold the
+  // analysis yet: they hold a getter. Reading it through the rule is the
+  // handoff the loader actually uses, and reading the plugin field instead
+  // (as the test above does) never executes it.
+  const app = pluginHarness({}, 'production');
+  const ruleOptions = (): { __analysis?: WebpackAnalysisResult } =>
+    (app.rules()[0] as { use: { options: { __analysis?: WebpackAnalysisResult } }[] }).use[0].options;
+  expect(ruleOptions().__analysis).toBeUndefined();
+  await app.runBeforeRun();
+  expect(ruleOptions().__analysis).toBe(app.analysis());
 });
 
 test('the plugin detects the development lane from webpack mode', async () => {

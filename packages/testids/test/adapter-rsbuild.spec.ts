@@ -276,6 +276,20 @@ test('omitTestIdAttribute is pinned to the keep lane', async () => {
   expect(content).toContain('omitTestIdAttribute(rest, void 0, false)');
 });
 
+test('a script module that calls the helper is rewritten, not passed through', async () => {
+  // A `.ts` module has no JSX, so it takes the script path rather than the macro
+  // one. The helper still has to be pinned: a non-JSX view that builds props is
+  // the shape that shipped the attribute when only the JSX path was rewritten.
+  const app = rsbuildHarness({}, 'build');
+  const file = join(app.dir, 'src', 'panel.ts');
+  writeFileSync(
+    file,
+    "import { h } from './h';\nimport { omitTestIdAttribute } from '@playwright-elements/testids/strippable';\n\nexport const panel = (rest: Record<string, string>) => h('section', omitTestIdAttribute(rest));\n",
+  );
+  const content = await app.transformFile(file);
+  expect(content).toContain('omitTestIdAttribute(rest, void 0, true)');
+});
+
 // ---------------------------------------------------------------------------
 // Analysis — onBeforeBuild and caching
 // ---------------------------------------------------------------------------
