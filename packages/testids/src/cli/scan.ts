@@ -43,12 +43,15 @@ export interface SubProject {
 }
 
 const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
+/** True for a test file, by its name. */
+export const isTestFile = (file: string): boolean => TEST_FILE.test(file);
 const DECLARATION_FILE = /\.d\.ts$/;
 const BUILD_DIR = /^(node_modules|dist|build|out|coverage|lib|\.next|\.turbo)$/;
 
-const isScannable = (file: string, outFile: string | undefined): boolean => {
+/** Whether the scan reads a file of this name at all, before any tsconfig is asked. */
+export const isScannable = (file: string, outFile: string | undefined): boolean => {
   const name = file.replace(/\\/g, '/');
-  if (DECLARATION_FILE.test(name) || TEST_FILE.test(name)) return false;
+  if (DECLARATION_FILE.test(name) || isTestFile(name)) return false;
   if (!/\.[cm]?[jt]sx?$/.test(name)) return false;
   if (outFile) {
     const outName = outFile.replace(/\\/g, '/');

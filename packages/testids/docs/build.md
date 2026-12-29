@@ -53,7 +53,23 @@ testIdsPlugin({ registry: 'src/generated/test-ids.ts' })
 ```
 
 The plugin runs with `enforce: 'pre'`, so the stamp is removed **before** JSX lowering: what the
-JSX transform sees is an element without the spread, not an element with a value to strip.
+JSX transform sees is an element without the spread, not an element with a value to strip. List it
+before any other plugin with `enforce: 'pre'`: it proves a stamp in the module as it is on disk, so
+one in a module another plugin changed first is refused as `MACRO_OUT_OF_PROJECT`. A plugin that
+changes it in `load` runs first wherever it is listed, and has to leave modules with stamps out.
+
+`vite dev` never refuses a module for a project that is no longer on disk: before a refusal the
+plugin looks at the tsconfigs and the sources again, so a fix in another file (the type of a key, a
+second declaration of the path, the tsconfig) counts on the next request, without a restart. While a
+tsconfig does not parse, saved half-way for one, the modules that did not change keep the verdict
+they had, and a stamp in a new or changed one is refused with the tsconfig's own error. An accepted
+module is not judged again until a project module changes; a build judges every one.
+
+Vitest runs the plugin as a dev server does. A test file it serves (`*.test.*`, `*.spec.*`, the names
+`generate-registry` leaves out of its scan) may write `data-testid` and spread props on any element:
+mocks do both, and nothing a served test renders ships. The rules on the macro itself still hold
+there, so a stamp in a test file is refused. A mock in a module of another name is judged like any
+module, and so is a test file that a build bundles, whatever `PE_TESTIDS` says.
 
 ## Lane C: esbuild
 

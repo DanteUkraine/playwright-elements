@@ -24,7 +24,9 @@
  *   unless wrapped in `omitTestIdAttribute(rest)`: only then can the plugin
  *   prove an attribute a caller injected cannot survive.
  * - A raw `data-testid` in JSX, `setAttribute('data-testid', ...)`,
- *   `dataset.testid` or a markup string is `RAW_ATTRIBUTE` wherever it appears.
+ *   `dataset.testid` or a markup string is `RAW_ATTRIBUTE` wherever it appears,
+ *   except in a test file a dev server or Vitest serves: it may write the
+ *   attribute and forward it, since nothing it renders ships.
  * - Flag priority matches the runtime emitter: `PE_TESTIDS=on` keeps the
  *   attributes even in a production build (E2E lane); `PE_TESTIDS=off` strips
  *   even in dev; otherwise a build strips and `vite dev` emits - in dev the
@@ -48,7 +50,7 @@ import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { DECLARATION_MODULES } from '../analyze/model';
-import { resolveProject } from '../cli/scan';
+import { isScannable, isTestFile, resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
 import { encodeStampValue, STAMP_VALUE_PREFIX, TEST_ID_MACRO_NAME } from '../stamp';
 import { analyzeProject } from '../analyze/declarations';
@@ -57,7 +59,7 @@ import { parseForwardEntries, resolveForwardEntries, unresolvedForwardDiagnostic
 import { analyzeStamps, createStampIndex, dedupeStamps, FORWARD_HELPER_NAME, validateStamps, type StampRecord } from '../cli/stamps';
 import { GENERATOR_HEADER } from '../cli/header';
 import { analyzeStampCalls } from '../cli/stamp-calls';
-import type { Diagnostic } from '../cli/diagnostics';
+import { Failure, type Diagnostic } from '../cli/diagnostics';
 import { applyEdits, helperEdits, isMacroModuleId, isMacroScriptId, parseJsxModule, parseModule, transformMacroModule } from './macro';
 import { tokenScanner } from './tokens';
 import { findHtmlAttribute } from './html';
@@ -186,6 +188,8 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
       readonly checker: import('typescript').TypeChecker;
       readonly sourceFile: import('typescript').SourceFile;
       readonly forward: ForwardMatcher;
+      /** The path its tsconfig lists it by, which its records name; under a linked directory, not its real one. */
+      readonly listed: string;
     }
   >();
   /** Every stamp declared in the project, deduplicated by declaration site. */
@@ -198,8 +202,6 @@ export const testIdsPlugin = (options: TestIdsPluginOptions = {}): TestIdsVitePl
    * test runtime, and only the graph (not the tsconfig) knows what ships.
    */
   const macroImports = new Map<string, { specifier: string; line: number; column: number }[]>();
-  /** Modules already re-read once because `buildStart` had not seen them. */
-  const macroUnknownModules = new Set<string>();
   /** Stamps of modules Vite really transformed (they may live outside the tsconfig). */
   const macroBundledStamps = new Map<string, StampRecord>();
   const macroAnalyzed = new Set<string>();
@@ -744,17 +746,22 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   };
 
 
+  /** What the tsconfigs said when the last analysis read them: the files of each project, and its options. */
+  let macroProjectShape = '';
+  const shapeOf = ({ projects }: ReturnType<typeof resolveProject>): string =>
+    JSON.stringify(projects.map(({ files, options }) => [files, options]));
+
   /**
    * Analyzes the whole project in macro mode: one program per referenced
    * subproject (the CLI's model), the stamps of every TSX file, and the
    * cross-file uniqueness verdict. The transform then reads the checker of the
    * program that actually owns the file, so generator and transformer judge the
    * same project with the same options.
+   *
+   * A tsconfig that cannot be read, saved half-way in dev, leaves the previous
+   * analysis in place: it still answers for every module that did not change.
    */
   const analyzeMacroProject = (): Diagnostic[] => {
-    macroFiles = new Map();
-    macroProjectStamps = [];
-    macroStampIndex = createStampIndex(macroProjectStamps);
     if (!tsModule) return [];
     let project;
     try {
@@ -762,6 +769,10 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     } catch {
       return [];
     }
+    macroFiles = new Map();
+    macroProjectStamps = [];
+    macroStampIndex = createStampIndex(macroProjectStamps);
+    macroProjectShape = shapeOf(project);
     const diagnostics: Diagnostic[] = [];
     const records: StampRecord[] = [];
     const forwardResolutions: ForwardResolution[] = [];
@@ -802,7 +813,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
         // Plain modules are kept too: the forwarding helper there is recognized
         // by SYMBOL, exactly like in TSX, so a local parameter that spells an
         // import alias is never rewritten.
-        if (!macroFiles.has(key)) macroFiles.set(key, { program, checker, sourceFile, forward: forwarding.matches });
+        if (!macroFiles.has(key)) macroFiles.set(key, { program, checker, sourceFile, forward: forwarding.matches, listed: file });
         // A hand-written attribute is refused in every module, JSX or not:
         // setAttribute, dataset.testid and a markup string all write the name
         // the artifact scan must not find.
@@ -836,6 +847,78 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       });
     }
     return diagnostics;
+  };
+
+  /**
+   * Whether another analysis would hold `file`, which the last one did not.
+   * The answer costs a file listing, and a test file, which no scan lists, not
+   * even that: Vitest hands the plugin every one of them.
+   */
+  const joinsProject = (file: string): boolean => {
+    if (!tsModule || !isScannable(file, undefined)) return false;
+    try {
+      const project = resolveProject(tsModule, root, undefined, undefined);
+      // A tsconfig can list what no program reads (a .jsx without allowJs): the same lists again add nothing.
+      return project.files.some((listed) => pathKey(listed) === file) && shapeOf(project) !== macroProjectShape;
+    } catch {
+      return false;
+    }
+  };
+
+  /** Whether another analysis would read a new text: not when only a plugin ahead of this one changed the module. */
+  const changedOnDisk = (file: string, sourceFile: import('typescript').SourceFile): boolean =>
+    tsModule?.sys.readFile(file) !== sourceFile.text;
+
+  /**
+   * Whether the project on disk is no longer the one the last analysis read: a
+   * tsconfig, or any source of its programs. Reads every source, so it is asked
+   * only before a refusal, which a change in ANOTHER file may have cleared.
+   */
+  const projectChanged = (): boolean => {
+    if (!tsModule) return false;
+    try {
+      if (shapeOf(resolveProject(tsModule, root, undefined, undefined)) !== macroProjectShape) return true;
+    } catch {
+      return false;
+    }
+    const programs = new Set([...macroFiles.values()].map(({ program }) => program));
+    return [...programs].some((program) =>
+      program
+        .getSourceFiles()
+        .some(
+          (source) =>
+            !program.isSourceFileFromExternalLibrary(source) &&
+            !program.isSourceFileDefaultLibrary(source) &&
+            changedOnDisk(source.fileName, source),
+        ),
+    );
+  };
+
+  /** Why the project cannot be read as it is on disk now; empty when it can be. */
+  const projectFailure = (): readonly Diagnostic[] => {
+    if (!tsModule) return [];
+    try {
+      resolveProject(tsModule, root, undefined, undefined);
+      return [];
+    } catch (error) {
+      return error instanceof Failure ? error.diagnostics : [];
+    }
+  };
+
+  /**
+   * What an author has to fix when a module was refused only because the
+   * analysis does not hold its text: the refusal itself names the tsconfig's
+   * `include`, which is not the reason in either case here.
+   */
+  const outdatedNote = (file: string, held: import('typescript').SourceFile | undefined, errors: readonly Diagnostic[]): string => {
+    if (!errors.some(({ code }) => code === 'MACRO_OUT_OF_PROJECT' || code === 'UNSAFE_SPREAD')) return '';
+    if (held && !changedOnDisk(file, held)) {
+      return '\n  Another plugin changed this module before testIdsPlugin() read it, so it was judged as one no tsconfig includes; list testIdsPlugin() before that plugin. One that changes it in `load` always runs first and has to leave the module out.';
+    }
+    if (isTestFile(file)) return '\n  A test file is never part of the project, whatever a tsconfig includes; move the stamp into a component the test renders.';
+    const failure = projectFailure();
+    if (!failure.length) return '';
+    return `\n  The project cannot be read, so this module was judged as one no tsconfig includes; fix this tsconfig, or one it extends, first:\n${formatMacroDiagnostics(failure)}`;
   };
 
   /** Cross-file uniqueness over the project plus every module Vite transformed. */
@@ -1241,7 +1324,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
   };
 
   /** transform() body for macro mode: validate + inject (dev/E2E) or strip (production). */
-  const macroTransform = (ctx: HookContext, text: string, id: string): TransformResult | null => {
+  const macroTransform = (ctx: HookContext, text: string, id: string, refreshed = false): TransformResult | null => {
     if (!tsModule) return null;
     // TypeScript reads a file without its byte-order mark; the comparison and the edits need the same text.
     const code = text.replace(/^\uFEFF/, '');
@@ -1273,7 +1356,7 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       const sourceFile = parseModule(tsModule, file, code);
       recordMacroImports(file, sourceFile);
       let known = macroFiles.get(file);
-      if (known && known.sourceFile.text !== code) {
+      if (known && known.sourceFile.text !== code && changedOnDisk(file, known.sourceFile)) {
         analyzeMacroProject();
         known = macroFiles.get(file);
       }
@@ -1284,19 +1367,16 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
       return { code: forced, map: lineShiftMap(code, forced, helperPlan, file) };
     }
     let entry = macroFiles.get(file);
-    if (entry && entry.sourceFile.text !== code) {
+    if (entry && entry.sourceFile.text !== code && changedOnDisk(file, entry.sourceFile)) {
       // Dev: the module changed after `buildStart`, so the project analysis (and
       // with it every checker) has to reflect the current text.
       analyzeMacroProject();
       entry = macroFiles.get(file);
     } else if (!entry) {
       // A module created after `buildStart` is not in the program yet: the
-      // project has to be re-read before it can be called out-of-project. One
-      // attempt per (file, text shape), so a genuinely foreign module does not
-      // rebuild the project on every request.
-      const attempt = `${file}|${code.length}`;
-      if (!macroUnknownModules.has(attempt)) {
-        macroUnknownModules.add(attempt);
+      // project has to be re-read before it can be called out-of-project. Asked
+      // on every request: a tsconfig edit alone can include the module.
+      if (joinsProject(file)) {
         analyzeMacroProject();
         entry = macroFiles.get(file);
       }
@@ -1309,15 +1389,34 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     // tsconfig includes cannot be in the registry at all.
     const checker = current?.checker;
     const forward = current?.forward ?? (forwardEntries.entries.length ? 'unread' : undefined);
-    const result = transformMacroModule(tsModule, code, file, attribute, strip, sourceFile, checker, current !== undefined, forward);
+    // The module's records name it as the project's do, or its own stamps would be a second site of each path.
+    const site = (entry?.listed ?? file).replace(/\\/g, '/');
+    const result = transformMacroModule(tsModule, code, site, attribute, strip, sourceFile, checker, current !== undefined, forward);
     macroAnalyzed.add(file);
-    if (result.errors.length) {
-      ctx.error('[playwright-elements/testids] macro build failed:\n' + formatMacroDiagnostics(result.errors));
+    // A served test file ships nowhere, and its mocks write and forward the
+    // attribute on purpose; a build that bundles one still judges it whole.
+    const served = macroCommand === 'serve' && isTestFile(file);
+    const errors = served ? result.errors.filter(({ code }) => code !== 'RAW_ATTRIBUTE' && code !== 'UNSAFE_SPREAD') : result.errors;
+    // A key's type, another declaration of the path or the tsconfig may have been
+    // fixed since the analysis, and nothing asks for those files again.
+    const outdated = (): boolean => {
+      if (refreshed || !projectChanged()) return false;
+      analyzeMacroProject();
+      return true;
+    };
+    if (errors.length) {
+      // The analysis holds another text of the module, or none: it was asked for above.
+      if (current && outdated()) return macroTransform(ctx, text, id, true);
+      ctx.error(
+        '[playwright-elements/testids] macro build failed:\n' +
+          formatMacroDiagnostics(errors) +
+          (current ? '' : outdatedNote(file, entry?.sourceFile, errors)),
+      );
     }
     // Cross-file uniqueness has to be judged against the CURRENT text: in dev a
     // duplicate added after `buildStart` must fail on the next request, and
     // removing it must clear the failure without a restart.
-    const own = `${file}:`;
+    const own = `${site}:`;
     // A module DELETED in dev is never transformed again: its records would
     // otherwise keep declaring a path that another file is now free to take.
     // A module the PROJECT analysis owns is re-read on every edit, so its
@@ -1332,10 +1431,11 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     // The index answers for the project's own files. A conflict, or a bundled
     // module from outside the project, takes the full pass, which also writes
     // the diagnostics.
-    if (macroBundledStamps.size > 0 || !macroStampIndex.accepts(file, result.stamps)) {
+    if (macroBundledStamps.size > 0 || !macroStampIndex.accepts(site, result.stamps)) {
       const others = [...macroProjectStamps, ...macroBundledStamps.values()].filter((stamp) => !stamp.location.startsWith(own));
       const duplicates = validateStamps(dedupeStamps([...others, ...result.stamps]));
       if (duplicates.length) {
+        if (outdated()) return macroTransform(ctx, text, id, true);
         ctx.error(
           '[playwright-elements/testids] macro build failed:\n' +
             formatMacroDiagnostics(duplicates) +
@@ -1486,7 +1586,6 @@ const atHtmlSink = (ts: Ts, node: import('typescript').Node): boolean => {
     },
     async buildStart() {
       lastBundles.clear();
-      macroUnknownModules.clear();
       macroAnalyzed.clear();
       macroTokensByFile.clear();
       macroBundledStamps.clear();
