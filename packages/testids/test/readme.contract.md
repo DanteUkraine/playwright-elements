@@ -17,7 +17,7 @@ needs no registry - it carries the ids as values at runtime.
 ## Before you start
 
 - Node ≥ 22, TypeScript ≥ 5.4.
-- A frontend app that already builds (Vite/Rollup, esbuild or Next.js).
+- A frontend app that already builds (Vite/Rollup, esbuild, Next.js, webpack, Rspack/Rsbuild, Nuxt or Angular).
 - `npm install -D @playwright-elements/testids`.
 
 You do **not** need to change how you write tests, and you do not need a registry file by hand.
@@ -75,6 +75,76 @@ function. The `tsconfig` line is the same.
 import { withTestIds } from '@playwright-elements/testids/next'
 
 export default withTestIds({ /* your config */ }, { forward: ['next/link#default'] })
+```
+
+**webpack** adds the plugin to `webpack.config.js`; it runs the project analysis at build start
+and injects the loader into `module.rules`. The `tsconfig` line is the same.
+
+```js
+// webpack.config.js
+const { TestIdsWebpackPlugin } = require('@playwright-elements/testids/webpack');
+
+module.exports = {
+  plugins: [new TestIdsWebpackPlugin({ forward: ['./src/ui/NavLink#NavLink'] })],
+};
+```
+
+Or wire the loader manually, without the plugin (the loader runs its own analysis on first load):
+
+```js
+// webpack.config.js
+module.exports = {
+  module: {
+    rules: [{
+      test: /\.[cm]?[jt]sx?$/,
+      exclude: /node_modules/,
+      enforce: 'pre',
+      use: ['@playwright-elements/testids/webpack/loader'],
+    }],
+  },
+};
+```
+
+**Rsbuild** adds the plugin to `rsbuild.config.ts`. The `tsconfig` line is the same.
+
+```ts
+// rsbuild.config.ts
+import { defineConfig } from '@rsbuild/core';
+import { pluginTestIds } from '@playwright-elements/testids/rsbuild';
+
+export default defineConfig({ plugins: [pluginTestIds()] });
+```
+
+**Nuxt** adds the module to `nuxt.config.ts`. For Vite builds (the Nuxt 3+ default) it appends
+the Vite plugin; for webpack builds it appends the webpack loader rules. The `tsconfig` line is
+the same.
+
+```ts
+// nuxt.config.ts
+export default defineNuxtConfig({
+  modules: ['@playwright-elements/testids/nuxt'],
+  testIds: { forward: ['./app/components/NavLink.vue#default'] },
+});
+```
+
+**Angular** (17+, esbuild-based builder) adds the plugin through
+`@angular-builders/custom-esbuild`. The `tsconfig` line is the same. Angular's esbuild builder
+hands a plugin no `command`, so `ng serve` needs `lane: 'keep'` in the development configuration
+— or `PE_TESTIDS=on` for the E2E lane.
+
+```json
+// angular.json
+{
+  "builder": "@angular-builders/custom-esbuild:application",
+  "options": {
+    "plugins": ["@playwright-elements/testids/angular"]
+  },
+  "configurations": {
+    "development": {
+      "plugins": [["@playwright-elements/testids/angular", { "lane": "keep" }]]
+    }
+  }
+}
 ```
 
 ### Step 2. Your first ID
@@ -419,15 +489,18 @@ Macro mode fails the build — it does not warn — when:
 
 ## What survives
 
-The v2 surface, as `2.1.0` ships it:
+The v2 surface, as `2.2.0` ships it:
 
 | Entry | Exports |
 |---|---|
 | `/stamp` | `stampId`, `stampProps`, `stampSelector`, `stampExactSelector`, `stampFamilySelector`, `parseStampValue`, `encodeStampValue`, `validateStampPath`, `validateStampKey`, `isStampPath`, duplicate probes, `STAMP_VALUE_PREFIX`, `STAMP_KEY_SEPARATOR`, `STAMP_RESERVED_SEGMENTS`, `TEST_ID_MACRO_NAME`, types `TestId` / `StampKeyArgument` / `ParsedStamp` |
 | `/strippable` | `omitTestIdAttribute`, `testIds`, `TEST_IDS_ENABLED` |
 | `/macro` | the ambient `testIdProps` (types only) |
-| `/vite`, `/esbuild` | `testIdsPlugin` |
+| `/vite`, `/esbuild`, `/angular` | `testIdsPlugin` |
 | `/next` | `withTestIds` |
+| `/webpack` | `TestIdsWebpackPlugin`; `/webpack/loader` — the loader for manual `module.rules` wiring |
+| `/rsbuild` | `pluginTestIds` |
+| `/nuxt` | the Nuxt module (default export) |
 | CLI | `generate-registry generate \| check` |
 | generated | `ids`, `selectors`, `testIdAttribute` |
 
@@ -450,8 +523,8 @@ Deleted, not renamed — the survivors already cover it.
 ## Deliberate non-goals
 
 - No JSON manifests, no generator config, no options you must set.
-- No framework or bundler in the core — Vite, esbuild and Next.js are adapters over one transform.
-- No new public names in 2.0: it deleted and restructured. 2.1 adds the Next.js adapter and `forward`.
+- No framework or bundler in the core — Vite, esbuild, Next.js, webpack, Rsbuild, Nuxt and Angular are adapters over one transform.
+- No new public names in 2.0: it deleted and restructured. 2.1 adds the Next.js adapter and `forward`. 2.2 adds the webpack, Rsbuild, Nuxt and Angular adapters.
 - No dual lane, no `strip: 'strict'` opt-in.
 - No custom attribute names in macro mode (`data-testid` is fixed).
 - No dynamic paths: a path is a literal, a key is a value.

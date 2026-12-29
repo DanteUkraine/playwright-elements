@@ -59,14 +59,16 @@ const analyze = (code: string): ReturnType<typeof analyzeStamps> => {
 const codes = (code: string): string[] => analyze(code).diagnostics.map((diagnostic) => diagnostic.code);
 
 /**
- * The strict lane's writer check over one module, shaped like a verdict.
+ * The writer check over one module, shaped like a verdict.
  *
- * `findSpreadMutation` is what the build runs to refuse a write into a spread
- * object (`RETAINED_ATTRIBUTE`) while the E2E lane keeps the attribute. Macro
- * mode no longer reasons about writes at all - it accepts three proven forms and
- * refuses everything else - so the shapes below are pinned against the function
- * that still implements the reasoning, not against the macro verdict. The call
- * summary is gone: it had no entry point, so its tests went with it.
+ * `findSpreadMutation` is the reasoning that refused a write into a spread
+ * object (`RETAINED_ATTRIBUTE`) while the E2E lane kept the attribute. The 1.x
+ * strict lane was its only caller and 2.x dropped that lane, so no build runs it
+ * today: macro mode accepts three proven forms and refuses everything else. The
+ * shapes below are pinned against the function that still implements the
+ * reasoning, as an oracle for the lane that no longer calls it - not against the
+ * macro verdict. The call summary is gone: it had no entry point, so its tests
+ * went with it.
  */
 const strictAnalyze = (code: string): { diagnostics: { code: string; message: string }[] } => {
   const dir = mkdtempSync(join(tmpdir(), 'pe-mutation-'));

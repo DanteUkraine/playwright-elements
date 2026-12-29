@@ -45,7 +45,7 @@ for entry in "${ENTRY_POINTS[@]}"; do
 done
 
 # Also test the standalone testids package entry point
-for entry in index stamp strippable vite esbuild next macro; do
+for entry in index stamp strippable vite esbuild next macro webpack rsbuild nuxt angular; do
   echo "Testing packages/testids/lib/${entry}.js (standalone package)..."
   if node -e "require('./packages/testids/lib/${entry}')" > /dev/null 2>&1; then
     echo "  ✅ PASS: packages/testids/lib/${entry}.js"
@@ -55,6 +55,16 @@ for entry in index stamp strippable vite esbuild next macro; do
     FAILED=$((FAILED + 1))
   fi
 done
+
+# The webpack loader is a file subpath, not a directory index.
+echo "Testing packages/testids/lib/webpack/loader.js (standalone package)..."
+if node -e "require('./packages/testids/lib/webpack/loader')" > /dev/null 2>&1; then
+  echo "  ✅ PASS: packages/testids/lib/webpack/loader.js"
+  PASSED=$((PASSED + 1))
+else
+  echo "  ❌ FAIL: packages/testids/lib/webpack/loader.js (standalone package entry)"
+  FAILED=$((FAILED + 1))
+fi
 
 echo ""
 echo "=========================================="

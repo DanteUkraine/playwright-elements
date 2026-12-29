@@ -3,6 +3,14 @@
  * the build adapters and the generated module will read. Browser checks run in
  * real Chromium: a selector must parse and match the exact attribute value even
  * for keys with separators, quotes, spaces and Unicode.
+ *
+ * The import is the BUILT module, not the source. `lib/stamp.js` is what ships
+ * and what a consumer's bundle, the CLI and every adapter load, so it is what
+ * the coverage gate measures; reading the source here left the shipped copy at
+ * 63% with whole functions never executed outside a spawned process. The types
+ * still come from the build's own declarations, so a change to the public shape
+ * is a compile error in this file either way. `npm run build` before the suite
+ * is already required by the adapter specs.
  */
 
 import { test, expect, chromium, type Browser } from '@playwright/test';
@@ -25,7 +33,7 @@ import {
   findDuplicateStampValues,
   assertNoDuplicateStamps,
   type TestId,
-} from '../src/stamp';
+} from '../lib/stamp';
 
 test.describe('path grammar', () => {
   test('accepts dot-separated segments starting with a lowercase ASCII letter', () => {

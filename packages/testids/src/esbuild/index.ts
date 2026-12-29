@@ -32,12 +32,10 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { dirname, resolve as resolvePath } from 'node:path';
-import { parseForwardEntries } from '../cli/forward';
 import { loadTypescript, type Ts } from '../cli/tsload';
-import type { Diagnostic } from '../cli/diagnostics';
 import { flagVariant, isOwnStrippable, pathKey } from '../vite/paths';
 import { analyzeMacroProject, formatDiagnostics, type ProjectModule } from '../vite/project';
+import { importsRegistry, parseForwardOrThrow, resolveRegistryPath, resolveStripLane } from '../vite/analysis';
 import {
   forceHelperModule,
   isMacroModuleId,
@@ -103,15 +101,6 @@ export interface EsbuildPluginOptions {
   readonly forward?: readonly string[];
 }
 
-/** The stamp lane: the explicit option, then `PE_TESTIDS`, then "a build strips". */
-const stripLane = (options: EsbuildPluginOptions): boolean => {
-  if (options.lane !== undefined) return options.lane === 'strip';
-  const flag = process.env.PE_TESTIDS;
-  if (flag === 'off') return true;
-  if (flag === 'on') return false;
-  return true;
-};
-
 /**
  * The lane flag as a module. `strippable` imports `./flag`, and this decides
  * which copy the bundle receives: a browser has no `process`, no `define`
@@ -123,35 +112,15 @@ const stripLane = (options: EsbuildPluginOptions): boolean => {
 
 const format = formatDiagnostics;
 
-/** True when the module imports the generated registry into the browser graph. */
-const importsRegistry = (ts: Ts, sourceFile: import('typescript').SourceFile, file: string, registry: string): Diagnostic | undefined => {
-  for (const statement of sourceFile.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
-    const specifier = statement.moduleSpecifier.text;
-    if (!specifier.startsWith('.')) continue;
-    const target = pathKey(resolvePath(dirname(file), specifier));
-    // The specifier may or may not carry the extension (esbuild resolves both).
-    if (target !== registry && `${target}.ts` !== registry && `${target}.tsx` !== registry) continue;
-    const pos = sourceFile.getLineAndCharacterOfPosition(statement.getStart(sourceFile));
-    return {
-      code: 'MACRO_REGISTRY_IMPORT',
-      location: `${file}:${pos.line + 1}:${pos.character + 1}`,
-      message: 'the generated registry is a test artifact: app code must not import it, or the module that reads test IDs ships to production. Import it from your tests instead',
-    };
-  }
-  return undefined;
-};
-
 export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin {
-  const forwardEntries = parseForwardEntries(options.forward ?? []);
-  if (forwardEntries.errors.length) throw new Error(`[playwright-elements/testids] ${forwardEntries.errors.join('; ')}`);
+  const forwardEntries = parseForwardOrThrow(options.forward ?? []);
   return {
     name: 'playwright-elements-testids',
     // esbuild calls setup once per build or context, so a plugin shared by two builds keeps their state apart.
     setup(build) {
       // Read once per build: the environment cannot change mid-build, and both
       // hooks must answer with the same lane.
-      const strip = stripLane(options);
+      const strip = resolveStripLane(options.lane, true);
       /** Per-file program data: the checker is what makes a keyed stamp provable. */
       let program = new Map<string, ProjectModule>();
       let ts: Ts | undefined;
@@ -163,9 +132,9 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
       };
       build.onStart(async () => {
         root = pathKey(build.initialOptions.absWorkingDir ?? process.cwd());
-        registry = pathKey(resolvePath(root, options.registry ?? 'src/testIds/registry.generated.ts'));
+        registry = resolveRegistryPath(root, options.registry);
         ts = await loadTypescript();
-        const analysis = analyzeMacroProject(ts, root, registry, forwardEntries.entries);
+        const analysis = analyzeMacroProject(ts, root, registry, forwardEntries);
         program = analysis.modules;
         if (analysis.diagnostics.length) {
           throw new Error(`[playwright-elements/testids] macro build failed:\n${format(analysis.diagnostics)}`);
@@ -199,7 +168,7 @@ export function testIdsPlugin(options: EsbuildPluginOptions = {}): EsbuildPlugin
             sourceFile,
             current?.checker,
             current !== undefined,
-            current?.forward ?? (forwardEntries.entries.length ? 'unread' : undefined),
+            current?.forward ?? (forwardEntries.length ? 'unread' : undefined),
             true,
           );
           if (result.errors.length) {

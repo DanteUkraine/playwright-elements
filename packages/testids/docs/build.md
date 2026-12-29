@@ -6,7 +6,8 @@ Two decisions, and they are independent:
   not (runtime mode). An environment variable never chooses it.
 - **The lane** - does the attribute appear? - is chosen by `PE_TESTIDS`, and the whole matrix is
   in [Environment variables](#environment-variables). A build tool that cannot tell its own dev
-  loop from its build - esbuild is one - also takes `lane`, which beats `PE_TESTIDS`.
+  loop from its build - esbuild, webpack, Rsbuild, Nuxt and Angular are such - also takes `lane`,
+  which beats `PE_TESTIDS`.
 
 ## What is tested
 
@@ -15,6 +16,10 @@ Two decisions, and they are independent:
 | Vite | 8.4.1 (the pin) and 5.x (the floor, `adapter-vite-floor.spec.ts`, both lanes) | 5 and later; 6.x and 7.x are not run separately |
 | esbuild | 0.28.x, the adapter's own devDependency | not a dependency: the plugin is typed structurally and takes whatever esbuild you build with |
 | Next.js | 16.4.6, Turbopack and webpack, both lanes, an App Router and a Pages Router page, and `next dev` (`adapter-next.spec.ts`) | not a dependency, and the installed version is not checked: the config and the bundler hooks are typed structurally; other versions are not run |
+| webpack | the plugin's hooks and the loader driven with the protocol webpack documents, on the no-framework fixture, both lanes (`adapter-webpack.spec.ts`) | not a dependency: typed structurally against the compiler and loader shapes; Rspack's webpack-compatible loader API works with the same loader |
+| Rsbuild | `pluginTestIds` driven through `api.transform` and `api.onBeforeBuild` on the same fixture, both actions (`adapter-rsbuild.spec.ts`) | not a dependency: typed structurally against the plugin API |
+| Nuxt | the classic module function driven with a mock Nuxt instance - both hooks, option resolution, the lane on the Vite path (`adapter-nuxt.spec.ts`) | not a dependency: no `@nuxt/kit` import |
+| Angular | the esbuild plugin re-export driven as `/angular`, both lanes (`adapter-angular.spec.ts`) | not a dependency: it is the esbuild adapter with Angular's option types |
 | TypeScript | 6.0.3, plus a spec that rejects 7 | peer range `>=5.0.0 <7.0.0` |
 
 The lanes are proved in a browser, not inferred: macro mode by building a three-component fixture
@@ -253,6 +258,99 @@ under another glob that sets `type` (`'*.svg'` with `type: 'ecmascript'`). An im
 changes as text the adapter did not analyse, while `next dev` judges that text as an edit. The
 artifact scan and the runtime import audit are Vite's alone, as on Lane C: check the build output
 the way that section shows.
+
+## Lane E: webpack
+
+```js
+// webpack.config.js
+const { TestIdsWebpackPlugin } = require('@playwright-elements/testids/webpack');
+
+module.exports = {
+  plugins: [new TestIdsWebpackPlugin({ forward: ['./src/ui/NavLink#NavLink'] })],
+};
+```
+
+The exact config, including the manual loader wiring (`/webpack/loader` without the plugin), is in
+the [package README](../README.md). `TestIdsWebpackPlugin` runs the whole-project analysis at
+`beforeRun`/`watchRun` and fails the build with `file:line:col` before a module compiles, and appends
+two `module.rules` entries: one routes project sources through the loader with `enforce: 'pre'`, one
+swaps the package's lane flag for the lane's constant. The loader also refuses a module that imports
+the generated registry (`MACRO_REGISTRY_IMPORT`).
+
+| Command | The lane |
+|---|---|
+| `mode: 'production'` (or no mode) | strips |
+| `mode: 'development'` | keeps |
+
+`PE_TESTIDS` overrides the mode and `lane` overrides `PE_TESTIDS`, as on Lane C. `registry`, `forward`
+and `root` mean what they mean for the Next.js adapter. Used standalone, the loader runs the same
+analysis on first load, cached per root+registry+lane+forward — without the plugin the project-wide
+diagnostics still fail the first module they belong to.
+
+The adapter is typed structurally against the compiler and loader shapes, so the package never
+imports `webpack`: Rspack's webpack-compatible plugin and loader API works with the same plugin and
+loader.
+
+## Lane F: Rsbuild
+
+```ts
+// rsbuild.config.ts
+import { defineConfig } from '@rsbuild/core';
+import { pluginTestIds } from '@playwright-elements/testids/rsbuild';
+
+export default defineConfig({ plugins: [pluginTestIds()] });
+```
+
+`pluginTestIds()` registers two `api.transform` descriptors with `enforce: 'pre'` — one swaps the
+lane flag, one rewrites project modules with the shared transform and refuses a registry import — and
+runs the whole-project analysis at `api.onBeforeBuild` (the transform triggers it lazily as well, so a
+build that skips the hook still fails on the first module).
+
+| Action | The lane |
+|---|---|
+| `build` | strips |
+| `dev` | keeps |
+
+`PE_TESTIDS` overrides the action and `lane` overrides `PE_TESTIDS`. `registry`, `forward` and
+`root` mean what they mean for the webpack adapter. Typed structurally against the plugin API: the
+package never imports `@rsbuild/core`.
+
+## Lane G: Nuxt
+
+```ts
+// nuxt.config.ts
+export default defineNuxtConfig({
+  modules: ['@playwright-elements/testids/nuxt'],
+  testIds: { forward: ['./app/components/NavLink.vue#default'] },
+});
+```
+
+The module is a plain function in the classic Nuxt format - no `@nuxt/kit` import, so the package
+never depends on Nuxt. For Vite builds (the Nuxt 3+ default) the `vite:extendConfig` hook appends
+the Vite plugin of Lane A, so everything that lane says applies, including its artifact scan; a
+Nuxt-level `lane` is applied through `PE_TESTIDS` for this path, since the Vite plugin reads the
+command and the environment, not a `lane` option. For webpack builds the `webpack:config` hook
+appends the webpack adapter's loader rules, so Lane E applies, `lane` included. Options are read from
+the inline module options first, then the `testIds` key of the Nuxt config.
+
+## Lane H: Angular
+
+```json
+// angular.json
+{
+  "builder": "@angular-builders/custom-esbuild:application",
+  "options": { "plugins": ["@playwright-elements/testids/angular"] },
+  "configurations": {
+    "development": { "plugins": [["@playwright-elements/testids/angular", { "lane": "keep" }]] }
+  }
+}
+```
+
+Angular 17+ builds with esbuild, so this lane is the esbuild plugin of Lane C re-exported with
+Angular's option types - no code is duplicated. Angular's esbuild builder hands a plugin no
+`command`, so `ng serve` is the same build as `ng build` and the default ("a build strips") would
+strip test IDs from a dev-server bundle: pass `lane: 'keep'` in the development configuration, or set
+`PE_TESTIDS=on` for the E2E lane. `registry` and `forward` mean what they mean for the esbuild plugin.
 
 ## Environment variables
 

@@ -1,6 +1,6 @@
 {
   "name": "@playwright-elements/testids",
-  "version": "2.1.1",
+  "version": "2.2.0-rc1",
   "description": "Zero-dependency, type-safe test ID generation for Playwright and beyond.",
   "type": "commonjs",
   "main": "lib/index.js",
@@ -19,6 +19,10 @@
     ".": {
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
+    },
+    "./angular": {
+      "types": "./lib/angular/index.d.ts",
+      "default": "./lib/angular/index.js"
     },
     "./strippable": {
       "types": "./lib/strippable.d.ts",
@@ -44,6 +48,22 @@
     "./next": {
       "types": "./lib/next/index.d.ts",
       "default": "./lib/next/index.js"
+    },
+    "./nuxt": {
+      "types": "./lib/nuxt/index.d.ts",
+      "default": "./lib/nuxt/index.js"
+    },
+    "./rsbuild": {
+      "types": "./lib/rsbuild/index.d.ts",
+      "default": "./lib/rsbuild/index.js"
+    },
+    "./webpack": {
+      "types": "./lib/webpack/index.d.ts",
+      "default": "./lib/webpack/index.js"
+    },
+    "./webpack/loader": {
+      "types": "./lib/webpack/loader.d.ts",
+      "default": "./lib/webpack/loader.js"
     }
   },
   "publishConfig": {

@@ -7,8 +7,8 @@
       "name": "vite adapter",
       "$comment": "src/vite/project.ts is the esbuild and Next.js adapters' project analysis, not the Vite adapter's: they run it from lib, so it is gated in the next group (lib/vite/project.js, min 99), and excluding it here lowers no floor.",
       "prefix": "packages/testids/src/vite/",
-      "min": 65,
-      "target": 68,
+      "min": 83,
+      "target": 90,
       "exclude": [
         "packages/testids/src/vite/project.ts"
       ]
@@ -39,14 +39,23 @@
     },
     {
       "name": "runtime modules",
+      "$comment": "The excluded files hold no executable logic: `macro.js` is the type-only ambient declaration (it exports nothing at run time) and each `options.js`/`types.js` compiles to a doc comment plus Object.defineProperty(exports,'__esModule'). They are never required, so no test can execute a line of them, and counting them is the same defect the gate already avoids by excluding *.d.ts. Everything else under lib/ is executable and gated here.",
       "prefix": "packages/testids/lib/",
       "exclude": [
         "packages/testids/lib/cli/",
         "packages/testids/lib/vite/",
-        "packages/testids/lib/analyze/"
+        "packages/testids/lib/analyze/",
+        "packages/testids/lib/macro.js",
+        "packages/testids/lib/webpack/options.js",
+        "packages/testids/lib/webpack/types.js",
+        "packages/testids/lib/rsbuild/options.js",
+        "packages/testids/lib/rsbuild/types.js",
+        "packages/testids/lib/nuxt/options.js",
+        "packages/testids/lib/nuxt/types.js",
+        "packages/testids/lib/angular/options.js"
       ],
-      "min": 74,
-      "target": 78
+      "min": 97,
+      "target": 99
     }
   ]
 }

@@ -255,7 +255,10 @@ export function parseModule(ts: Ts, file: string, code: string): import('typescr
     ? ts.ScriptKind.JSX
     : /\.[cm]?tsx$/.test(file)
       ? ts.ScriptKind.TSX
-      : /\.js$/.test(file)
+      : // `[cm]?` like every other extension test in the package (`SOURCE_RE`,
+        // `MODULE_TEST`, `DECLARATION`, `TEST_FILE`, `parseJsxModule`): without
+        // it `.mjs` and `.cjs` matched nothing and fell through to `TS`.
+        /\.[cm]?js$/.test(file)
         ? ts.ScriptKind.JS
         : ts.ScriptKind.TS;
   return ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, scriptKind);
