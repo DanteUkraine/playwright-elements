@@ -45,7 +45,9 @@ src/
   cli/              node-only: program, scan, stamps (analyzer), stamp-calls, dom-writes,
                     forward, render-stamps, emit, header, diagnostics, tsload, resolve
   vite/             the Vite adapter (index.ts) and the shared transform (macro.ts), plus
-                    the pure helpers it splits into (maps, html, paths, ...)
+                    the pure helpers it splits into (maps, html, paths, ...) and the node-only
+                    glue the bundler adapters share (analysis.ts: lane precedence, registry
+                    path, module-path tests, registry-import refusal, analysis cache)
   esbuild/          the esbuild adapter over ../vite/macro and ../vite/project
   next/             the Next.js adapter: withTestIds (index.ts), its loader, the transform
                     cache the loader reads, the per-module transform both share, and the
