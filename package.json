@@ -88,7 +88,7 @@
   "devDependencies": {
     "@eslint/js": "^8.57.0",
     "@playwright/test": "^1.65.0",
-    "@types/bun": "^1.4.4",
+    "@types/bun": "^1.5.0",
     "@types/chai": "^5.2.3",
     "@types/chai-as-promised": "^7.1.5",
     "@types/lodash.clonedeep": "^4.5.9",
