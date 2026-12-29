@@ -244,25 +244,3 @@ export function resolveProject(ts: Ts, cwd: string, projectFlag: string | undefi
   ];
   return { root, files, options, notes, projects: [{ root, files, options }] };
 }
-
-/** True when the file is one of the project sources (not a lib file). */
-export function isProjectFile(project: ProjectSpec, file: string): boolean {
-  return project.files.includes(resolve(file));
-}
-
-/**
- * Project root without parsing the project file: the generator reads exactly one
- * `--from` file, so a root tsconfig whose `include` matches nothing (or whose
- * parse would error) must not block it - only the root directory matters.
- */
-export function resolveProjectRoot(cwd: string, projectFlag: string | undefined): { root: string; tsconfig?: string } {
-  if (projectFlag) {
-    const tsconfig = isAbsolute(projectFlag) ? projectFlag : resolve(cwd, projectFlag);
-    if (!existsSync(tsconfig)) {
-      throw new Failure([{ code: 'TSCONFIG', location: tsconfig, message: 'tsconfig not found' }]);
-    }
-    return { root: dirname(tsconfig), tsconfig };
-  }
-  const found = findTsconfig(cwd);
-  return found ? { root: dirname(found), tsconfig: found } : { root: resolve(cwd) };
-}
