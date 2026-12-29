@@ -23,7 +23,7 @@ code, the environment matrix, the generated module — is
 ## Before you start
 
 - Node ≥ 22, TypeScript ≥ 5.4.
-- A frontend app that already builds (Vite/Rollup, esbuild or Next.js).
+- A frontend app that already builds (Vite/Rollup, esbuild, Next.js, webpack, Rspack/Rsbuild, Nuxt or Angular).
 - `npm install -D @playwright-elements/testids`.
 
 You do not need to change how you write tests, and you do not need a registry file by hand.
@@ -72,6 +72,20 @@ import { withTestIds } from '@playwright-elements/testids/next'
 
 export default withTestIds({ /* your config */ }, { forward: ['next/link#default'] })
 ```
+
+**webpack**, **Rsbuild**, **Nuxt** and **Angular** wire the same transform through their own
+hooks, and the `tsconfig` line stays the same:
+
+- **webpack** — `TestIdsWebpackPlugin` analyses the project at build start and appends its
+  `module.rules` entries, or add `@playwright-elements/testids/webpack/loader` to them yourself.
+- **Rsbuild** — `pluginTestIds()` registers the flag swap and the module transform, and runs the
+  analysis `onBeforeBuild`.
+- **Nuxt** — add the module to `modules`; a Vite build appends the Vite plugin, a webpack build
+  appends the loader rules.
+- **Angular** — the esbuild plugin re-exported for `@angular-builders/custom-esbuild`.
+
+Each setup, with the exact config, is in the
+[package README](https://github.com/DanteUkraine/playwright-elements/blob/main/packages/testids/README.md).
 
 ### 2. Your first ID
 
@@ -299,8 +313,11 @@ Macro mode fails the build — it does not warn — when:
 | `/stamp` | `stampId`, `stampProps`, `stampSelector`, `stampExactSelector`, `stampFamilySelector`, `parseStampValue`, `encodeStampValue`, `validateStampPath`, `validateStampKey`, `isStampPath`, `findDuplicateStamps`, `findDuplicateStampValues`, `assertNoDuplicateStamps`, `STAMP_VALUE_PREFIX`, `STAMP_KEY_SEPARATOR`, `STAMP_RESERVED_SEGMENTS`, `TEST_ID_MACRO_NAME`, types `TestId` / `StampKeyArgument` / `ParsedStamp` |
 | `/strippable` | `omitTestIdAttribute`, `testIds`, `TEST_IDS_ENABLED` |
 | `/macro` | the ambient `testIdProps` (types only) |
-| `/vite`, `/esbuild` | `testIdsPlugin` |
+| `/vite`, `/esbuild`, `/angular` | `testIdsPlugin` |
 | `/next` | `withTestIds` |
+| `/webpack` | `TestIdsWebpackPlugin`; `/webpack/loader` — the loader for manual `module.rules` wiring |
+| `/rsbuild` | `pluginTestIds` |
+| `/nuxt` | the Nuxt module (default export) |
 | CLI | `generate-registry generate \| check` |
 | generated | `ids`, `selectors`, `testIdAttribute` |
 
