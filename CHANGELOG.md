@@ -48,6 +48,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lane concern (`ng serve` needs `lane: 'keep'` or `PE_TESTIDS=on`). Typed
   structurally — no `esbuild` or `@angular-devkit` dependency.
 
+## @playwright-elements/testids [2.1.1] - 2026-12-28
+
+All of these are in the Vite adapter; the generator and the other adapters are unchanged.
+
+### 🐛 Fixed
+
+- The whole project was analysed again for every module the scan does not list. A `*.test.*` or
+  `*.spec.*` file is never listed, so under Vitest each `.test.tsx` cost one full analysis, and so
+  did each module no tsconfig includes. The project is now analysed again only for a module that
+  joins it, or one whose file changed. Twelve test files of a project of 2,100 modules went from 13
+  analyses and 117 s to one analysis and 8 s.
+- Under Vitest, a test file whose mocks write `data-testid` or spread their props was refused as
+  `RAW_ATTRIBUTE` or `UNSAFE_SPREAD` and did not load. A test file that is served is now spared those
+  two; a stamp in it is still refused, and a build that bundles one still judges it whole.
+- A stamp in a directory linked into the project was refused as `DUPLICATE_PATH` with itself, in
+  `vite build` and `vite dev` alike. A file the tsconfigs list by two paths is still refused, as
+  `generate-registry` refuses it.
+- A module that another plugin changed before `testIdsPlugin()` read it cost an analysis on every
+  request. A stamp in such a module is still `MACRO_OUT_OF_PROJECT`, and the refusal now gives the
+  fix: list `testIdsPlugin()` before that plugin.
+- In `vite dev`, a module saved or created while a tsconfig could not be read (saved half-way)
+  dropped the project analysis, and every stamp was refused as `MACRO_OUT_OF_PROJECT`, some of them
+  even after the tsconfig was whole again. The last analysis now stays, and the refusal of the
+  module that did change gives the tsconfig's own error.
+- In `vite dev`, a refused module stayed refused when the cause was fixed in another file: the
+  tsconfig that did not include it or lacked a `paths` entry, the type of its key, a second
+  declaration of its path. It took an edit of the module or a restart. The plugin now looks at the
+  project on disk before it refuses.
+
 ---
 
 ## @playwright-elements/testids [2.1.0] - 2026-12-22

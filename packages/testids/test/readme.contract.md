@@ -61,6 +61,11 @@ export default defineConfig({ plugins: [testIdsPlugin(), react()] })
 
 Nothing else to configure. `testIdProps` needs no import — it is a reserved macro.
 
+List `testIdsPlugin()` before any other plugin with `enforce: 'pre'`: a stamp in a module that
+another plugin changed first is refused. **Vitest** runs the same plugin. A test file it serves
+(`*.test.*`, `*.spec.*`) may write `data-testid` and spread props, as mocks do; a build that bundles
+the file refuses both, and a stamp in it is refused in either case.
+
 **Next.js** takes no plugin: wrap the config, and `next build` (Turbopack or webpack) and
 `next dev` all run the transform. Keep `withTestIds` the outermost wrapper: it returns a config
 function. The `tsconfig` line is the same.
