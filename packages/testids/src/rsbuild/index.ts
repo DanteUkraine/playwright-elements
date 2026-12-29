@@ -23,12 +23,19 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { dirname, resolve as resolvePath } from 'node:path';
-import type { Diagnostic } from '../cli/diagnostics';
-import { parseForwardEntries } from '../cli/forward';
-import { loadTypescript, type Ts } from '../cli/tsload';
 import { flagVariant, isOwnPackageFile, pathKey } from '../vite/paths';
-import { analyzeMacroProject, formatDiagnostics } from '../vite/project';
+import {
+  cachedAnalysis,
+  DECLARATION_PATH,
+  FLAG_MODULE_PATH,
+  importsRegistry,
+  macroBuildFailed,
+  MODULE_TEST,
+  NODE_MODULES_PATH,
+  parseForwardOrThrow,
+  resolveRegistryPath,
+  resolveStripLane,
+} from '../vite/analysis';
 import {
   forceHelperModule,
   isMacroModuleId,
@@ -39,96 +46,18 @@ import {
   transformMacroModule,
 } from '../vite/macro';
 import type { RsbuildTestIdsOptions } from './options';
-import type { RsbuildAnalysisResult, RsbuildPlugin, RsbuildPluginApi, RsbuildTransformContext } from './types';
+import type { RsbuildPlugin, RsbuildPluginApi, RsbuildTransformContext } from './types';
 
-const MODULE_TEST = /\.[cm]?[jt]sx?$/;
-const FOREIGN = /[\\/]node_modules[\\/]/;
-const FLAG_PATH = /[\\/]lib[\\/]flag\.js$/;
-const DECLARATION = /\.d\.[cm]?ts$/;
-
-/** The lane: the explicit option, then `PE_TESTIDS`, then Rsbuild's action. */
-const stripLane = (options: RsbuildTestIdsOptions, action: string | undefined): boolean => {
-  if (options.lane !== undefined) return options.lane === 'strip';
-  const flag = process.env.PE_TESTIDS;
-  if (flag === 'off') return true;
-  if (flag === 'on') return false;
-  return action !== 'dev';
-};
-
-/** True when the module imports the generated registry into the browser graph. */
-const importsRegistry = (
-  ts: Ts,
-  sourceFile: import('typescript').SourceFile,
-  file: string,
-  registry: string,
-): Diagnostic | undefined => {
-  for (const statement of sourceFile.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
-    const specifier = statement.moduleSpecifier.text;
-    if (!specifier.startsWith('.')) continue;
-    const target = pathKey(resolvePath(dirname(file), specifier));
-    if (target !== registry && `${target}.ts` !== registry && `${target}.tsx` !== registry) continue;
-    const pos = sourceFile.getLineAndCharacterOfPosition(statement.getStart(sourceFile));
-    return {
-      code: 'MACRO_REGISTRY_IMPORT',
-      location: `${file}:${pos.line + 1}:${pos.character + 1}`,
-      message:
-        'the generated registry is a test artifact: app code must not import it, or the module that reads test IDs ships to production. Import it from your tests instead',
-    };
-  }
-  return undefined;
-};
-
-const failed = (diagnostics: readonly Diagnostic[]): Error =>
-  new Error(`[playwright-elements/testids] macro build failed:\n${formatDiagnostics(diagnostics)}`);
-
-/**
- * The analysis cache, keyed by `root\0registry\0strip\0forward`. A second
- * build with different options gets a different key and re-analyses.
- */
-const analysisCache = new Map<string, RsbuildAnalysisResult | Error>();
-
-const analysisKey = (root: string, registry: string, strip: boolean, forward: readonly string[]): string =>
-  `${root}\0${registry}\0${strip}\0${forward.join(',')}`;
-
+/** The analysis cache, keyed by `root\0registry\0strip\0forward`, shared with the webpack loader. */
 const getAnalysis = async (
   options: RsbuildTestIdsOptions,
   rootPath: string | undefined,
   action: string | undefined,
-): Promise<RsbuildAnalysisResult> => {
+) => {
   const root = pathKey(options.root ?? rootPath ?? process.cwd());
-  const strip = stripLane(options, action);
-  const registry = pathKey(resolvePath(root, options.registry ?? 'src/testIds/registry.generated.ts'));
-  const forward = options.forward ?? [];
-  const key = analysisKey(root, registry, strip, forward);
-
-  const cached = analysisCache.get(key);
-  if (cached instanceof Error) throw cached;
-  if (cached) return cached;
-
-  try {
-    const forwardEntries = parseForwardEntries(forward);
-    if (forwardEntries.errors.length) {
-      throw new Error(`[playwright-elements/testids] ${forwardEntries.errors.join('; ')}`);
-    }
-    const ts = await loadTypescript();
-    const result = analyzeMacroProject(ts, root, registry, forwardEntries.entries);
-    if (result.diagnostics.length) throw failed(result.diagnostics);
-    const analysis: RsbuildAnalysisResult = {
-      modules: result.modules,
-      ts,
-      root,
-      registry,
-      strip,
-      forwardEntries: forwardEntries.entries,
-    };
-    analysisCache.set(key, analysis);
-    return analysis;
-  } catch (error) {
-    const err = error instanceof Error ? error : new Error(String(error));
-    analysisCache.set(key, err);
-    throw err;
-  }
+  const strip = resolveStripLane(options.lane, action !== 'dev');
+  const registry = resolveRegistryPath(root, options.registry);
+  return cachedAnalysis(root, registry, strip, options.forward ?? []);
 };
 
 /** The module path from an Rsbuild transform context. */
@@ -138,17 +67,14 @@ const modulePath = (context: RsbuildTransformContext): string | undefined => {
 };
 
 export function pluginTestIds(options: RsbuildTestIdsOptions = {}): RsbuildPlugin {
-  const forwardEntries = parseForwardEntries(options.forward ?? []);
-  if (forwardEntries.errors.length) {
-    throw new Error(`[playwright-elements/testids] ${forwardEntries.errors.join('; ')}`);
-  }
+  parseForwardOrThrow(options.forward ?? []);
 
   return {
     name: 'playwright-elements-testids',
     setup(api: RsbuildPluginApi) {
       const action = api.context.action;
       const rootPath = api.context.rootPath;
-      const strip = stripLane(options, action);
+      const strip = resolveStripLane(options.lane, action !== 'dev');
 
       // Run the whole-project analysis before the build starts, so a
       // diagnostic fails with file:line:col before any module is compiled.
@@ -159,7 +85,7 @@ export function pluginTestIds(options: RsbuildTestIdsOptions = {}): RsbuildPlugi
       // Swap this package's lane flag for the constant variant the lane
       // decided: a browser bundle has no `process.env` to read it from.
       api.transform({
-        test: FLAG_PATH,
+        test: FLAG_MODULE_PATH,
         enforce: 'pre',
         transform: async (_content, context) => {
           const file = modulePath(context);
@@ -175,7 +101,7 @@ export function pluginTestIds(options: RsbuildTestIdsOptions = {}): RsbuildPlugi
         transform: async (content, context) => {
           const file = modulePath(context);
           if (!file) return undefined;
-          if (FOREIGN.test(file) || DECLARATION.test(file)) return undefined;
+          if (NODE_MODULES_PATH.test(file) || DECLARATION_PATH.test(file)) return undefined;
           if (isOwnPackageFile(file)) return undefined;
 
           const analysis = await getAnalysis(options, rootPath, action);
@@ -188,7 +114,7 @@ export function pluginTestIds(options: RsbuildTestIdsOptions = {}): RsbuildPlugi
           // Refuse a registry import before any transform.
           const sourceFile = current?.sourceFile ?? (isMacroModuleId(file) ? parseJsxModule(ts, file, code) : parseModule(ts, file, code));
           const registryImport = importsRegistry(ts, sourceFile, file, registry);
-          if (registryImport) throw failed([registryImport]);
+          if (registryImport) throw macroBuildFailed([registryImport]);
 
           if (isMacroModuleId(file)) {
             const result = transformMacroModule(
@@ -203,7 +129,7 @@ export function pluginTestIds(options: RsbuildTestIdsOptions = {}): RsbuildPlugi
               current?.forward,
               true,
             );
-            if (result.errors.length) throw failed(result.errors);
+            if (result.errors.length) throw macroBuildFailed(result.errors);
             if (result.code === null) return undefined;
             return { code: result.code };
           }
@@ -225,5 +151,4 @@ export type {
   RsbuildPluginApi,
   RsbuildPluginContext,
   RsbuildTransformContext,
-  RspackConfigLike,
 } from './types';

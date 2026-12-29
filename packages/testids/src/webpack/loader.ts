@@ -26,12 +26,19 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { dirname, resolve as resolvePath } from 'node:path';
-import type { Diagnostic } from '../cli/diagnostics';
-import { parseForwardEntries } from '../cli/forward';
-import { loadTypescript, type Ts } from '../cli/tsload';
 import { flagVariant, isOwnPackageFile, pathKey } from '../vite/paths';
-import { analyzeMacroProject, formatDiagnostics } from '../vite/project';
+import {
+  cachedAnalysis,
+  DECLARATION_PATH,
+  FLAG_MODULE_PATH,
+  importsRegistry,
+  macroBuildFailed,
+  MODULE_TEST,
+  NODE_MODULES_PATH,
+  resolveRegistryPath,
+  resolveStripLane,
+  type AdapterAnalysis,
+} from '../vite/analysis';
 import {
   forceHelperModule,
   isMacroModuleId,
@@ -44,100 +51,24 @@ import {
 import type { WebpackLoaderContext, WebpackAnalysisResult } from './types';
 import type { WebpackTestIdsOptions } from './options';
 
-const MODULE_TEST = /\.[cm]?[jt]sx?$/;
-const FOREIGN = /[\\/]node_modules[\\/]/;
-const FLAG_PATH = /[\\/]lib[\\/]flag\.js$/;
-const DECLARATION = /\.d\.[cm]?ts$/;
-
-/** The lane: the explicit option, then `PE_TESTIDS`, then webpack's `mode`. */
-const stripLane = (options: WebpackTestIdsOptions, mode: string | undefined): boolean => {
-  if (options.lane !== undefined) return options.lane === 'strip';
-  const flag = process.env.PE_TESTIDS;
-  if (flag === 'off') return true;
-  if (flag === 'on') return false;
-  return mode !== 'development';
-};
-
-/** True when the module imports the generated registry into the browser graph. */
-const importsRegistry = (
-  ts: Ts,
-  sourceFile: import('typescript').SourceFile,
-  file: string,
-  registry: string,
-): Diagnostic | undefined => {
-  for (const statement of sourceFile.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
-    const specifier = statement.moduleSpecifier.text;
-    if (!specifier.startsWith('.')) continue;
-    const target = pathKey(resolvePath(dirname(file), specifier));
-    if (target !== registry && `${target}.ts` !== registry && `${target}.tsx` !== registry) continue;
-    const pos = sourceFile.getLineAndCharacterOfPosition(statement.getStart(sourceFile));
-    return {
-      code: 'MACRO_REGISTRY_IMPORT',
-      location: `${file}:${pos.line + 1}:${pos.character + 1}`,
-      message:
-        'the generated registry is a test artifact: app code must not import it, or the module that reads test IDs ships to production. Import it from your tests instead',
-    };
-  }
-  return undefined;
-};
-
-const failed = (diagnostics: readonly Diagnostic[]): Error =>
-  new Error(`[playwright-elements/testids] macro build failed:\n${formatDiagnostics(diagnostics)}`);
-
 /**
- * The analysis cache, keyed by `root\0registry\0strip\0forward`. The plugin
- * passes its own analysis through `options.__analysis`; a loader used
- * standalone runs and caches its own here. A second build with different
- * options gets a different key and re-analyses.
+ * The plugin's analysis when the plugin is in the build, else the shared
+ * module-level cache (keyed by root+registry+lane+forward) that a standalone
+ * loader fills on first load. A second build with different options gets a
+ * different key and re-analyses.
  */
-const analysisCache = new Map<string, WebpackAnalysisResult | Error>();
-
-const analysisKey = (root: string, registry: string, strip: boolean, forward: readonly string[]): string =>
-  `${root}\0${registry}\0${strip}\0${forward.join(',')}`;
-
 const getAnalysis = async (
   options: WebpackTestIdsOptions,
   rootContext: string,
   mode: string | undefined,
 ): Promise<WebpackAnalysisResult> => {
-  // The plugin's analysis, when the plugin is in the build.
-  const provided = (options as { __analysis?: WebpackAnalysisResult }).__analysis;
+  const provided = (options as { __analysis?: AdapterAnalysis }).__analysis;
   if (provided) return provided;
 
   const root = pathKey(options.root ?? rootContext ?? process.cwd());
-  const strip = stripLane(options, mode);
-  const registry = pathKey(resolvePath(root, options.registry ?? 'src/testIds/registry.generated.ts'));
-  const forward = options.forward ?? [];
-  const key = analysisKey(root, registry, strip, forward);
-
-  const cached = analysisCache.get(key);
-  if (cached instanceof Error) throw cached;
-  if (cached) return cached;
-
-  try {
-    const forwardEntries = parseForwardEntries(forward);
-    if (forwardEntries.errors.length) {
-      throw new Error(`[playwright-elements/testids] ${forwardEntries.errors.join('; ')}`);
-    }
-    const ts = await loadTypescript();
-    const result = analyzeMacroProject(ts, root, registry, forwardEntries.entries);
-    if (result.diagnostics.length) throw failed(result.diagnostics);
-    const analysis: WebpackAnalysisResult = {
-      modules: result.modules,
-      ts,
-      root,
-      registry,
-      strip,
-      forwardEntries: forwardEntries.entries,
-    };
-    analysisCache.set(key, analysis);
-    return analysis;
-  } catch (error) {
-    const err = error instanceof Error ? error : new Error(String(error));
-    analysisCache.set(key, err);
-    throw err;
-  }
+  const strip = resolveStripLane(options.lane, mode !== 'development');
+  const registry = resolveRegistryPath(root, options.registry);
+  return cachedAnalysis(root, registry, strip, options.forward ?? []);
 };
 
 function testIdsWebpackLoader(this: WebpackLoaderContext, source: string, inputMap?: unknown): void {
@@ -146,10 +77,13 @@ function testIdsWebpackLoader(this: WebpackLoaderContext, source: string, inputM
   const file = pathKey(this.resourcePath);
 
   // The lane flag of this package, swapped for the constant the lane decided:
-  // a browser bundle has no `process.env` to read it from.
-  if (FLAG_PATH.test(file)) {
+  // a browser bundle has no `process.env` to read it from. The lane is the
+  // plugin analysis's when the plugin ran (single source); standalone the
+  // loader resolves it from the option, the env and webpack's mode.
+  if (FLAG_MODULE_PATH.test(file)) {
     if (!isOwnPackageFile(file)) return done(null, source, inputMap);
-    const strip = stripLane(options, this.mode);
+    const provided = (options as { __analysis?: AdapterAnalysis }).__analysis;
+    const strip = provided ? provided.strip : resolveStripLane(options.lane, this.mode !== 'development');
     return done(null, readFileSync(flagVariant(file, strip), 'utf8'));
   }
 
@@ -157,7 +91,7 @@ function testIdsWebpackLoader(this: WebpackLoaderContext, source: string, inputM
   if (isOwnPackageFile(file)) return done(null, source, inputMap);
 
   // Only project modules are transformed; everything else passes through.
-  if (FOREIGN.test(file) || DECLARATION.test(file) || !MODULE_TEST.test(file)) {
+  if (NODE_MODULES_PATH.test(file) || DECLARATION_PATH.test(file) || !MODULE_TEST.test(file)) {
     return done(null, source, inputMap);
   }
 
@@ -172,7 +106,7 @@ function testIdsWebpackLoader(this: WebpackLoaderContext, source: string, inputM
     // Refuse a registry import before any transform.
     const sourceFile = current?.sourceFile ?? (isMacroModuleId(file) ? parseJsxModule(ts, file, code) : parseModule(ts, file, code));
     const registryImport = importsRegistry(ts, sourceFile, file, registry);
-    if (registryImport) return done(failed([registryImport]));
+    if (registryImport) return done(macroBuildFailed([registryImport]));
 
     if (isMacroModuleId(file)) {
       const result = transformMacroModule(
@@ -187,7 +121,7 @@ function testIdsWebpackLoader(this: WebpackLoaderContext, source: string, inputM
         current?.forward,
         true,
       );
-      if (result.errors.length) return done(failed(result.errors));
+      if (result.errors.length) return done(macroBuildFailed(result.errors));
       if (result.code === null) return done(null, source, inputMap);
       return done(null, result.code);
     }

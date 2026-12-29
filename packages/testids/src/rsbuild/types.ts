@@ -5,18 +5,10 @@
  * would make it a dependency, and the package declares none beyond TypeScript.
  */
 
-import type { Ts } from '../cli/tsload';
-import type { ProjectModule } from '../vite/project';
+import type { AdapterAnalysis } from '../vite/analysis';
 
 /** The result of the whole-project analysis, shared between plugin hooks. */
-export interface RsbuildAnalysisResult {
-  readonly modules: Map<string, ProjectModule>;
-  readonly ts: Ts;
-  readonly root: string;
-  readonly registry: string;
-  readonly strip: boolean;
-  readonly forwardEntries: readonly unknown[];
-}
+export type RsbuildAnalysisResult = AdapterAnalysis;
 
 /** The slice of Rsbuild's plugin API context this adapter reads. */
 export interface RsbuildPluginContext {
@@ -38,19 +30,7 @@ export interface RsbuildPluginApi {
     readonly enforce?: 'pre' | 'post';
     transform: (content: string, context: RsbuildTransformContext) => Promise<{ code: string; map?: unknown } | undefined>;
   }): void;
-  modifyRspackConfig(fn: (config: RspackConfigLike) => RspackConfigLike | Promise<RspackConfigLike>): void;
   onBeforeBuild(fn: () => Promise<void> | void): void;
-}
-
-/** The slice of a Rspack config this adapter modifies. */
-export interface RspackConfigLike {
-  readonly module?: {
-    rules?: unknown[];
-  };
-  readonly resolve?: {
-    readonly alias?: Record<string, string>;
-  };
-  [key: string]: unknown;
 }
 
 /** The Rsbuild plugin object shape. */

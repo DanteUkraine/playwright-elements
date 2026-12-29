@@ -525,6 +525,53 @@ test('the loader runs its own analysis when no plugin analysis is provided', asy
   expect(content).not.toContain('testIdProps');
 });
 
+test('the flag swap takes the lane from the plugin analysis, not from webpack mode', async () => {
+  // The plugin analysed in production (strip) but the loader context says
+  // development: the analysis is the single source for the lane, so the flag
+  // module still ships the strip variant.
+  const dir = fixtureDir();
+  const beforeRun = createMockHook<[WebpackCompilerLike]>();
+  const watchRun = createMockHook<[WebpackCompilerLike]>();
+  const compiler: WebpackCompilerLike = {
+    context: dir,
+    mode: 'production',
+    options: { module: { rules: [] } },
+    hooks: { beforeRun, watchRun },
+  };
+  const plugin = new TestIdsWebpackPlugin();
+  plugin.apply(compiler);
+  for (const cb of beforeRun.callbacks) await cb(compiler);
+  const analysis = (plugin as unknown as { analysis: WebpackAnalysisResult | undefined }).analysis;
+  expect(analysis?.strip).toBe(true);
+
+  const app = loaderHarness({ __analysis: analysis }, 'development', dir);
+  const flagFile = resolve(PKG_ROOT, 'lib', 'flag.js');
+  const content = await app.load(flagFile);
+  expect(content).toBe(readFileSync(resolve(PKG_ROOT, 'lib', 'flag.strip.js'), 'utf8'));
+});
+
+test('the flag swap follows the plugin analysis into the keep lane against a production mode', async () => {
+  const dir = fixtureDir();
+  const beforeRun = createMockHook<[WebpackCompilerLike]>();
+  const watchRun = createMockHook<[WebpackCompilerLike]>();
+  const compiler: WebpackCompilerLike = {
+    context: dir,
+    mode: 'development',
+    options: { module: { rules: [] } },
+    hooks: { beforeRun, watchRun },
+  };
+  const plugin = new TestIdsWebpackPlugin();
+  plugin.apply(compiler);
+  for (const cb of beforeRun.callbacks) await cb(compiler);
+  const analysis = (plugin as unknown as { analysis: WebpackAnalysisResult | undefined }).analysis;
+  expect(analysis?.strip).toBe(false);
+
+  const app = loaderHarness({ __analysis: analysis }, 'production', dir);
+  const flagFile = resolve(PKG_ROOT, 'lib', 'flag.js');
+  const content = await app.load(flagFile);
+  expect(content).toBe(readFileSync(resolve(PKG_ROOT, 'lib', 'flag.keep.js'), 'utf8'));
+});
+
 // ---------------------------------------------------------------------------
 // Type-level test: the plugin compiles where webpack's own type is required
 // ---------------------------------------------------------------------------

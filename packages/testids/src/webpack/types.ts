@@ -6,8 +6,7 @@
  * has other exported elements.
  */
 
-import type { Ts } from '../cli/tsload';
-import type { ProjectModule } from '../vite/project';
+import type { AdapterAnalysis } from '../vite/analysis';
 import type { WebpackTestIdsOptions } from './options';
 
 /** The slice of webpack's loader context this adapter uses. */
@@ -20,11 +19,4 @@ export interface WebpackLoaderContext {
 }
 
 /** The result of the whole-project analysis, cached on the options object. */
-export interface WebpackAnalysisResult {
-  readonly modules: Map<string, ProjectModule>;
-  readonly ts: Ts;
-  readonly root: string;
-  readonly registry: string;
-  readonly strip: boolean;
-  readonly forwardEntries: readonly unknown[];
-}
+export type WebpackAnalysisResult = AdapterAnalysis;

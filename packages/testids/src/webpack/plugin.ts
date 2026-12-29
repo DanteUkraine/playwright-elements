@@ -19,10 +19,20 @@
  */
 
 import { resolve as resolvePath } from 'node:path';
-import { parseForwardEntries, type ForwardEntry } from '../cli/forward';
+import type { ForwardEntry } from '../cli/forward';
 import { loadTypescript } from '../cli/tsload';
 import { pathKey } from '../vite/paths';
-import { analyzeMacroProject, formatDiagnostics, type ProjectAnalysis } from '../vite/project';
+import { analyzeMacroProject, type ProjectAnalysis } from '../vite/project';
+import {
+  FLAG_MODULE_PATH,
+  macroBuildFailed,
+  MODULE_TEST,
+  NODE_MODULES_PATH,
+  parseForwardOrThrow,
+  resolveRegistryPath,
+  resolveStripLane,
+  type AdapterAnalysis,
+} from '../vite/analysis';
 import type { WebpackTestIdsOptions } from './options';
 import type { WebpackAnalysisResult } from './types';
 
@@ -48,49 +58,34 @@ export interface HookLike<T extends unknown[]> {
 const PLUGIN_NAME = 'PlaywrightElementsTestIdsPlugin';
 const LOADER_PATH = resolvePath(__dirname, 'loader.js');
 
-/** The lane: the explicit option, then `PE_TESTIDS`, then webpack's `mode`. */
-const stripLane = (options: WebpackTestIdsOptions, mode: string | undefined): boolean => {
-  if (options.lane !== undefined) return options.lane === 'strip';
-  const flag = process.env.PE_TESTIDS;
-  if (flag === 'off') return true;
-  if (flag === 'on') return false;
-  return mode !== 'development';
-};
-
-const failed = (diagnostics: readonly import('../cli/diagnostics').Diagnostic[]): Error =>
-  new Error(`[playwright-elements/testids] macro build failed:\n${formatDiagnostics(diagnostics)}`);
-
 export class TestIdsWebpackPlugin {
   private readonly options: WebpackTestIdsOptions;
-  private readonly forwardEntries: { readonly entries: readonly ForwardEntry[]; readonly errors: readonly string[] };
+  private readonly forwardEntries: readonly ForwardEntry[];
   private analysis: WebpackAnalysisResult | undefined;
 
   constructor(options: WebpackTestIdsOptions = {}) {
     this.options = options;
-    this.forwardEntries = parseForwardEntries(options.forward ?? []);
-    if (this.forwardEntries.errors.length) {
-      throw new Error(`[playwright-elements/testids] ${this.forwardEntries.errors.join('; ')}`);
-    }
+    this.forwardEntries = parseForwardOrThrow(options.forward ?? []);
   }
 
   apply(compiler: WebpackCompilerLike): void {
     const root = pathKey(this.options.root ?? compiler.context ?? process.cwd());
-    const strip = stripLane(this.options, compiler.mode);
-    const registry = pathKey(resolvePath(root, this.options.registry ?? 'src/testIds/registry.generated.ts'));
+    const strip = resolveStripLane(this.options.lane, compiler.mode !== 'development');
+    const registry = resolveRegistryPath(root, this.options.registry);
     const plugin = this;
 
     const analyze = async (): Promise<void> => {
       const ts = await loadTypescript();
-      const result: ProjectAnalysis = analyzeMacroProject(ts, root, registry, plugin.forwardEntries.entries);
-      if (result.diagnostics.length) throw failed(result.diagnostics);
+      const result: ProjectAnalysis = analyzeMacroProject(ts, root, registry, plugin.forwardEntries);
+      if (result.diagnostics.length) throw macroBuildFailed(result.diagnostics);
       plugin.analysis = {
         modules: result.modules,
         ts,
         root,
         registry,
         strip,
-        forwardEntries: plugin.forwardEntries.entries,
-      };
+        forwardEntries: plugin.forwardEntries,
+      } satisfies AdapterAnalysis;
     };
 
     compiler.hooks.beforeRun.tapPromise(PLUGIN_NAME, analyze);
@@ -99,7 +94,11 @@ export class TestIdsWebpackPlugin {
     // Append the loader rule. `enforce: 'pre'` runs it before other loaders,
     // so it reads the module as it is on disk — the analysed text. The
     // analysis is read lazily through a getter: `beforeRun` fills it before
-    // any module is loaded, and the loader sees the same object.
+    // any module is loaded, and the loader sees the same object. The getter
+    // (not a plain property) survives only while webpack runs loaders
+    // in-process: under `thread-loader` the options are serialized, the
+    // getter is lost, and the loader falls back to its own cached analysis —
+    // slower, never wrong.
     const module = (compiler.options.module ??= { rules: [] });
     const rules = (module.rules ??= []);
     const loaderOptions = {
@@ -109,8 +108,8 @@ export class TestIdsWebpackPlugin {
       },
     };
     rules.push({
-      test: /\.[cm]?[jt]sx?$/,
-      exclude: /[\\/]node_modules[\\/]/,
+      test: MODULE_TEST,
+      exclude: NODE_MODULES_PATH,
       enforce: 'pre',
       use: [{ loader: LOADER_PATH, options: loaderOptions }],
     });
@@ -118,7 +117,7 @@ export class TestIdsWebpackPlugin {
     // The flag module swap: a rule that matches this package's `lib/flag.js`
     // routes it through the loader, which returns the lane's constant variant.
     rules.push({
-      test: /[\\/]lib[\\/]flag\.js$/,
+      test: FLAG_MODULE_PATH,
       enforce: 'pre',
       use: [{ loader: LOADER_PATH, options: { ...this.options } }],
     });

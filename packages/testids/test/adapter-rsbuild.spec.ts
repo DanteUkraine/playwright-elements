@@ -61,7 +61,6 @@ const rsbuildHarness = (options: RsbuildTestIdsOptions = {}, action: 'dev' | 'bu
     transform: (descriptor) => {
       transforms.push(descriptor);
     },
-    modifyRspackConfig: () => {},
     onBeforeBuild: (fn) => {
       beforeBuildCallbacks.push(fn);
     },

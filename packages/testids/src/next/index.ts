@@ -40,8 +40,16 @@ import { sortedDiagnostics, type Diagnostic } from '../cli/diagnostics';
 import { parseForwardEntries, type ForwardEntry } from '../cli/forward';
 import { resolveProject } from '../cli/scan';
 import { loadTypescript, type Ts } from '../cli/tsload';
+import {
+  DEFAULT_REGISTRY,
+  FLAG_MODULE_PATH,
+  macroBuildFailed,
+  MODULE_TEST,
+  NODE_MODULES_PATH,
+  resolveStripLane,
+} from '../vite/analysis';
 import { pathKey } from '../vite/paths';
-import { analyzeMacroProject, formatDiagnostics, type ProjectAnalysis } from '../vite/project';
+import { analyzeMacroProject, type ProjectAnalysis } from '../vite/project';
 import { MODULE_EXTENSIONS, hashText, readJson, writeJsonAtomic, type CachedModule, type DevServerAddress, type LoaderOptions, type TransformCache } from './cache';
 import { createDevProject } from './dev';
 import { transformModule } from './transform';
@@ -107,12 +115,7 @@ const BUILD_MARK = 'PE_TESTIDS_NEXT_BUILD';
 const PHASE_BUILD = 'phase-production-build';
 const PACKAGE = '@playwright-elements/testids';
 const LOADER = join(__dirname, 'loader.js');
-const DEFAULT_REGISTRY = 'src/testIds/registry.generated.ts';
 const MODULE_GLOBS = MODULE_EXTENSIONS.map((extension) => `*.${extension}`);
-const MODULE_TEST = /\.[cm]?[jt]sx?$/;
-const FOREIGN = /[\\/]node_modules[\\/]/;
-/** Any `lib/flag.js`: the loader keeps only this package's, by its manifest, wherever it is installed. */
-const FLAG_PATH = /[\\/]lib[\\/]flag\.js$/;
 
 const packageVersion = (): string => {
   try {
@@ -122,15 +125,6 @@ const packageVersion = (): string => {
   }
 };
 
-const stripLane = (options: NextTestIdsOptions, dev: boolean): boolean => {
-  if (options.lane !== undefined) return options.lane === 'strip';
-  if (process.env.PE_TESTIDS === 'off') return true;
-  if (process.env.PE_TESTIDS === 'on') return false;
-  return !dev;
-};
-
-const failed = (diagnostics: readonly Diagnostic[]): Error =>
-  new Error(`[playwright-elements/testids] macro build failed:\n${formatDiagnostics(sortedDiagnostics(diagnostics))}`);
 
 interface Prepared {
   readonly options: LoaderOptions & { kind: 'module' };
@@ -264,11 +258,11 @@ const prepare = async (
   const cached = readJson<TransformCache>(cacheFile);
   if (cached?.build !== build || cached.key !== key) {
     analysis = analyzeMacroProject(ts, root, registry, forward, skip);
-    if (analysis.diagnostics.length) throw failed(analysis.diagnostics);
+    if (analysis.diagnostics.length) throw macroBuildFailed(sortedDiagnostics(analysis.diagnostics));
     const files: Record<string, CachedModule> = {};
     for (const [file, entry] of analysis.modules) {
       const result = transformModule(ts, file, entry.sourceFile.text, strip, entry, forwarding);
-      if (result.errors.length) throw failed(result.errors);
+      if (result.errors.length) throw macroBuildFailed(sortedDiagnostics(result.errors));
       files[file] = {
         hash: hashText(entry.sourceFile.text),
         ...(result.code === null ? {} : { code: result.code, map: result.map ?? undefined }),
@@ -315,7 +309,7 @@ const asRules = (value: unknown): unknown[] => {
 const extend = (base: NextConfigLike, options: LoaderOptions & { kind: 'module' }): NextConfigLike => {
   const flag: LoaderOptions = { kind: 'flag', strip: options.strip, version: options.version };
   const moduleRule = { condition: { not: 'foreign' }, loaders: [{ loader: LOADER, options }] };
-  const flagRule = { condition: { path: FLAG_PATH }, loaders: [{ loader: LOADER, options: flag }] };
+  const flagRule = { condition: { path: FLAG_MODULE_PATH }, loaders: [{ loader: LOADER, options: flag }] };
   const existing = base.turbopack?.rules ?? {};
   // Ours first, so the loader reads the module as it is on disk: the analysed text.
   const rules: Record<string, unknown> = {};
@@ -335,8 +329,8 @@ const extend = (base: NextConfigLike, options: LoaderOptions & { kind: 'module' 
       // webpack runs the pre-loaders it matched from the last rule to the
       // first: appended, ours reads the module before any the project added.
       (module.rules ??= []).push(
-        { test: MODULE_TEST, exclude: FOREIGN, enforce: 'pre', use: [{ loader: LOADER, options, ident: identOf(options) }] },
-        { test: FLAG_PATH, enforce: 'pre', use: [{ loader: LOADER, options: flag, ident: identOf(flag) }] },
+        { test: MODULE_TEST, exclude: NODE_MODULES_PATH, enforce: 'pre', use: [{ loader: LOADER, options, ident: identOf(options) }] },
+        { test: FLAG_MODULE_PATH, enforce: 'pre', use: [{ loader: LOADER, options: flag, ident: identOf(flag) }] },
       );
       return resolved;
     },
@@ -363,7 +357,7 @@ export function withTestIds<C extends NextConfigLike = NextConfigLike>(
     // Only these two compile modules; `next start` and the rest only read the config.
     if (phase !== PHASE_DEV && phase !== PHASE_BUILD) return base;
     const dev = phase === PHASE_DEV;
-    const strip = stripLane(options, dev);
+    const strip = resolveStripLane(options.lane, !dev);
     const root = pathKey(options.root ?? process.cwd());
     const cacheDir = join(root, base.distDir ?? '.next', 'cache', 'playwright-elements-testids');
     const { options: loaderOptions } = await prepare(root, cacheDir, strip, dev, options, forward.entries);
