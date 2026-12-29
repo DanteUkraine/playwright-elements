@@ -43,14 +43,16 @@ const testIdsNuxtModule: NuxtModule = (inlineOptions, nuxt) => {
   const options = resolveOptions(inlineOptions, nuxt);
 
   // Vite builds (the Nuxt 3+ default): append the Vite plugin. The plugin
-  // detects the lane from Vite's own command (serve keeps, build strips),
-  // so no lane option is forwarded unless the user set one explicitly.
+  // detects the lane from Vite's own command (serve keeps, build strips) and
+  // has no `lane` option of its own, so a Nuxt-level `lane` is applied
+  // through `PE_TESTIDS`, which the plugin reads when the build runs — the
+  // hook executes at config time, before that read. Lane outranks the
+  // environment, exactly as on the webpack path below.
   nuxt.hooks.hook('vite:extendConfig', (config: ViteConfigLike) => {
-    const viteOptions: { registry?: string; forward?: readonly string[]; lane?: 'strip' | 'keep' } = {};
+    if (options.lane !== undefined) process.env.PE_TESTIDS = options.lane === 'strip' ? 'off' : 'on';
+    const viteOptions: { registry?: string; forward?: readonly string[] } = {};
     if (options.registry !== undefined) viteOptions.registry = options.registry;
     if (options.forward !== undefined) viteOptions.forward = options.forward;
-    // The Vite plugin has no `lane` option — it reads the command. The
-    // Nuxt-level `lane` is applied through PE_TESTIDS for the Vite path.
     config.plugins = config.plugins ?? [];
     config.plugins.push(testIdsPlugin(viteOptions));
   });

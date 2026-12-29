@@ -156,6 +156,43 @@ test('inline options override the nuxt config testIds key', async () => {
   expect(config.plugins).toHaveLength(1);
 });
 
+test('the lane option is applied through PE_TESTIDS on the Vite path: strip maps to off', async () => {
+  // The Vite plugin has no lane option and reads PE_TESTIDS when the build
+  // runs; the hook sets it at config time, which is before that read.
+  const app = nuxtHarness();
+  await app.runModule({ lane: 'strip' });
+  app.triggerViteExtendConfig();
+  expect(process.env.PE_TESTIDS).toBe('off');
+});
+
+test('the lane option is applied through PE_TESTIDS on the Vite path: keep maps to on', async () => {
+  const app = nuxtHarness();
+  await app.runModule({ lane: 'keep' });
+  app.triggerViteExtendConfig();
+  expect(process.env.PE_TESTIDS).toBe('on');
+});
+
+test('the lane option read from the nuxt config testIds key applies on the Vite path too', async () => {
+  const app = nuxtHarness({ testIds: { lane: 'strip' } });
+  await app.runModule();
+  app.triggerViteExtendConfig();
+  expect(process.env.PE_TESTIDS).toBe('off');
+});
+
+test('an inline lane overrides the nuxt config lane on the Vite path', async () => {
+  const app = nuxtHarness({ testIds: { lane: 'strip' } });
+  await app.runModule({ lane: 'keep' });
+  app.triggerViteExtendConfig();
+  expect(process.env.PE_TESTIDS).toBe('on');
+});
+
+test('without a lane option the Vite path leaves PE_TESTIDS alone', async () => {
+  const app = nuxtHarness();
+  await app.runModule({ registry: 'src/gen/ids.ts' });
+  app.triggerViteExtendConfig();
+  expect(process.env.PE_TESTIDS).toBeUndefined();
+});
+
 // ---------------------------------------------------------------------------
 // Webpack path
 // ---------------------------------------------------------------------------
